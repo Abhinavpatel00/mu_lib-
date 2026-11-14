@@ -211,6 +211,1468 @@ MU_NOINLINE static void check_worklist_static(void)
     CHECK(mu_worklist_capacity(&w) == 0);
 }
 
+/* =========================================================================
+ * mu_files
+ * ========================================================================= */
+
+static void check_mu_files(void)
+{
+    char out[512];
+
+    /* path join */
+    uint32_t n = mu_files_path_join(out, sizeof(out), "dir", "file.txt");
+    CHECK(n > 0 && n <= (uint32_t)sizeof(out));
+    CHECK(MU_MEMCMP(out, "dir/file.txt\0", 13) == 0 ||
+          MU_MEMCMP(out, "dir\\file.txt\0", 13) == 0);
+
+    /* join with trailing sep on dir */
+    n = mu_files_path_join(out, sizeof(out), "dir/", "file.txt");
+    CHECK(n > 0 && n <= (uint32_t)sizeof(out));
+
+    /* buffer too small -> returns required length */
+    uint32_t need = mu_files_path_join(out, 2, "dir", "file.txt");
+    CHECK(need > 2u);
+
+    /* normalize: double slashes and ./ */
+    n = mu_files_path_normalize(out, sizeof(out), "a//b/./c");
+    CHECK(n > 0);
+#if defined(_WIN32)
+    CHECK(MU_MEMCMP(out, "a\\b\\c\0", 6) == 0);
+#else
+    CHECK(MU_MEMCMP(out, "a/b/c\0", 6) == 0);
+#endif
+
+    /* normalize .. */
+    n = mu_files_path_normalize(out, sizeof(out), "a/b/../c");
+    CHECK(n > 0);
+#if defined(_WIN32)
+    CHECK(MU_MEMCMP(out, "a\\c\0", 4) == 0);
+#else
+    CHECK(MU_MEMCMP(out, "a/c\0", 4) == 0);
+#endif
+
+    /* basename */
+    n = mu_files_basename(out, sizeof(out), "dir/sub/file.txt");
+    CHECK(n > 0);
+#if defined(_WIN32)
+    CHECK(MU_MEMCMP(out, "file.txt\0", 9) == 0 ||
+          MU_MEMCMP(out, "file.txt\0", 9) == 0);
+#else
+    CHECK(MU_MEMCMP(out, "file.txt\0", 9) == 0);
+#endif
+
+    /* dirname */
+    n = mu_files_dirname(out, sizeof(out), "dir/sub/file.txt");
+    CHECK(n > 0);
+
+    /* extension */
+    n = mu_files_extension(out, sizeof(out), "dir/file.txt");
+    CHECK(n > 0);
+#if defined(_WIN32)
+    CHECK(MU_MEMCMP(out, ".txt\0", 5) == 0);
+#else
+    CHECK(MU_MEMCMP(out, ".txt\0", 5) == 0);
+#endif
+    n = mu_files_extension(out, sizeof(out), "dir/file");
+    CHECK(n == 1u); /* empty extension */
+
+    /* path_exists on a known-nonexistent path */
+    CHECK(!mu_files_path_exists("/__mu_nonexistent_xyz__/nope"));
+
+    /* atomic write + read round trip */
+    const char* contents = "hello mu files";
+    bool ok = mu_files_write_atomic("mu_files_test.tmp", contents, 14);
+    CHECK(ok);
+    void* data = NULL;
+    uint64_t size = 0;
+    ok = mu_files_read_all("mu_files_test.tmp", &data, &size);
+    CHECK(ok);
+    CHECK(size == 14 && data != NULL);
+    CHECK(MU_MEMCMP(data, contents, 14) == 0);
+    MU_FREE(data);
+
+    /* cleanup */
+#if defined(_WIN32)
+    DeleteFileA("mu_files_test.tmp");
+#else
+    unlink("mu_files_test.tmp");
+#endif
+}
+
+/* =========================================================================
+ * mu_grid
+ * ========================================================================= */
+
+static uint32_t grid_visit_count;
+static bool grid_visit_chunk(uint32_t slot, int32_t cx, int32_t cy,
+                             mu_span_u32 tiles, void* ctx)
+{
+    (void)slot; (void)cx; (void)cy; (void)tiles; (void)ctx;
+    ++grid_visit_count;
+    return true;
+}
+static uint32_t grid_all_one_cb(void* ctx, int32_t tx, int32_t ty)
+{
+    (void)ctx; (void)tx; (void)ty;
+    return 1u;
+}
+static uint32_t grid_center_one_cb(void* ctx, int32_t tx, int32_t ty)
+{
+    (void)ctx;
+    return (tx == 5 && ty == 5) ? 1u : 0u;
+}
+
+static void check_mu_grid(void)
+{
+    mu_grid g;
+    /* 8x8 tiles, room for 64 chunks */
+    CHECK(mu_grid_init(&g, 8, 8, 64));
+    grid_visit_count = 0;
+
+    /* empty grid reads as 0 */
+    CHECK(mu_grid_get(&g, 0, 0) == 0u);
+    CHECK(mu_grid_get(&g, 100, -100) == 0u);
+
+    /* set + get */
+    CHECK(mu_grid_set(&g, 0, 0, 7u));
+    CHECK(mu_grid_get(&g, 0, 0) == 7u);
+
+    /* different chunk (16,16 is next chunk with CHUNK_SIZE=16) */
+    CHECK(mu_grid_set(&g, 16, 16, 3u));
+    CHECK(mu_grid_get(&g, 16, 16) == 3u);
+    CHECK(mu_grid_get(&g, 0, 0) == 7u); /* first still there */
+
+    /* negative coordinates */
+    CHECK(mu_grid_set(&g, -1, -1, 9u));
+    CHECK(mu_grid_get(&g, -1, -1) == 9u);
+
+    /* chunk count */
+    CHECK(mu_grid_chunk_count(&g) == 3u);
+
+    mu_grid_foreach_chunk(&g, grid_visit_chunk, NULL);
+    CHECK(grid_visit_count == 3u);
+
+    /* autotile match mask: all neighbors same -> 0xFF */
+    uint32_t mask = mu_grid_autotile_match_mask(grid_all_one_cb, NULL, 5, 5);
+    CHECK(mask == 0xFFu);
+
+    /* center differs from all neighbors -> 0 */
+    mask = mu_grid_autotile_match_mask(grid_center_one_cb, NULL, 5, 5);
+    CHECK(mask == 0u);
+
+    /* 47-rule: isolated -> 0 */
+    CHECK(mu_grid_autotile_47(0u) == 0u);
+
+    mu_grid_destroy(&g);
+}
+
+/* =========================================================================
+ * mu_timeline
+ * ========================================================================= */
+
+static void check_mu_timeline(void)
+{
+    mu_timeline t;
+    CHECK(mu_timeline_init(&t));
+
+    /* add a float track */
+    CHECK(mu_timeline_add_track(&t, 1, MU_TRACK_FLOAT, MU_LOOP_NONE,
+                                NULL, NULL));
+    float v0[4] = { 0.0f, 0, 0, 0 };
+    float v1[4] = { 10.0f, 0, 0, 0 };
+    CHECK(mu_timeline_add_key(&t, 1, 0.0f, v0, MU_EASE_LINEAR));
+    CHECK(mu_timeline_add_key(&t, 1, 1.0f, v1, MU_EASE_LINEAR));
+
+    /* duration */
+    CHECK(t.duration == 1.0f);
+
+    /* seek to start */
+    mu_timeline_seek(&t, 0.0f);
+    mu_track* tr = mu_timeline_find_track(&t, 1);
+    CHECK(tr != NULL);
+    CHECK(mu_track_eval_float(tr, 0.0f) == 0.0f);
+    CHECK(mu_track_eval_float(tr, 1.0f) == 10.0f);
+    CHECK(mu_track_eval_float(tr, 0.5f) == 5.0f); /* linear midpoint */
+
+    /* easing: ease_in_quad at 0.5 -> 0.25 */
+    CHECK(mu_track_eval_float(tr, 0.5f) == 5.0f);
+    /* rebuild with ease */
+    mu_timeline_destroy(&t);
+    CHECK(mu_timeline_init(&t));
+    CHECK(mu_timeline_add_track(&t, 2, MU_TRACK_FLOAT, MU_LOOP_LOOP,
+                                NULL, NULL));
+    float z[4] = {0,0,0,0}; float h[4] = {100,0,0,0};
+    CHECK(mu_timeline_add_key(&t, 2, 0.0f, z, MU_EASE_IN_QUAD));
+    CHECK(mu_timeline_add_key(&t, 2, 1.0f, h, MU_EASE_IN_QUAD));
+    tr = mu_timeline_find_track(&t, 2);
+    /* ease_in_quad(0.5) = 0.25, so value = 25 */
+    float mid = mu_track_eval_float(tr, 0.5f);
+    CHECK(mid > 24.0f && mid < 26.0f);
+    CHECK(t.duration == 1.0f);
+
+    /* markers */
+    CHECK(mu_timeline_add_marker(&t, 0.5f, 42u));
+    mu_timeline_reset_markers(&t);
+    mu_timeline_play(&t);
+    mu_timeline_seek(&t, 0.0f);
+    bool fired = mu_timeline_update(&t, 0.6f);
+    CHECK(fired);
+    /* marker fired once */
+    CHECK(t.markers[0].fired == true);
+
+    /* loop wrap (track 2 is LOOP_LOOP, duration 1.0) */
+    float w = mu_track_wrap(tr, 1.5f);
+    CHECK(w > 0.49f && w < 0.51f); /* 1.5 mod 1.0 = 0.5 */
+    float w2 = mu_track_wrap(tr, -0.2f);
+    CHECK(w2 > 0.79f && w2 < 0.81f); /* wraps around */
+
+    mu_timeline_destroy(&t);
+}
+
+/* =========================================================================
+ * mu_geom
+ * ========================================================================= */
+
+static void check_mu_geom(void)
+{
+    /* AABB */
+    mu_aabb b;
+    mu_aabb_empty(&b);
+    float pts[6] = { 0,0,0,  2,4,6 };
+    mu_aabb_from_points(&b, pts, 2);
+    CHECK(b.min[0] == 0.0f && b.min[1] == 0.0f && b.min[2] == 0.0f);
+    CHECK(b.max[0] == 2.0f && b.max[1] == 4.0f && b.max[2] == 6.0f);
+
+    float inside[3] = { 1,2,3 };
+    float outside[3] = { 5,2,3 };
+    CHECK(mu_aabb_contains_point(&b, inside));
+    CHECK(!mu_aabb_contains_point(&b, outside));
+
+    mu_aabb b2;
+    mu_aabb_empty(&b2);
+    float pts2[6] = { 1,1,1,  3,5,7 };
+    mu_aabb_from_points(&b2, pts2, 2);
+    CHECK(mu_aabb_intersects_aabb(&b, &b2));
+    mu_aabb b3;
+    mu_aabb_empty(&b3);
+    float pts3[6] = { 10,10,10,  12,14,16 };
+    mu_aabb_from_points(&b3, pts3, 2);
+    CHECK(!mu_aabb_intersects_aabb(&b, &b3));
+
+    /* Ray - AABB hit */
+    mu_aabb box;
+    mu_aabb_empty(&box);
+    float bpts[6] = { -1,-1,-1, 1,1,1 };
+    mu_aabb_from_points(&box, bpts, 2);
+    mu_ray r;
+    r.origin[0] = -5; r.origin[1] = 0; r.origin[2] = 0;
+    r.dir[0] = 1; r.dir[1] = 0; r.dir[2] = 0;
+    mu_hit h = mu_ray_aabb(&r, &box);
+    CHECK(h.hit);
+    CHECK(h.t > 3.9f && h.t < 4.1f); /* enters at x=-1, from x=-5 */
+    CHECK(h.normal[0] == -1.0f || h.normal[0] == 1.0f);
+
+    /* Ray - AABB miss (parallel, outside slab) */
+    mu_ray r2;
+    r2.origin[0] = 0; r2.origin[1] = 5; r2.origin[2] = 0;
+    r2.dir[0] = 1; r2.dir[1] = 0; r2.dir[2] = 0;
+    mu_hit h2 = mu_ray_aabb(&r2, &box);
+    CHECK(!h2.hit);
+
+    /* Ray - zero direction (point test) */
+    mu_ray r3;
+    r3.origin[0] = 0; r3.origin[1] = 0; r3.origin[2] = 0;
+    r3.dir[0] = 0; r3.dir[1] = 0; r3.dir[2] = 0;
+    mu_hit h3 = mu_ray_aabb(&r3, &box);
+    CHECK(h3.hit && h3.t == 0.0f);
+
+    /* Ray - sphere */
+    mu_sphere s;
+    s.center[0] = 0; s.center[1] = 0; s.center[2] = 0;
+    s.radius = 1.0f;
+    mu_ray r4;
+    r4.origin[0] = -5; r4.origin[1] = 0; r4.origin[2] = 0;
+    r4.dir[0] = 1; r4.dir[1] = 0; r4.dir[2] = 0;
+    mu_hit h4 = mu_ray_sphere(&r4, &s);
+    CHECK(h4.hit);
+    CHECK(h4.t > 3.9f && h4.t < 6.1f);
+
+    /* Swept AABB */
+    mu_aabb mov;
+    mu_aabb_empty(&mov);
+    float mpts[6] = { 0,0,0, 1,1,1 };
+    mu_aabb_from_points(&mov, mpts, 2);
+    mu_aabb wall;
+    mu_aabb_empty(&wall);
+    float wpts[6] = { 5,0,0, 6,2,2 };
+    mu_aabb_from_points(&wall, wpts, 2);
+    float vel[3] = { 10, 0, 0 };
+    mu_hit h5;
+    bool hit = mu_swept_aabb(&mov, vel, &wall, &h5);
+    CHECK(hit);
+    CHECK(h5.t >= 0.0f && h5.t <= 1.0f);
+    CHECK(h5.normal[0] == 1.0f || h5.normal[0] == -1.0f);
+
+    /* Closest point segment-segment */
+    float cp0[3], cp1[3];
+    float d2 = mu_closest_point_segment_segment(
+        (float[3]){0,0,0}, (float[3]){2,0,0},
+        (float[3]){1,-1,0}, (float[3]){1,1,0},
+        cp0, cp1);
+    CHECK(d2 >= 0.0f && d2 < 0.01f); /* cross at (1,0,0) */
+}
+
+/* =========================================================================
+ * mu_camera
+ * ========================================================================= */
+
+static void check_mu_camera(void)
+{
+    mu_camera c;
+    mu_camera_init(&c);
+    c.position[0] = 0; c.position[1] = 5; c.position[2] = -10;
+    c.target[0] = 0; c.target[1] = 0; c.target[2] = 0;
+
+    /* update toward a target */
+    float target[3] = { 10, 0, 0 };
+    float vel[3] = { 0, 0, 0 };
+    mu_camera_update(&c, target, vel, 0.1f);
+    /* should have moved closer to target x=10 */
+    CHECK(c.position[0] > 0.0f && c.position[0] < 10.0f);
+
+    /* shake impulse */
+    mu_camera_shake(&c, 1.0f);
+    float before[3]; MU_MEMCPY(before, c.position, sizeof(before));
+    mu_camera_update(&c, target, vel, 0.05f);
+    CHECK(c.position[0] != before[0] || c.position[2] != before[2]);
+
+    /* view / proj / view_proj */
+    float view[16], proj[16], vp[16];
+    mu_camera_view(&c, view);
+    mu_camera_proj(&c, 16.0f/9.0f, proj);
+    mu_camera_view_proj(&c, 16.0f/9.0f, view, proj, vp);
+    /* just check they're finite / non-identity */
+    bool view_id = true;
+    for(int i = 0; i < 16; ++i) view_id &= (view[i] == 0.0f);
+    CHECK(!view_id);
+
+    /* bounds clamp */
+    mu_camera_set_bounds(&c, true,
+                         (float[3]){-20,-20,-20}, (float[3]){20,20,20});
+    float far_target[3] = { 1000, 0, 0 };
+    mu_camera_update(&c, far_target, vel, 1.0f);
+    CHECK(c.position[0] <= 20.0f);
+}
+
+/* =========================================================================
+ * mu_particles
+ * ========================================================================= */
+
+static void check_mu_particles(void)
+{
+    mu_particles p;
+    CHECK(mu_particles_init(&p, 64));
+
+    CHECK(mu_particles_count(&p) == 0u);
+    CHECK(mu_particles_capacity(&p) == 64u);
+
+    /* spawn a few particles */
+    uint32_t a = mu_particles_spawn(&p, 0,0,0,  1,0,0,  5.0f, 1.0f, 0xFF0000FF, 1u);
+    uint32_t b = mu_particles_spawn(&p, 1,2,3,  0,1,0,  5.0f, 2.0f, 0x00FF00FF, 2u);
+    uint32_t c = mu_particles_spawn(&p, 4,5,6,  0,0,1,  5.0f, 3.0f, 0x0000FFFF, 3u);
+    CHECK(a != MU_INVALID_INDEX && b != MU_INVALID_INDEX && c != MU_INVALID_INDEX);
+    CHECK(mu_particles_count(&p) == 3u);
+
+    /* position access */
+    float pos[3];
+    mu_particles_position(&p, a, pos);
+    CHECK(pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f);
+    mu_particles_set_position(&p, a, 7, 8, 9);
+    mu_particles_position(&p, a, pos);
+    CHECK(pos[0] == 7.0f && pos[1] == 8.0f && pos[2] == 9.0f);
+
+    /* normalized life */
+    CHECK(mu_particles_normalized_life(&p, a) == 0.0f); /* just spawned */
+    CHECK(mu_particles_curve(&p, a, MU_EASE_LINEAR) == 0.0f);
+
+    /* kill middle particle b; swap-with-last moves c into b's slot */
+    mu_particles_kill(&p, b);
+    CHECK(mu_particles_count(&p) == 2u);
+    /* c's data now at index b */
+    mu_particles_position(&p, b, pos);
+    CHECK(pos[0] == 4.0f && pos[1] == 5.0f && pos[2] == 6.0f);
+
+    /* update with gravity; life decays */
+    float gravity[3] = { 0, -9.81f, 0 };
+    uint32_t remaining = mu_particles_update(&p, 1.0f, gravity, 1.0f);
+    CHECK(remaining == 2u);
+    CHECK(mu_particles_normalized_life(&p, a) > 0.0f);
+    CHECK(mu_particles_normalized_life(&p, a) < 1.0f);
+
+    /* age them out: life 5, update by 5 -> both dead */
+    mu_particles_update(&p, 4.0f, gravity, 1.0f);
+    CHECK(mu_particles_count(&p) == 0u);
+
+    /* deterministic jitter: same seed -> same jitter */
+    mu_particles_spawn(&p, 0,0,0, 0,0,0, 1.0f, 1.0f, 0, 42u);
+    float j1 = mu_particles_jitter(&p, 0);
+    float j2 = mu_particles_jitter(&p, 0);
+    CHECK(j1 >= 0.0f && j1 < 1.0f);
+    CHECK(j1 != j2); /* stream advances */
+
+    /* fresh pool, same seed -> same first jitter (replayable) */
+    mu_particles_destroy(&p);
+    CHECK(mu_particles_init(&p, 64));
+    mu_particles_spawn(&p, 0,0,0, 0,0,0, 1.0f, 1.0f, 0, 42u);
+    CHECK(mu_particles_jitter(&p, 0) == j1);
+
+    /* depth sort (pool cleared so only these three are present) */
+    mu_particles_clear(&p);
+    uint32_t s0 = mu_particles_spawn(&p, 0,0,0, 0,0,0, 1.0f, 1.0f, 0, 1u);
+    uint32_t s1 = mu_particles_spawn(&p, 10,0,0, 0,0,0, 1.0f, 1.0f, 0, 2u);
+    uint32_t s2 = mu_particles_spawn(&p, 5,0,0, 0,0,0, 1.0f, 1.0f, 0, 3u);
+    CHECK(s0 == 0u && s1 == 1u && s2 == 2u);
+    uint32_t order[32];
+    mu_particles_sort_by_depth(&p, 0,0,0, order);
+    /* furthest first: index 1 (dist 100), index 2 (dist 25), index 0 (dist 0) */
+    CHECK(mu_particles_count(&p) == 3u);
+    CHECK(order[0] == 1u && order[1] == 2u && order[2] == 0u);
+
+    mu_particles_destroy(&p);
+
+    /* static variant smoke test */
+    float px[8], py[8], pz[8], vx[8], vy[8], vz[8], life[8], ttl[8], size[8];
+    uint32_t color[8];
+    uint64_t rs[8], ri[8];
+    mu_particles sp;
+    CHECK(mu_particles_init_static(&sp, 8, px,py,pz, vx,vy,vz, life,ttl,size,
+                                   color, rs, ri));
+    CHECK(mu_particles_spawn(&sp, 0,0,0, 0,0,0, 1.0f, 1.0f, 0, 7u) == 0u);
+    CHECK(mu_particles_count(&sp) == 1u);
+    mu_particles_destroy(&sp);
+}
+
+/* =========================================================================
+ * mu_behavior  (FSM + behavior tree + utility scoring)
+ * ========================================================================= */
+
+/* ---- FSM test helpers ---- */
+
+typedef struct fsm_ctx
+{
+    int enter_calls;
+    int exit_calls;
+    int update_calls;
+    uint32_t last_state;
+} fsm_ctx;
+
+static void fsm_enter(uint32_t state, void* c)
+{
+    fsm_ctx* ctx = (fsm_ctx*)c;
+    ++ctx->enter_calls;
+    ctx->last_state = state;
+}
+
+static void fsm_exit(uint32_t state, void* c)
+{
+    (void)state;
+    fsm_ctx* ctx = (fsm_ctx*)c;
+    ++ctx->exit_calls;
+}
+
+static void fsm_update(uint32_t state, void* c)
+{
+    fsm_ctx* ctx = (fsm_ctx*)c;
+    ++ctx->update_calls;
+    ctx->last_state = state;
+}
+
+static void check_mu_behavior_fsm(void)
+{
+    mu_fsm f;
+    /* 3 states: idle(0) -> alert(1) -> attack(2); start in idle */
+    CHECK(mu_fsm_init(&f, 0, 3, 8));
+
+    /* transitions: idle--see_enemy-->alert ; alert--lose_target-->idle ;
+       alert--in_range-->attack ; attack--out_of_range-->alert */
+    CHECK(mu_fsm_add_transition(&f, 0, 1u, 1u));  /* see_enemy = 1 */
+    CHECK(mu_fsm_add_transition(&f, 1, 2u, 0u));  /* lose_target = 2 */
+    CHECK(mu_fsm_add_transition(&f, 1, 3u, 2u));  /* in_range = 3 */
+    CHECK(mu_fsm_add_transition(&f, 2, 4u, 1u));  /* out_of_range = 4 */
+
+    fsm_ctx ctx = {0, 0, 0, MU_INVALID_INDEX};
+    mu_fsm_state_cb(&f, 0, 10u);
+    mu_fsm_state_cb(&f, 1, 11u);
+    mu_fsm_state_cb(&f, 2, 12u);
+
+    /* start in idle; update runs idle's update */
+    mu_fsm_update(&f, fsm_enter, fsm_exit, fsm_update, &ctx);
+    CHECK(f.current == 0u);
+    CHECK(ctx.update_calls == 1);
+    CHECK(ctx.enter_calls == 0);
+    CHECK(ctx.exit_calls == 0);
+
+    /* feed see_enemy -> transition to alert */
+    mu_fsm_feed(&f, 1u);
+    mu_fsm_update(&f, fsm_enter, fsm_exit, fsm_update, &ctx);
+    CHECK(f.current == 1u);
+    CHECK(ctx.enter_calls == 1);   /* alert entered */
+    CHECK(ctx.exit_calls == 1);    /* idle exited */
+
+    /* feed in_range -> transition to attack */
+    mu_fsm_feed(&f, 3u);
+    mu_fsm_update(&f, fsm_enter, fsm_exit, fsm_update, &ctx);
+    CHECK(f.current == 2u);
+    CHECK(ctx.enter_calls == 2);
+    CHECK(ctx.exit_calls == 2);
+
+    /* feed out_of_range -> back to alert */
+    mu_fsm_feed(&f, 4u);
+    mu_fsm_update(&f, fsm_enter, fsm_exit, fsm_update, &ctx);
+    CHECK(f.current == 1u);
+
+    /* unknown trigger does nothing */
+    mu_fsm_feed(&f, 99u);
+    mu_fsm_update(&f, fsm_enter, fsm_exit, fsm_update, &ctx);
+    CHECK(f.current == 1u);
+
+    mu_fsm_destroy(&f);
+}
+
+/* ---- Behavior tree test helpers ---- */
+
+static uint32_t bt_leaf_call_count = 0;
+
+static mu_bt_status bt_leaf(uint32_t data, void* ctx, float dt,
+                            mu_bt_status* out_status)
+{
+    (void)data; (void)ctx; (void)dt; (void)out_status;
+    ++bt_leaf_call_count;
+    /* data 0 -> success, 1 -> failure, 2 -> running */
+    if(data == 0u) return MU_BT_SUCCESS;
+    if(data == 1u) return MU_BT_FAILURE;
+    return MU_BT_RUNNING;
+}
+
+static void check_mu_behavior_btree(void)
+{
+    mu_btree t;
+    CHECK(mu_btree_init(&t, 16));
+
+    /* root: SELECTOR
+       ├─ SEQUENCE (data ignored)
+       │  ├─ ACTION success (data 0)
+       │  └─ ACTION failure (data 1)
+       └─ ACTION success (data 0)
+     */
+    uint32_t root = mu_btree_add_node(&t, MU_BT_SELECTOR, 0u);
+    uint32_t seq  = mu_btree_add_node(&t, MU_BT_SEQUENCE, 0u);
+    uint32_t a_ok = mu_btree_add_node(&t, MU_BT_ACTION, 0u);
+    uint32_t a_bad = mu_btree_add_node(&t, MU_BT_ACTION, 1u);
+    uint32_t b_ok = mu_btree_add_node(&t, MU_BT_ACTION, 0u);
+    CHECK(root != MU_INVALID_INDEX && seq != MU_INVALID_INDEX);
+    CHECK(a_ok != MU_INVALID_INDEX && a_bad != MU_INVALID_INDEX && b_ok != MU_INVALID_INDEX);
+
+    mu_btree_set_root(&t, root);
+    mu_btree_link(&t, root, seq, MU_INVALID_INDEX);
+    mu_btree_link(&t, seq, a_ok, MU_INVALID_INDEX);
+    mu_btree_link(&t, seq, a_bad, a_ok);
+    mu_btree_link(&t, root, b_ok, seq);
+
+    bt_leaf_call_count = 0;
+    mu_bt_status st = mu_btree_tick(&t, bt_leaf, NULL, 0.016f);
+    /* Sequence: child a_ok succeeds, child a_bad fails => sequence fails.
+     * Selector: sequence fails, then b_ok succeeds => selector succeeds. */
+    CHECK(st == MU_BT_SUCCESS);
+    /* Leaves called: a_ok, a_bad, b_ok = 3 */
+    CHECK(bt_leaf_call_count == 3u);
+
+    mu_btree_destroy(&t);
+
+    /* Inverter test: inverter > failure => success */
+    CHECK(mu_btree_init(&t, 8));
+    uint32_t inv = mu_btree_add_node(&t, MU_BT_INVERTER, 0u);
+    uint32_t bad = mu_btree_add_node(&t, MU_BT_ACTION, 1u); /* failure */
+    mu_btree_set_root(&t, inv);
+    mu_btree_link(&t, inv, bad, MU_INVALID_INDEX);
+    st = mu_btree_tick(&t, bt_leaf, NULL, 0.016f);
+    CHECK(st == MU_BT_SUCCESS); /* inverted failure -> success */
+    mu_btree_destroy(&t);
+}
+
+/* ---- Utility scoring test helpers ---- */
+
+static void check_mu_behavior_utility(void)
+{
+    mu_utility u;
+    CHECK(mu_utility_init(&u, 4, 8));
+
+    /* 3 actions: idle(10), patrol(20), attack(30) */
+    uint32_t s_idle = mu_utility_add_action(&u, 10u);
+    uint32_t s_patrol = mu_utility_add_action(&u, 20u);
+    uint32_t s_attack = mu_utility_add_action(&u, 30u);
+    CHECK(s_idle != MU_INVALID_INDEX && s_patrol != MU_INVALID_INDEX &&
+          s_attack != MU_INVALID_INDEX);
+
+    /* blackboard[0] = enemy_distance (0 = close, 10 = far)
+     * blackboard[1] = health (0 = dead, 1 = full) */
+    float bb[2] = { 2.0f, 1.0f }; /* close, full health */
+
+    /* attack: high score when close (inverse distance) and healthy */
+    /*   consideration: distance -> ease IN_QUAD over [0,10], but we want
+     *   closer = higher. Use lo=10 hi=0 inverted? Simpler: use distance
+     *   directly with an ease that rewards closeness. We'll just check
+     *   relative ordering qualitatively below. */
+    CHECK(mu_utility_add_consideration(&u, s_attack, 0, MU_EASE_IN_QUAD, 0.0f, 10.0f, 1.0f));
+    /* patrol: score when mid-distance */
+    CHECK(mu_utility_add_consideration(&u, s_patrol, 0, MU_EASE_LINEAR, 0.0f, 10.0f, 1.0f));
+
+    uint32_t pick = mu_utility_pick(&u, bb);
+    CHECK(pick != MU_INVALID_INDEX);
+
+    /* When very far away (distance=9), patrol (linear high) should beat attack */
+    bb[0] = 9.0f;
+    pick = mu_utility_pick(&u, bb);
+    CHECK(pick == 20u || pick == 10u); /* patrol/idle favored at range */
+
+    /* no actions -> INVALID */
+    mu_utility_clear(&u);
+    CHECK(mu_utility_pick(&u, bb) == MU_INVALID_INDEX);
+
+    mu_utility_destroy(&u);
+}
+
+/* =========================================================================
+ * mu_blackboard
+ * ========================================================================= */
+
+static void check_mu_blackboard(void)
+{
+    mu_blackboard b;
+    CHECK(mu_blackboard_init(&b, 16));
+
+    CHECK(mu_blackboard_set_float(&b, 1u, 3.5f));
+    CHECK(mu_blackboard_set_int(&b, 2u, 42));
+    CHECK(mu_blackboard_set_bool(&b, 3u, true));
+    CHECK(mu_blackboard_set_handle(&b, 4u, 0xABCDu));
+
+    float f = 0.0f;
+    CHECK(mu_blackboard_get_float(&b, 1u, &f));
+    CHECK(f == 3.5f);
+    int32_t i = 0;
+    CHECK(mu_blackboard_get_int(&b, 2u, &i));
+    CHECK(i == 42);
+    bool bo = false;
+    CHECK(mu_blackboard_get_bool(&b, 3u, &bo));
+    CHECK(bo == true);
+    uint32_t h = 0;
+    CHECK(mu_blackboard_get_handle(&b, 4u, &h));
+    CHECK(h == 0xABCDu);
+
+    /* type mismatch returns false */
+    CHECK(!mu_blackboard_get_int(&b, 1u, &i));
+    /* missing key returns false */
+    CHECK(!mu_blackboard_get_float(&b, 99u, &f));
+    CHECK(mu_blackboard_has(&b, 1u));
+    CHECK(!mu_blackboard_has(&b, 99u));
+
+    /* overwrite */
+    CHECK(mu_blackboard_set_float(&b, 1u, 7.5f));
+    CHECK(mu_blackboard_get_float(&b, 1u, &f));
+    CHECK(f == 7.5f);
+
+    /* foreach */
+    uint32_t keys[16];
+    mu_bb_type types[16];
+    uint32_t n = mu_blackboard_foreach(&b, keys, types, 16);
+    CHECK(n == 4u);
+
+    mu_blackboard_destroy(&b);
+}
+
+/* =========================================================================
+ * mu_stats
+ * ========================================================================= */
+
+static void check_mu_stats(void)
+{
+    mu_stats s;
+    CHECK(mu_stats_init(&s, 16, 0.1, 100.0));
+
+    double vals[] = { 1.0, 2.0, 3.0, 4.0, 5.0 };
+    for(uint32_t i = 0; i < 5u; ++i)
+        mu_stats_push(&s, vals[i]);
+
+    CHECK(mu_stats_count(&s) == 5u);
+    CHECK(mu_stats_min(&s) == 1.0);
+    CHECK(mu_stats_max(&s) == 5.0);
+    CHECK(mu_stats_mean(&s) == 3.0);
+    CHECK(mu_stats_variance(&s) == 2.5); /* sample variance of 1..5 */
+    CHECK(mu_stats_stddev(&s) > 1.5 && mu_stats_stddev(&s) < 1.6);
+
+    /* percentile: p50 of 1..5 -> 3 */
+    double p50 = mu_stats_percentile(&s, 50.0);
+    CHECK(p50 > 2.0 && p50 < 4.0);
+
+    mu_stats_reset(&s);
+    CHECK(mu_stats_count(&s) == 0u);
+    CHECK(mu_stats_percentile(&s, 50.0) == 0.0);
+
+    mu_stats_destroy(&s);
+}
+
+/* =========================================================================
+ * mu_small_vec
+ * ========================================================================= */
+
+static void check_mu_small_vec(void)
+{
+    mu_small_vec v;
+    CHECK(mu_small_vec_init(&v, sizeof(int), 4u));
+
+    CHECK(mu_small_vec_empty(&v));
+    CHECK(mu_small_vec_count(&v) == 0u);
+
+    int a = 10, b = 20, c = 30, d = 40, e = 50;
+    CHECK(mu_small_vec_push(&v, &a));
+    CHECK(mu_small_vec_push(&v, &b));
+    CHECK(mu_small_vec_push(&v, &c));
+    CHECK(mu_small_vec_push(&v, &d));
+    CHECK(mu_small_vec_count(&v) == 4u);
+
+    /* push beyond inline cap spills to heap */
+    CHECK(mu_small_vec_push(&v, &e));
+    CHECK(mu_small_vec_count(&v) == 5u);
+
+    int* p0 = (int*)mu_small_vec_at(&v, 0);
+    int* p4 = (int*)mu_small_vec_at(&v, 4);
+    CHECK(*p0 == 10 && *p4 == 50);
+
+    int back = 0;
+    mu_small_vec_pop(&v, &back);
+    CHECK(back == 50);
+    CHECK(mu_small_vec_count(&v) == 4u);
+
+    int* front = (int*)mu_small_vec_front(&v);
+    int* bak = (int*)mu_small_vec_back(&v);
+    CHECK(*front == 10 && *bak == 40);
+
+    mu_small_vec_clear(&v);
+    CHECK(mu_small_vec_empty(&v));
+
+    mu_small_vec_destroy(&v);
+}
+
+/* =========================================================================
+ * mu_sync
+ * ========================================================================= */
+
+static void check_mu_sync(void)
+{
+    mu_spinlock lk;
+    mu_spinlock_init(&lk);
+    mu_spinlock_lock(&lk);
+    mu_spinlock_unlock(&lk);
+
+    mu_rwlock rw;
+    mu_rwlock_init(&rw);
+    mu_rwlock_rdlock(&rw);
+    mu_rwlock_rdunlock(&rw);
+    mu_rwlock_wrlock(&rw);
+    mu_rwlock_wrunlock(&rw);
+
+    mu_seqlock sq;
+    mu_seqlock_init(&sq);
+    uint32_t seq = mu_seqlock_write_begin(&sq);
+    (void)seq;
+    mu_seqlock_write_end(&sq);
+    uint32_t r = mu_seqlock_read_begin(&sq);
+    CHECK(mu_seqlock_read_retry(&sq, r) == false);
+}
+
+/* =========================================================================
+ * mu_influence
+ * ========================================================================= */
+
+static void check_mu_influence(void)
+{
+    mu_influence inf;
+    MU_MEMSET(&inf, 0, sizeof(inf));
+    CHECK(mu_influence_init(&inf, 8, 8));
+    mu_influence_set_decay(&inf, 0.5f, 0.01f);
+
+    /* source at center */
+    CHECK(mu_influence_add_source(&inf, 4, 4, 1.0f));
+    mu_influence_flood(&inf);
+
+    /* center has max influence */
+    CHECK(mu_influence_get(&inf, 4, 4) == 1.0f);
+    /* neighbors decayed */
+    CHECK(mu_influence_get(&inf, 3, 4) > 0.0f);
+    CHECK(mu_influence_get(&inf, 3, 4) < 1.0f);
+    /* far away is ~0 */
+    CHECK(mu_influence_get(&inf, 0, 0) == 0.0f);
+
+    /* gradient at center should point toward higher (center is peak, so
+       gradient is ~0 or points inward) — just check it doesn't crash */
+    float gx = 0, gy = 0;
+    (void)mu_influence_gradient(&inf, 3, 4, &gx, &gy);
+
+    mu_influence_destroy(&inf);
+}
+
+/* =========================================================================
+ * mu_mcts (tiny race-to-target game)
+ * ========================================================================= */
+
+typedef struct mcts_state
+{
+    uint32_t pos;
+    uint32_t target;
+} mcts_state;
+
+static void mcts_copy(void* dst, const void* src)
+{
+    *(mcts_state*)dst = *(const mcts_state*)src;
+}
+
+static bool mcts_same(const void* a, const void* b)
+{
+    return memcmp(a, b, sizeof(mcts_state)) == 0;
+}
+
+static uint32_t mcts_legal(const void* state, uint32_t* out, uint32_t cap)
+{
+    const mcts_state* s = (const mcts_state*)state;
+    uint32_t n = 0;
+    if(s->pos < s->target && n < cap) out[n++] = 0u; /* +1 */
+    if(s->pos + 1u < s->target && n < cap) out[n++] = 1u; /* +2 */
+    return n;
+}
+
+static bool mcts_apply(void* state, uint32_t action)
+{
+    mcts_state* s = (mcts_state*)state;
+    if(action == 0u)
+        s->pos += 1u;
+    else if(action == 1u)
+        s->pos += 2u;
+    if(s->pos > s->target)
+        s->pos = s->target;
+    return true;
+}
+
+static bool mcts_rollout(const void* state, uint32_t to_move,
+                         float* out_score, void* rollout_ctx)
+{
+    (void)to_move; (void)rollout_ctx;
+    mcts_state s = *(const mcts_state*)state;
+    uint32_t steps = 0;
+    while(s.pos < s.target && steps < 64u)
+    {
+        uint32_t acts[2];
+        uint32_t n = mcts_legal(&s, acts, 2);
+        if(n == 0u) break;
+        uint32_t a = acts[(uint32_t)(12345u * steps + 1u) % n];
+        mcts_apply(&s, a);
+        ++steps;
+    }
+    *out_score = (s.pos >= s.target) ? 1.0f : 0.0f;
+    return true;
+}
+
+static void check_mu_mcts(void)
+{
+    mu_mcts_game_iface iface;
+    iface.copy_state = mcts_copy;
+    iface.same_state = mcts_same;
+    iface.legal_actions = mcts_legal;
+    iface.apply = mcts_apply;
+    iface.rollout = mcts_rollout;
+    iface.rollout_ctx = NULL;
+    iface.state_size = sizeof(mcts_state);
+
+    mu_mcts_config cfg;
+    cfg.iterations = 200u;
+    cfg.ucb_c = 1.414f;
+    cfg.max_depth = 16u;
+    cfg.rollout_max_steps = 64u;
+
+    mu_mcts m;
+    MU_MEMSET(&m, 0, sizeof(m));
+    CHECK(mu_mcts_init(&m, &iface, &cfg, 1024));
+
+    mcts_state root;
+    root.pos = 0; root.target = 10u;
+    uint32_t best = mu_mcts_search(&m, &root, 0u);
+    /* best action should move toward target: 0 (+1) or 1 (+2) */
+    CHECK(best != MU_INVALID_INDEX);
+
+    mu_mcts_destroy(&m);
+}
+
+/* =========================================================================
+ * mu_htn
+ * ========================================================================= */
+
+typedef struct htn_world
+{
+    uint32_t has_key;
+    uint32_t door_open;
+} htn_world;
+
+static bool htn_condition(const void* world, uint32_t arg)
+{
+    const htn_world* w = (const htn_world*)world;
+    if(arg == 0u) return w->has_key == 1u;   /* has_key */
+    if(arg == 1u) return w->door_open == 1u; /* door_open */
+    return false;
+}
+
+static bool htn_execute(void* world, uint32_t task_id,
+                        const uint32_t* args, uint32_t arg_count)
+{
+    (void)args; (void)arg_count;
+    htn_world* w = (htn_world*)world;
+    if(task_id == 10u) { w->has_key = 1u; return true; }    /* get_key */
+    if(task_id == 20u) { w->door_open = 1u; return true; }  /* open_door */
+    if(task_id == 30u) return true;                         /* enter */
+    return false;
+}
+
+static void check_mu_htn(void)
+{
+    mu_htn_iface iface;
+    iface.condition = htn_condition;
+    iface.execute = htn_execute;
+    iface.ctx = NULL;
+
+    mu_htn h;
+    CHECK(mu_htn_init(&h, &iface, 8, 16));
+
+    /* method: mission(1) <- get_key(10), enter(30); no preconditions */
+    mu_htn_method m;
+    m.task_id = 1u;
+    m.cond_count = 0u;
+    m.subtask_count = 2u;
+    m.subtask_ids[0] = 10u; m.subtask_arg_counts[0] = 0u;
+    m.subtask_ids[1] = 30u; m.subtask_arg_counts[1] = 0u;
+    for(uint32_t i = 0; i < 2u; ++i)
+        for(uint32_t a = 0; a < MU_HTN_MAX_ARGS; ++a)
+            m.subtask_args[i][a] = 0u;
+    CHECK(mu_htn_add_method(&h, &m));
+
+    htn_world world = { 0u, 0u };
+    mu_htn_task top;
+    top.type = MU_HTN_COMPOUND;
+    top.id = 1u;
+    top.arg_count = 0u;
+    CHECK(mu_htn_plan(&h, &top, &world));
+    CHECK(h.plan_count == 2u);
+    CHECK(h.plan[0].id == 10u);
+    CHECK(h.plan[1].id == 30u);
+
+    /* execute: get_key sets has_key, enter succeeds */
+    CHECK(mu_htn_execute_plan(&h, &world));
+    CHECK(world.has_key == 1u);
+
+    mu_htn_destroy(&h);
+}
+
+/* =========================================================================
+ * mu_production
+ * ========================================================================= */
+
+typedef struct prod_world
+{
+    uint32_t facts;
+} prod_world;
+
+static bool prod_condition(const void* world, uint32_t fact)
+{
+    (void)world; (void)fact;
+    /* fact-set membership is already checked by the library; accept */
+    return true;
+}
+
+static void prod_action(void* world, uint32_t fact)
+{
+    prod_world* w = (prod_world*)world;
+    w->facts |= fact;
+}
+
+static void check_mu_production(void)
+{
+    prod_world world;
+    world.facts = 0u;
+
+    mu_prod_iface iface;
+    iface.condition = prod_condition;
+    iface.action = prod_action;
+    iface.ctx = &world;
+
+    mu_production p;
+    CHECK(mu_production_init(&p, &iface, 8, 64));
+
+    /* fact bits: 1 = A, 2 = B, 4 = C */
+    /* rule r1: A -> C (retract A, assert C) */
+    mu_prod_rule r1;
+    r1.id = 1u;
+    r1.conditions[0] = 1u; r1.cond_count = 1u;
+    r1.actions[0] = 4u; r1.act_count = 1u;
+    r1.enabled = 1u;
+    CHECK(mu_production_add_rule(&p, &r1));
+
+    mu_production_assert(&p, 1u); /* assert A */
+    CHECK(mu_production_contains(&p, 1u));
+
+    uint32_t fired = mu_production_fire_one(&p);
+    CHECK(fired != MU_INVALID_INDEX); /* r1 fired */
+    CHECK(!mu_production_contains(&p, 1u)); /* A retracted */
+    CHECK(mu_production_contains(&p, 4u)); /* C asserted */
+    CHECK(world.facts == 4u); /* action asserted C */
+
+    /* no more rules fire (A gone) */
+    CHECK(mu_production_fire_one(&p) == MU_INVALID_INDEX);
+
+    mu_production_destroy(&p);
+}
+
+/* =========================================================================
+ * mu_petri
+ * ========================================================================= */
+
+static void check_mu_petri(void)
+{
+    mu_petri_net net;
+    CHECK(mu_petri_init(&net, 4, 4));
+
+    /* places: 0=input, 1=processed, 2=output, 3=buffer */
+    mu_petri_set_tokens(&net, 0, 2u);
+
+    /* transition 0: pre[0:1], post[2:1]  (consume input, produce output) */
+    uint32_t t0;
+    CHECK(mu_petri_add_transition(&net, &t0));
+    CHECK(t0 == 0u);
+    CHECK(mu_petri_add_pre_arc(&net, 0u, 0u, 1u));
+    CHECK(mu_petri_add_post_arc(&net, 0u, 2u, 1u));
+
+    /* transition 1: pre[2:1], post[1:1]  (output -> processed) */
+    uint32_t t1;
+    CHECK(mu_petri_add_transition(&net, &t1));
+    CHECK(t1 == 1u);
+    CHECK(mu_petri_add_pre_arc(&net, 1u, 2u, 1u));
+    CHECK(mu_petri_add_post_arc(&net, 1u, 1u, 1u));
+
+    /* fire t0: input(2)->1, output(0)->1 */
+    CHECK(mu_petri_enabled(&net, 0u));
+    CHECK(mu_petri_fire(&net, 0u));
+    CHECK(mu_petri_tokens(&net, 0) == 1u);
+    CHECK(mu_petri_tokens(&net, 2) == 1u);
+
+    /* fire t1: output(1)->0, processed(0)->1 */
+    CHECK(mu_petri_enabled(&net, 1u));
+    CHECK(mu_petri_fire(&net, 1u));
+    CHECK(mu_petri_tokens(&net, 2) == 0u);
+    CHECK(mu_petri_tokens(&net, 1) == 1u);
+
+    /* input still has 1 token -> fire_any fires t0 (a side effect!) */
+    CHECK(mu_petri_fire_any(&net) == 0u);
+    CHECK(mu_petri_tokens(&net, 0) == 0u);
+    CHECK(mu_petri_tokens(&net, 2) == 1u);
+
+    /* now t1 enabled -> fire_any fires t1 */
+    CHECK(mu_petri_fire_any(&net) == 1u);
+    CHECK(mu_petri_tokens(&net, 2) == 0u);
+    CHECK(mu_petri_tokens(&net, 1) == 2u);
+
+    /* nothing enabled now */
+    CHECK(mu_petri_fire_any(&net) == MU_INVALID_INDEX);
+
+    mu_petri_destroy(&net);
+}
+
+/* =========================================================================
+ * mu_ngram
+ * ========================================================================= */
+
+static void check_mu_ngram(void)
+{
+    mu_ngram n;
+    CHECK(mu_ngram_init(&n, 3u)); /* trigram */
+
+    /* sequence: 1 2 3 4 5 */
+    uint32_t seq[] = { 1u, 2u, 3u, 4u, 5u };
+    mu_ngram_train(&n, seq, 5u);
+
+    /* context (1,2) -> token 3 */
+    uint64_t ctx = mu_ngram_pack_context((uint32_t[]){1u, 2u}, 2u);
+    float p3 = mu_ngram_prob(&n, ctx, 3u, 1.0f);
+    CHECK(p3 > 0.0f && p3 <= 1.0f);
+
+    /* distribution */
+    float dist[16];
+    uint32_t v = mu_ngram_distribution(&n, ctx, dist, 1.0f);
+    CHECK(v == n.vocab_size);
+
+    /* sample */
+    uint32_t tok = mu_ngram_sample(dist, v, 0.5f);
+    CHECK(tok < v);
+
+    /* recent context helper */
+    uint32_t recent[] = { 1u, 2u, 3u, 4u, 5u };
+    uint64_t rctx = mu_ngram_recent_context(&n, recent, 5u);
+    /* last 2 tokens: 4,5 */
+    uint64_t expect = mu_ngram_pack_context((uint32_t[]){4u, 5u}, 2u);
+    CHECK(rctx == expect);
+
+    mu_ngram_destroy(&n);
+}
+
+/* =========================================================================
+ * mu_genetic
+ * ========================================================================= */
+
+/* target: genes should all equal 7 */
+static float genetic_fitness(const uint32_t* genes, uint32_t length,
+                             void* ctx)
+{
+    (void)ctx;
+    uint32_t score = 0;
+    for(uint32_t i = 0; i < length; ++i)
+        if(genes[i] == 7u) ++score;
+    return (float)score;
+}
+
+static void genetic_init_gene(uint32_t* genes, uint32_t i, void* ctx,
+                              uint32_t seed)
+{
+    (void)ctx; (void)seed;
+    genes[i] = (i * 3u + 1u) % 16u;
+}
+
+static void check_mu_genetic(void)
+{
+    mu_genetic g;
+    CHECK(mu_genetic_init(&g, genetic_fitness, genetic_init_gene, NULL, NULL,
+                          16u, 8u, 16u, 42u));
+
+    mu_genetic_evaluate(&g);
+    uint32_t best = mu_genetic_best(&g);
+    CHECK(best < 16u);
+
+    /* evolve a few generations */
+    for(int gen = 0; gen < 5; ++gen)
+        mu_genetic_evolve(&g, 0.3f, 0.7f);
+
+    mu_genetic_evaluate(&g);
+    best = mu_genetic_best(&g);
+    CHECK(best < 16u);
+
+    mu_genetic_destroy(&g);
+}
+
+/* =========================================================================
+ * mu_possibility
+ * ========================================================================= */
+
+static void check_mu_possibility(void)
+{
+    mu_possibility_map m;
+    CHECK(mu_possibility_map_init(&m, 6u, 6u));
+
+    /* bit0 = STAND, bit1 = CROUCH, bit2 = COVER_LEFT, bit3 = FALLBACK */
+    const uint32_t STAND = 1u << 0u;
+    const uint32_t CROUCH = 1u << 1u;
+    const uint32_t COVER_LEFT = 1u << 2u;
+    const uint32_t FALLBACK = 1u << 3u;
+
+    mu_possibility_map_set_cell(&m, 1u, 1u, STAND);
+    mu_possibility_map_set_cell(&m, 2u, 2u, STAND | CROUCH);
+    mu_possibility_map_set_cell(&m, 3u, 3u, COVER_LEFT);
+
+    CHECK(mu_possibility_map_has(&m, 1u, 1u, STAND, MU_POSS_MATCH_ALL));
+    CHECK(mu_possibility_map_has(&m, 1u, 1u, CROUCH, MU_POSS_MATCH_ALL) ==
+          false);
+    CHECK(mu_possibility_map_has(&m, 2u, 2u, STAND | CROUCH,
+                                 MU_POSS_MATCH_ALL));
+    CHECK(mu_possibility_map_has(&m, 2u, 2u, STAND, MU_POSS_MATCH_ANY));
+    CHECK(mu_possibility_map_has(&m, 0u, 0u, STAND, MU_POSS_MATCH_ANY) ==
+          false);
+
+    /* region OR: paint a 2x2 block with FALLBACK */
+    mu_possibility_map_region_or(&m, 0u, 0u, 1u, 1u, FALLBACK);
+    CHECK(mu_possibility_map_cell(&m, 0u, 0u) & FALLBACK);
+    CHECK(mu_possibility_map_cell(&m, 1u, 1u) & FALLBACK);
+    CHECK((mu_possibility_map_cell(&m, 2u, 2u) & FALLBACK) == 0u);
+
+    /* count cells matching ANY of {STAND,CROUCH} */
+    uint32_t n_any = mu_possibility_map_count(&m, STAND | CROUCH,
+                                              MU_POSS_MATCH_ANY);
+    /* cells with stand/crouch: (1,1),(2,2) -> 2 */
+    CHECK(n_any == 2u);
+
+    /* count cells matching ALL of {STAND,CROUCH}: only (2,2) */
+    uint32_t n_all = mu_possibility_map_count(&m, STAND | CROUCH,
+                                              MU_POSS_MATCH_ALL);
+    CHECK(n_all == 1u);
+
+    /* find first */
+    uint32_t fx = 0, fy = 0;
+    CHECK(mu_possibility_map_find_first(&m, FALLBACK, MU_POSS_MATCH_ANY,
+                                        &fx, &fy));
+    CHECK(fx == 0u && fy == 0u);
+
+    /* flood fill: seed cells having STAND, spread FALLBACK, no blocker */
+    uint32_t filled =
+        mu_possibility_map_flood(&m, STAND, MU_POSS_MATCH_ANY, FALLBACK, 0u);
+    CHECK(filled > 0u);
+    /* neighbors of seeded stand cells should now have FALLBACK */
+    CHECK((mu_possibility_map_cell(&m, 0u, 1u) & FALLBACK) ||
+          (mu_possibility_map_cell(&m, 2u, 1u) & FALLBACK) ||
+          (mu_possibility_map_cell(&m, 1u, 0u) & FALLBACK) ||
+          (mu_possibility_map_cell(&m, 1u, 2u) & FALLBACK));
+
+    /* flood with a blocker: blocker bit is COVER_LEFT; seeds with STAND,
+     * but (3,3) has COVER_LEFT so it won't be crossed; still other stand
+     * cells fill. */
+    mu_possibility_map_clear(&m);
+    mu_possibility_map_set_cell(&m, 1u, 1u, STAND);
+    mu_possibility_map_set_cell(&m, 3u, 3u, STAND | COVER_LEFT);
+    filled = mu_possibility_map_flood(&m, STAND, MU_POSS_MATCH_ANY, FALLBACK,
+                                      COVER_LEFT);
+    CHECK(filled > 0u);
+    /* (3,3) itself is a seed with blocker -> not crossed into, but it IS a
+     * seed so it gets FALLBACK applied? No: blocker check applies to
+     * neighbors, not the seed. Seeds are visited regardless. */
+    CHECK((mu_possibility_map_cell(&m, 3u, 3u) & FALLBACK) != 0u);
+
+    mu_possibility_map_destroy(&m);
+}
+
+/* =========================================================================
+ * mu_constraint
+ * ========================================================================= */
+
+/* x != y */
+static bool csp_neq(uint32_t a, uint32_t b, void* ctx)
+{
+    (void)ctx;
+    return a != b;
+}
+
+/* x < y */
+static bool csp_lt(uint32_t a, uint32_t b, void* ctx)
+{
+    (void)ctx;
+    return a < b;
+}
+
+static void check_mu_constraint(void)
+{
+    mu_csp c;
+    CHECK(mu_csp_init(&c, 8u));
+
+    uint32_t x = 0u, y = 0u, z = 0u;
+    uint32_t dx[] = {1u, 2u, 3u}; /* x */
+    uint32_t dy[] = {1u, 2u};     /* y */
+    uint32_t dz[] = {2u, 3u};     /* z */
+    CHECK(mu_csp_add_var(&c, dx, 3u, &x));
+    CHECK(mu_csp_add_var(&c, dy, 2u, &y));
+    CHECK(mu_csp_add_var(&c, dz, 2u, &z));
+
+    /* x != y, x < z, y != z  -> solution x=1,y=2,z=3 */
+    CHECK(mu_csp_add_constraint(&c, x, y, csp_neq, NULL));
+    CHECK(mu_csp_add_constraint(&c, x, z, csp_lt, NULL));
+    CHECK(mu_csp_add_constraint(&c, y, z, csp_neq, NULL));
+
+    uint32_t assign[8];
+    for(uint32_t i = 0; i < 8u; ++i)
+        assign[i] = 0u;
+    CHECK(mu_csp_solve(&c, assign, UINT32_MAX));
+
+    /* verify solution satisfies all constraints */
+    CHECK(assign[x] != assign[y]);
+    CHECK(assign[x] < assign[z]);
+    CHECK(assign[y] != assign[z]);
+    CHECK(assign[x] == 1u || assign[x] == 2u || assign[x] == 3u);
+    CHECK(assign[y] == 1u || assign[y] == 2u);
+    CHECK(assign[z] == 2u || assign[z] == 3u);
+
+    mu_csp_destroy(&c);
+}
+
+/* =========================================================================
+ * mu_stochastic_grammar
+ * ========================================================================= */
+
+static void check_mu_stochastic_grammar(void)
+{
+    mu_grammar g;
+    CHECK(mu_grammar_init(&g));
+    mu_grammar_set_start(&g, 1u); /* S: sentence */
+
+    /* Non-terminals: 1=S, 2=NP, 3=VP, 4=Det, 5=N, 6=V, 7=Pro
+     * Terminals: 100+=words (never added as symbols -> always terminals) */
+
+    uint32_t rhs_s[] = {2u, 3u};
+    CHECK(mu_grammar_add_production(&g, 1u, rhs_s, 2u, 1.0f)); /* S -> NP VP */
+    uint32_t rhs_np1[] = {4u, 5u};
+    CHECK(mu_grammar_add_production(&g, 2u, rhs_np1, 2u, 0.5f)); /* NP -> Det N */
+    uint32_t rhs_np2[] = {7u};
+    CHECK(mu_grammar_add_production(&g, 2u, rhs_np2, 1u, 0.5f)); /* NP -> Pro */
+    uint32_t rhs_vp1[] = {6u, 2u};
+    CHECK(mu_grammar_add_production(&g, 3u, rhs_vp1, 2u, 0.5f)); /* VP -> V NP */
+    uint32_t rhs_vp2[] = {6u};
+    CHECK(mu_grammar_add_production(&g, 3u, rhs_vp2, 1u, 0.5f)); /* VP -> V */
+    uint32_t rhs_det[] = {100u};
+    CHECK(mu_grammar_add_production(&g, 4u, rhs_det, 1u, 1.0f)); /* Det -> the */
+    uint32_t rhs_n1[] = {101u};
+    CHECK(mu_grammar_add_production(&g, 5u, rhs_n1, 1u, 0.5f)); /* N -> dog */
+    uint32_t rhs_n2[] = {102u};
+    CHECK(mu_grammar_add_production(&g, 5u, rhs_n2, 1u, 0.5f)); /* N -> cat */
+    uint32_t rhs_v1[] = {103u};
+    CHECK(mu_grammar_add_production(&g, 6u, rhs_v1, 1u, 0.5f)); /* V -> runs */
+    uint32_t rhs_v2[] = {104u};
+    CHECK(mu_grammar_add_production(&g, 6u, rhs_v2, 1u, 0.5f)); /* V -> sleeps */
+    uint32_t rhs_pr1[] = {105u};
+    CHECK(mu_grammar_add_production(&g, 7u, rhs_pr1, 1u, 0.5f)); /* Pro -> he */
+    uint32_t rhs_pr2[] = {106u};
+    CHECK(mu_grammar_add_production(&g, 7u, rhs_pr2, 1u, 0.5f)); /* Pro -> she */
+
+    mu_grammar_rng rng;
+    mu_grammar_rng_seed(&rng, 12345u);
+
+    uint32_t out[64];
+    uint32_t n = mu_grammar_derive(&g, &rng, 16u, out, 64);
+    CHECK(n > 0u && n <= 64u);
+    for(uint32_t i = 0; i < n; ++i)
+        CHECK(out[i] >= 100u); /* all terminals */
+
+    /* depth bound: max_depth 0 => root's children exceed depth => nothing */
+    uint32_t n2 = mu_grammar_derive(&g, &rng, 0u, out, 64);
+    CHECK(n2 == 0u);
+
+    mu_grammar_destroy(&g);
+}
+
+/* =========================================================================
+ * mu_lsystem
+ * ========================================================================= */
+
+static void check_mu_lsystem(void)
+{
+    mu_lsystem l;
+    CHECK(mu_lsystem_init(&l, 4096u));
+
+    /* Koch curve: F -> F+F--F+F, angle 60 deg */
+    CHECK(mu_lsystem_set_axiom(&l, "F"));
+    CHECK(mu_lsystem_add_rule(&l, 'F', "F+F--F+F"));
+
+    uint32_t iters = mu_lsystem_iterate_n(&l, 1u);
+    CHECK(iters == 1u);
+    /* "F+F--F+F" = 8 symbols */
+    CHECK(mu_lsystem_length(&l) == 8u);
+    CHECK(mu_lsystem_string(&l)[0] == 'F');
+
+    /* interpret to segments */
+    mu_lsystem_segment segs[64];
+    uint32_t n = mu_lsystem_interpret(&l, 1.0f, 3.14159265f / 3.0f, segs, 64);
+    CHECK(n > 0u && n <= 64u);
+    /* every drawn segment should have positive length */
+    for(uint32_t i = 0; i < n; ++i)
+    {
+        float dx = segs[i].x1 - segs[i].x0;
+        float dy = segs[i].y1 - segs[i].y0;
+        CHECK(dx * dx + dy * dy > 0.0f);
+    }
+
+    /* iterate more: length grows (each F -> 5 symbols, others kept) */
+    uint32_t len_before = mu_lsystem_length(&l);
+    CHECK(mu_lsystem_iterate(&l));
+    CHECK(mu_lsystem_length(&l) > len_before);
+
+    /* reset returns to axiom */
+    mu_lsystem_reset(&l);
+    CHECK(mu_lsystem_length(&l) == 1u);
+    CHECK(mu_lsystem_string(&l)[0] == 'F');
+
+    /* override rule */
+    CHECK(mu_lsystem_add_rule(&l, 'F', "F"));
+    CHECK(mu_lsystem_iterate(&l));
+    CHECK(mu_lsystem_length(&l) == 1u);
+
+    /* Dragon curve: FX -> X+YF+, -FX-Y */
+    mu_lsystem_destroy(&l);
+    CHECK(mu_lsystem_init(&l, 8192u));
+    CHECK(mu_lsystem_set_axiom(&l, "FX"));
+    CHECK(mu_lsystem_add_rule(&l, 'X', "X+YF+"));
+    CHECK(mu_lsystem_add_rule(&l, 'Y', "-FX-Y"));
+    CHECK(mu_lsystem_iterate_n(&l, 2u));
+    CHECK(mu_lsystem_length(&l) > 2u);
+    n = mu_lsystem_interpret(&l, 1.0f, 3.14159265f / 2.0f, segs, 64);
+    CHECK(n > 0u && n <= 64u);
+
+    mu_lsystem_destroy(&l);
+}
+
+/* =========================================================================
+ * mu_reaction_diffusion
+ * ========================================================================= */
+
+static void check_mu_reaction_diffusion(void)
+{
+    mu_rd_grid g;
+    CHECK(mu_rd_init(&g, 32u, 32u));
+    CHECK(mu_rd_width(&g) == 32u);
+    CHECK(mu_rd_height(&g) == 32u);
+
+    mu_rd_seed(&g);
+
+    /* after seeding: center region has V > 0, edges have V == 0 */
+    CHECK(mu_rd_get_v(&g, 0u, 0u) == 0.0f);
+    CHECK(mu_rd_get_v(&g, 16u, 16u) > 0.0f);
+    CHECK(mu_rd_get_u(&g, 16u, 16u) > 0.0f);
+
+    /* all values in [0,1] */
+    for(uint32_t y = 0; y < 32u; ++y)
+    {
+        for(uint32_t x = 0; x < 32u; ++x)
+        {
+            float u = mu_rd_get_u(&g, x, y);
+            float v = mu_rd_get_v(&g, x, y);
+            CHECK(u >= 0.0f && u <= 1.0f);
+            CHECK(v >= 0.0f && v <= 1.0f);
+        }
+    }
+
+    /* step a few times; patterns should emerge (values change) */
+    float v_center_before = mu_rd_get_v(&g, 16u, 16u);
+    mu_rd_run(&g, 10u);
+    float v_center_after = mu_rd_get_v(&g, 16u, 16u);
+    CHECK(v_center_after >= 0.0f && v_center_after <= 1.0f);
+    CHECK(v_center_before != v_center_after);
+
+    /* different parameters -> different behavior; classic spot params */
+    mu_rd_set_params(&g, 0.16f, 0.08f, 0.060f, 0.062f, 1.0f);
+    mu_rd_seed(&g);
+    mu_rd_run(&g, 50u);
+
+    /* some cell in the middle should have moved away from seed values */
+    int any_changed = 0;
+    for(uint32_t y = 10u; y < 22u && !any_changed; ++y)
+    {
+        for(uint32_t x = 10u; x < 22u && !any_changed; ++x)
+        {
+            if(mu_rd_get_u(&g, x, y) != 1.0f || mu_rd_get_v(&g, x, y) != 0.0f)
+                any_changed = 1;
+        }
+    }
+    CHECK(any_changed);
+
+    mu_rd_destroy(&g);
+}
+
 int main(void)
 {
     printf("=== mu macros ===\n");
@@ -1562,6 +3024,33 @@ int main(void)
         for (uint32_t i = 0; i < 131u; ++i)
             CHECK(svb_out[i] == svb_in[i]);
     }
+
+    /* --- new modules --- */
+    check_mu_files();
+    check_mu_grid();
+    check_mu_timeline();
+    check_mu_geom();
+    check_mu_camera();
+    check_mu_particles();
+    check_mu_behavior_fsm();
+    check_mu_behavior_btree();
+    check_mu_behavior_utility();
+    check_mu_blackboard();
+    check_mu_stats();
+    check_mu_small_vec();
+    check_mu_sync();
+    check_mu_influence();
+    check_mu_mcts();
+    check_mu_htn();
+    check_mu_production();
+    check_mu_petri();
+    check_mu_ngram();
+    check_mu_genetic();
+    check_mu_possibility();
+    check_mu_constraint();
+    check_mu_stochastic_grammar();
+    check_mu_lsystem();
+    check_mu_reaction_diffusion();
 
     if (failures == 0)
         printf("\nAll checks passed.\n");

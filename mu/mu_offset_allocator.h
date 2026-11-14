@@ -122,7 +122,7 @@ OA_StorageReportFull oa_storage_report_full(const OA_Allocator* allocator);
 #ifdef DEBUG
 void oa_debug_validate(const OA_Allocator* allocator);
 #else
-static inline void oa_debug_validate(const OA_Allocator* allocator)
+MU_INLINE void oa_debug_validate(const OA_Allocator* allocator)
 {
     (void)allocator;
 }

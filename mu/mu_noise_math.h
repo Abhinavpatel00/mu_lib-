@@ -1,5 +1,4 @@
-#ifndef MU_NOISE_MATH_H
-#define MU_NOISE_MATH_H
+#pragma once
 
 #if defined(__clang__)
 #define MU_NOISE_BATCH_SIMD _Pragma("clang loop vectorize(enable)")
@@ -4633,4 +4632,4 @@ MU_INLINE float mu_noise_worley3_falloff(float x, float y, float z, uint32_t see
 }
 #endif
 
-#endif /* MU_NOISE_MATH_H */
+

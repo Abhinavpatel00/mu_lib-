@@ -1,6 +1,5 @@
 // Minimalist container library (C99 single header)
-#ifndef MU_MIN_CONTAINERS_H
-#define MU_MIN_CONTAINERS_H
+#pragma once
 
 #include <stddef.h>
 #include <stdint.h>
@@ -514,4 +513,4 @@ MU_INLINE uint32_t mu_index_freelist_pop(mu_index_link *links, uint32_t head)
 
 MU_END_EXTERN_C
 
-#endif // MU_MIN_CONTAINERS_H
+

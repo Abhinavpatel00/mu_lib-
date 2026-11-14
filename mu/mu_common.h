@@ -1,6 +1,4 @@
 #pragma once
-#ifndef MU_COMMON_H
-#define MU_COMMON_H
 
 /*
  * mu_common.h — numeric and bit helpers for the core mu/ family.
@@ -143,4 +141,4 @@ MU_INLINE uint32_t mu_popcount_u32(uint32_t x)
 
 MU_END_EXTERN_C
 
-#endif /* MU_COMMON_H */
+

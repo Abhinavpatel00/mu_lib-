@@ -39,14 +39,26 @@ same two skills drive the new `src/vk_v2.h` (§16–§19) and the audit in
 | `toon.slang` | half/wrap Lambert, soft cel bands, ramps, rims, banded Blinn, hair highlight, cross-hatch, outlines, one-call `mu_toon_shade` | `common`, `quantize` |
 | `shadows.slang` | 3×3 PCF, bilinear PCF (4 taps), 16-tap Gather box PCF, rotated Poisson PCF, PCSS, VSM/ESM, cascade select/blend/fade, bias helpers | `common`, `brdf_util` |
 | `noise.slang` | integer-hash value/gradient noise, simplex2D, Worley F1/F2, curl, fbm/ridged/turbulence, domain warp, marble | `common` |
+| **`proc_noise.slang`** | spot noise (Gaussian/cone), Gabor exp2+cos, flow fBM per-octave rotation, Cramer-rule Voronoi exp2+log2, Minkowski p-norm pow, voronoi edge, CA life/totalistic/Brian, ridged/hybrid Musgrave pow, rank-1 lattice, Fibonacci disk | `noise`, `common` |
+| **`proc_model.slang`** | L-system turtle → segments + sdf2, Gray-Scott rd_step/rd_seed, metaball kernel/field/sdf, superformula r/2/sdf2, phyllotaxis disk/sphere, space-colonize attract/claim | `noise`, `common` |
+| **`proc_texture.slang`** | wood, marble vein, brick/tile running bond, fabric weave, leather grain, granite speckle, caustic, fire, smoke, nebula | `proc_noise`, `common` |
+| **`proc_patterns.slang`** | repeat cell/mirror, quasicrystal 5/7-fold, moiré2, interference rings, star2 + star grid, interlace | `proc_noise`, `common` |
+| **`proc_clouds.slang`** | cumulus, stratus, cirrus cloud recipes, layered cloud blend | `proc_noise`, `common` |
+| **`proc_ca.slang`** | Wolfram elementary CA (Rule 30/110), 2D cyclic CA, Wireworld, sandpile | `common` |
+| **`proc_voronoi.slang`** | Manhattan/Chebyshev/Minkowski Voronoi, fractal fBm Voronoi, cell ID, edge distance | `proc_noise`, `common` |
+| **`proc_shapes.slang`** | star, heart, cross, superellipse 2D SDFs | `common` |
+| **`proc_curves.slang`** | Lissajous, hypotrochoid (spirograph), rose, epitrochoid stroke SDFs | `common` |
+| **`proc_blue_noise.slang`** | blue noise 2D/3D, void-and-cluster dither, Poisson disk (Fibonacci), blue jitter sampling | `proc_noise`, `common` |
+| **`proc_terrain.slang`** | ridged multifractal, valley noise, terrace/step, domain-warped heightmap, erosion, biome blend | `proc_noise`, `common` |
+| **`proc_flowmap.slang`** | curl flow noise, advection, flow-map distortion, Gerstner water surface, foam, caustic ribbons | `proc_noise`, `common` |
 | `sdf.slang` | 2D/3D primitives, boolean + smooth-min ops, repetition with hoisted inverse, generic tetrahedron normals, sphere tracing, **cone-tracing budget + analytic last step**, soft shadow, AO | `common` |
 | `post.slang` | exposure, 8 tonemappers, dither, CAS/unsharp, colour grading, Karis bloom, depth linearize, position reconstruction, SSAO helpers | `common`, `brdf_util` |
 | **`dispatch.slang`** | GFX12 occupancy/format constants, 32-B sector accounting, Little's-law bytes-in-flight, pass bandwidth in µs, halo economics, one fullscreen triangle, negated-Y viewport helpers, **Bavoil thread-group tiling** (general + pow2) | `common` |
 | **`wave.slang`** | `mu_wave_size` (never hardcode 32), any/all/sum/max/min, **ballot compaction** (`mbcnt_amd`), broadcast/shuffle, fundamental-domain sample phases, `N_eff` noise budget | `common` |
 | **`fp16.slang`** | explicit paired `half2`/`half4` math, colour/UV storage, the three fp16 ledgers and their device gates | `common`, `packing` |
 | **`format.slang`** | `FMT_*` byte sizes (mirrors `src/vk_v2.h`), target/pass byte budgets, exact sRGB encode, snorm/gamma/depth notes | `common` |
-| `tests/probe.slang` | instantiates every public function; the regression target | all 14 |
-| `tests/measure.py` | recompiles tiny TUs, prints the measured SPIR-V table **and an A/B delta table** | all 14 |
+| `tests/probe.slang` | instantiates every public function; the regression target | all 26 |
+| `tests/measure.py` | recompiles tiny TUs, prints the measured SPIR-V table **and an A/B delta table** | all 26 |
 | `tests/validate_math.py` | Python ports: error bounds, encode/decode pairs, SDF sign equivalence, tiling bijection, budgets | — |
 
 ---
@@ -189,6 +201,14 @@ Reading the table:
   variant is **6756 ops and 0 control-flow ops**. The absolute number grew from
   6861 because four new modules and ~90 new public helpers were added; the
   per-helper savings are below.
+
+  **Op-count measurement pending:** `slangc` is not available on this system,
+  so the counts above predate the twelve new modules (`proc_noise`,
+  `proc_model`, `proc_texture`, `proc_patterns`, `proc_clouds`, `proc_ca`,
+  `proc_voronoi`, `proc_shapes`, `proc_curves`, `proc_blue_noise`,
+  `proc_terrain`, `proc_flowmap`). Re-run `measure.py` once a `slangc`
+  toolchain is available to update this table and append the new modules'
+  op counts.
 - `shader_scan.py shaders/mu`: **54 findings, all `info`; 0 medium / low /
   high / critical** (was 67 with 3 medium `sign-call` and 6 low). `vk_scan.py
   src`: 0 findings.

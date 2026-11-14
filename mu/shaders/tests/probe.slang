@@ -26,6 +26,18 @@
 #include "mu/toon.slang"
 #include "mu/shadows.slang"
 #include "mu/noise.slang"
+#include "mu/proc_noise.slang"
+#include "mu/proc_model.slang"
+#include "mu/proc_texture.slang"
+#include "mu/proc_patterns.slang"
+#include "mu/proc_clouds.slang"
+#include "mu/proc_ca.slang"
+#include "mu/proc_voronoi.slang"
+#include "mu/proc_shapes.slang"
+#include "mu/proc_curves.slang"
+#include "mu/proc_blue_noise.slang"
+#include "mu/proc_terrain.slang"
+#include "mu/proc_flowmap.slang"
 #include "mu/sdf.slang"
 #include "mu/post.slang"
 #include "mu/dispatch.slang"
@@ -37,6 +49,9 @@ Texture2D<float>          g_shadow_depth;
 SamplerComparisonState    g_shadow_cmp;
 SamplerState              g_shadow_samp;
 ByteAddressBuffer         g_packed_bytes;
+
+struct ColonTip { float2 p; float2 dir; int alive; };
+RWStructuredBuffer<ColonTip> g_tips;
 
 struct MuProbeField : IMuSdf3
 {
@@ -255,6 +270,122 @@ void cs(uint3 tid : SV_DispatchThreadID,
     MU_A1(mu_fbm4(p2, 2.0, 0.5)); MU_A1(mu_ridged4(p2, 2.0, 0.5));
     MU_A1(mu_turbulence4(p2, 2.0, 0.5));
     MU_A3(mu_domain_warp2(p2, 0.3).xyx); MU_A1(mu_marble(p2, 8.0, 0.4));
+
+    /* ----------------------------------------------------- proc_noise.slang */
+    MU_A1(mu_spot_noise2(p2, 1u, 4, 0.4));
+    MU_A1(mu_gabor2(p2, 4.0, 0.7, 2.0, 0.5, 1u));
+    MU_A1(mu_flow_fbm2(p2, 2.0, 0.5, 0.6, 4, 1u));
+    float2 vc = mu_voronoi_cramer2(p2, 1u, 4.0);
+    MU_A1(vc.x); MU_A1(vc.y);
+    MU_A1(mu_minkowski2(p2, float2(0.5), 2.0));
+    MU_A1(mu_voronoi_edge2(p2, 1u, 1.0, 2.0));
+    MU_A1(mu_ca_life(1, 3)); MU_A1(mu_ca_totalistic(0, 3, 3, 3));
+    MU_A1(mu_ridged_mf2(p2, 1u, 4, 2.0, 0.5, 1.0));
+    MU_A1(mu_hybrid_mf2(p2, 1u, 4, 2.0, 0.5, 1.0));
+    MU_A1(mu_rank1_lattice(idx, 64u, float2(0.414, 0.618)).x);
+    MU_A3(mu_phyllotaxis_disk(idx & 63u, 64u).xyx);
+
+    /* ----------------------------------------------------- proc_model.slang */
+    {
+        Texture2D<uint> dummy_tex;
+        SamplerState dummy_samp;
+        MU_A1(mu_lsystem_sdf2(dummy_tex, dummy_samp, 0, p2, 1.0, 1.0, 0.1));
+    }
+    MU_A1(mu_meta_kernel(p2, 0.5));
+    MU_A1(mu_superformula_r(0.7, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0));
+    MU_A3(mu_superformula2(0.7, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0).xyx);
+    MU_A1(mu_superformula_sdf2(p2, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0));
+    MU_A3(mu_phyllotaxis_disk(idx & 63u, 64u).xyx);
+    MU_A3(mu_phyllotaxis_sphere(idx & 63u, 64u));
+    float2 att = mu_colonize_attract(p2, float2(0.5), 0.4);
+    MU_A3(att.xyx);
+    MU_A1(mu_colonize_claim(p2, g_tips, 4, 0.4, int2(idx, 0)));
+
+    /* ----------------------------------------------------- proc_texture.slang */
+    MU_A1(mu_wood(p2, 8.0, 4.0, 0.3, 1u, float2(1.0, 0.0)));
+    MU_A1(mu_marble(p2, 8.0, 0.4));
+    MU_A1(mu_marble_vein(p2, 8.0, 0.4, 0.5, 1u));
+    MU_A1(mu_brick(p2, 0.2, 0.1, 0.5, 0.05).y);
+    MU_A1(mu_fabric(p2, 8.0, 0.2, 0.3, 1u));
+    MU_A1(mu_leather(p2, 4.0, 0.3, 1u));
+    MU_A1(mu_granite(p2, 4.0, 2.0, 1u));
+    MU_A1(mu_caustic(p2, x, 1u));
+    MU_A1(mu_fire(p2, x, 4.0, 1u));
+    MU_A1(mu_smoke(p2, x, 4.0, 1u));
+    MU_A1(mu_nebula(p2, x, 1u));
+
+    /* ---------------------------------------------------- proc_patterns.slang */
+    MU_A3(mu_repeat_cell(p2, float2(1.0), float2(1.0)).xyx);
+    MU_A3(mu_repeat_mirror(p2, float2(1.0)).xyx);
+    MU_A1(mu_quasicrystal5(p2, 4.0, 0.0));
+    MU_A1(mu_quasicrystal7(p2, 4.0, 0.0));
+    MU_A1(mu_moire2(p2, 4.0, 4.1, 0.1, 0.0));
+    MU_A1(mu_interference_rings(p2, float2(-0.3), float2(0.3), 8.0, 0.0));
+    MU_A1(mu_star2(float2(0.0), p2, 5, 0.4, 0.1));
+    MU_A1(mu_star_grid(p2, 0.4, 6, 0.2, 0.05, 1u));
+    MU_A1(mu_interlace(p2, 4.0, 0.1, 0.0, 1u));
+
+    /* ---------------------------------------------------- proc_clouds.slang */
+    MU_A1(mu_cloud_cumulus(p2, x, 4.0, 1u));
+    MU_A1(mu_cloud_stratus(p2, x, 4.0, 1u));
+    MU_A1(mu_cloud_cirrus(p2, x, 4.0, 1.0, 0.2, 1u));
+    MU_A1(mu_cloud_layer(p2, x, 4.0, 1.0, 1u));
+
+    /* ------------------------------------------------------ proc_ca.slang */
+    MU_A1(mu_ca_rule30(1, 0, 1));
+    MU_A1(mu_ca_rule110_step(1, 0, 1));
+    MU_A1(mu_ca_cyclic(1, 4, 2, 3, 0, 1));
+    MU_A1(mu_ca_wireworld(3, 1));
+    MU_A1(mu_sandpile_topple(6).x);
+    MU_A1(mu_sandpile_topple(6).y);
+
+    /* -------------------------------------------------- proc_voronoi.slang */
+    MU_A1(mu_worley2_manhattan(p2, 1.0, 1u).x);
+    MU_A1(mu_worley2_chebyshev(p2, 1.0, 1u).x);
+    MU_A1(mu_worley2_minkowski(p2, 1.0, 1.5, 1u).x);
+    MU_A1(mu_worley2_fbm(p2, 1.0, 3, 2.0, 0.5, 1u));
+    MU_A1(mu_worley2_cellid(p2, 1.0, 1u));
+    MU_A1(mu_worley2_edge(p2, 1.0, 1u));
+
+    /* -------------------------------------------------- proc_shapes.slang */
+    MU_A1(mu_sd_star2(p2, 5, 0.5, 0.2));
+    MU_A1(mu_sd_heart2(p2, 1.0));
+    MU_A1(mu_sd_cross2(p2, 0.1, 0.6));
+    MU_A1(mu_sd_superellipse2(p2, 0.5, 0.5, 4.0));
+
+    /* -------------------------------------------------- proc_curves.slang */
+    MU_A1(mu_sd_lissajous2(p2, 3, 2, 0.0, 0.02, 8));
+    MU_A1(mu_sd_hypotrochoid2(p2, 1.0, 0.4, 0.3, 0.02, 8));
+    MU_A1(mu_sd_rose2(p2, 5, 1, 0.02, 8));
+    MU_A1(mu_sd_epitrochoid2(p2, 1.0, 0.4, 0.3, 0.02, 8));
+
+    /* ------------------------------------------------ proc_blue_noise.slang */
+    MU_A1(mu_blue_noise2(p2, 1u));
+    MU_A1(mu_blue_noise3(p3, 1u));
+    MU_A1(mu_dither_blue2(p2, 1u, 4));
+    MU_A3(mu_poisson_disk2(idx & 63u, 64u).xyx);
+    MU_A3(mu_poisson_disk_sphere(idx & 63u, 64u));
+    MU_A3(mu_blue_jitter2(idx & 63u, 64u, 1u, 1u).xyx);
+
+    /* ------------------------------------------------- proc_terrain.slang */
+    MU_A1(mu_terrain_ridge(p2, 1u, 4, 2.0, 0.5, 1.0, 1.0));
+    MU_A1(mu_terrain_valley(p2, 1u, 4, 2.0, 0.5, 1.0, 1.0));
+    MU_A1(mu_terrain_terrace(p2, 1u, 4, 2.0, 0.5, 1.0, 1.0, 8));
+    MU_A1(mu_terrain_heightmap(p2, 1u, 4, 2.0, 0.5, 0.3, 1.0));
+    MU_A1(mu_terrain_erode(p2, 0.5, 0.3, 0.4));
+    MU_A3(mu_terrain_biome(0.5, 0.7, 6).xyx);
+
+    /* ------------------------------------------------- proc_flowmap.slang */
+    MU_A3(mu_flow_noise2(p2, 4.0, x, 1u).xyx);
+    MU_A3(mu_flow_advect(p2, float2(0.5, 0.3), 0.1).xyx);
+    {
+        Texture2D<float2> dummy_flow;
+        SamplerState dummy_flow_samp;
+        MU_A3(mu_flow_distort(p2, dummy_flow, dummy_flow_samp, 0.1).xyx);
+    }
+    MU_A3(mu_water_surface(p2, x, 1.0, 0.3, 0.5, 4).xyz);
+    MU_A1(mu_water_foam(p2, x, 4.0, 1.0, 1u));
+    MU_A1(mu_caustic_ribbons(p2, x, 4.0, 0.3, 0.5, 1u));
 
     /* -------------------------------------------------------------- sdf.slang */
     MU_A1(mu_sd_union(0.3,0.5)); MU_A1(mu_sd_subtract(0.3,0.5));

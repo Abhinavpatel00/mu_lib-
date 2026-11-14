@@ -1,5 +1,4 @@
-#ifndef MU_TASK_SCHEDULER_H
-#define MU_TASK_SCHEDULER_H
+#pragma once
 
 /*
     mu_task_scheduler.h
@@ -1044,4 +1043,4 @@ MU_INLINE bool mu_sched_parallel_for(mu_task_scheduler* s,
 }
 #endif
 
-#endif /* MU_TASK_SCHEDULER_H */
+

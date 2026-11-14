@@ -1,5 +1,4 @@
-#ifndef MU_ROGUELIKE_H
-#define MU_ROGUELIKE_H
+#pragma once
 
 /*
 	mu_roguelike.h
@@ -2658,4 +2657,4 @@ MU_INLINE int mu_rog_scheduler_pop(mu_rog_scheduler* s, mu_rog_sched_event* out)
 }
 #endif
 
-#endif /* MU_ROGUELIKE_H */
+

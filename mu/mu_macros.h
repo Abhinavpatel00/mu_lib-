@@ -1,6 +1,4 @@
 #pragma once
-#ifndef MU_MACROS_H
-#define MU_MACROS_H
 
 /* POSIX feature test, before the first system header of the whole family.
  *
@@ -561,4 +559,4 @@ typedef int MU_LOCK_CAP;
 
 
 
-#endif /* MU_MACROS_H */
+

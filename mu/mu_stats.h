@@ -1,256 +1,241 @@
 #pragma once
 
+/*
+===============================================================================
+
+mu_stats.h — running statistics + fixed-bucket histogram (percentiles).
+
+DOD profiling primitive (from the DOD skill's profiling chapter):
+- Welford's online algorithm: min/max/mean/variance in one pass, no sample
+  storage.
+- Fixed-bucket log-spaced histogram for percentiles (p50/p90/p99) without
+  storing individual samples — constant memory, O(buckets) query.
+
+No allocation after init. Canonical surface: init / init_static / destroy /
+reset, push, percentile, count/min/max/mean/variance/stddev.
+
+===============================================================================
+*/
+
 #include "mu_common.h"
 
-/* ---------------------------------------------------------------------------
- * mu_stats / mu_histogram — streaming summary + log-bucket percentiles.
- *
- * WHY: the profiling chapter of the performance skill. A mean alone hides the
- * thing that actually hurts (a p99 hitch), and storing every sample to get
- * percentiles costs O(n) memory. This does both cheaply:
- *
- *   mu_stats      Welford running mean/variance/min/max — O(1) memory, O(1)
- *                 per sample, numerically stable (no catastrophic cancellation
- *                 from summing then subtracting).
- *
- *   mu_histogram  HDR-style log-linear buckets: the value's binary exponent
- *                 picks an octave, its top mantissa bits pick a sub-bucket
- *                 inside that octave. Relative precision is constant
- *                 (1/16 of an octave) across the whole range, so a 0.1 ms
- *                 frame and a 10 s stall both land somewhere useful.
- *
- * PER-SAMPLE COST: one double add for Welford, and for the histogram one
- * uint64 bit-shuffle (extract exponent + mantissa from the IEEE-754 fields) —
- * no log(), no pow(), no libm. So this is safe to call inside a frame's
- * hottest measured scope.
- *
- * CONTRACT: single-threaded. Reset clears everything.
- * --------------------------------------------------------------------------- */
+#include <math.h>
 
-/* -------------------------------------------------------------------------- *
- * Running statistics (Welford)
- * -------------------------------------------------------------------------- */
+MU_BEGIN_EXTERN_C
 
 typedef struct mu_stats
 {
-    double   mean;   /* running mean                                          */
-    double   m2;     /* running sum of squared deviations                     */
+    uint64_t count;
+    double   mean;
+    double   m2;        /* sum of squares of differences from the mean      */
     double   min;
     double   max;
-    uint64_t count;
+
+    /* log-spaced histogram buckets */
+    uint32_t*  hist_counts;
+    double*    hist_edges;   /* bucket upper bounds, size hist_cap+1 */
+    uint32_t   hist_cap;
+    double     hist_lo;
+    double     hist_hi;
 } mu_stats;
 
-MU_INLINE void mu_stats_init(mu_stats* s)
+MU_INLINE bool mu_stats_init(mu_stats* s, uint32_t hist_buckets,
+                             double hist_lo, double hist_hi)
 {
-    MU_ASSERT(s);
-    s->mean  = 0.0;
-    s->m2    = 0.0;
-    s->min   = 0.0;
-    s->max   = 0.0;
+    MU_ASSERT(s != NULL);
+    MU_ASSERT(hist_buckets > 0u);
+    MU_ASSERT(hist_hi > hist_lo);
+
     s->count = 0;
+    s->mean = 0.0;
+    s->m2 = 0.0;
+    s->min = 0.0;
+    s->max = 0.0;
+
+    s->hist_cap = hist_buckets;
+    s->hist_lo = hist_lo;
+    s->hist_hi = hist_hi;
+
+    s->hist_counts = (uint32_t*)MU_CALLOC(hist_buckets, sizeof(uint32_t));
+    s->hist_edges = (double*)MU_MALLOC(sizeof(double) * (hist_buckets + 1u));
+
+    bool ok = s->hist_counts && s->hist_edges;
+    if(!ok)
+    {
+        MU_FREE(s->hist_counts);
+        MU_FREE(s->hist_edges);
+        s->hist_counts = NULL;
+        s->hist_edges = NULL;
+        s->hist_cap = 0;
+        return false;
+    }
+
+    /* log-spaced edges between lo and hi */
+    double ratio = pow(hist_hi / hist_lo, 1.0 / (double)hist_buckets);
+    double edge = hist_lo;
+    for(uint32_t i = 0; i <= hist_buckets; ++i)
+    {
+        s->hist_edges[i] = edge;
+        edge *= ratio;
+    }
+    return true;
+}
+
+/* Static variant: caller supplies histogram storage, zero malloc. */
+MU_INLINE bool mu_stats_init_static(mu_stats* s, uint32_t hist_buckets,
+                                    double hist_lo, double hist_hi,
+                                    uint32_t* hist_counts, double* hist_edges)
+{
+    MU_ASSERT(s != NULL);
+    MU_ASSERT(hist_buckets > 0u && hist_hi > hist_lo);
+    MU_ASSERT(hist_counts && hist_edges);
+
+    s->count = 0;
+    s->mean = 0.0;
+    s->m2 = 0.0;
+    s->min = 0.0;
+    s->max = 0.0;
+    s->hist_cap = hist_buckets;
+    s->hist_lo = hist_lo;
+    s->hist_hi = hist_hi;
+    s->hist_counts = hist_counts;
+    s->hist_edges = hist_edges;
+    MU_MEMSET(s->hist_counts, 0, sizeof(uint32_t) * hist_buckets);
+
+    double ratio = pow(hist_hi / hist_lo, 1.0 / (double)hist_buckets);
+    double edge = hist_lo;
+    for(uint32_t i = 0; i <= hist_buckets; ++i)
+    {
+        s->hist_edges[i] = edge;
+        edge *= ratio;
+    }
+    return true;
+}
+
+MU_INLINE void mu_stats_destroy(mu_stats* s)
+{
+    if(s == NULL)
+        return;
+    MU_FREE(s->hist_counts);
+    MU_FREE(s->hist_edges);
+    s->hist_counts = NULL;
+    s->hist_edges = NULL;
+    s->hist_cap = 0;
+    s->count = 0;
+    s->mean = 0.0;
+    s->m2 = 0.0;
+    s->min = 0.0;
+    s->max = 0.0;
 }
 
 MU_INLINE void mu_stats_reset(mu_stats* s)
 {
-    mu_stats_init(s);
+    MU_ASSERT(s != NULL);
+    s->count = 0;
+    s->mean = 0.0;
+    s->m2 = 0.0;
+    s->min = 0.0;
+    s->max = 0.0;
+    if(s->hist_counts)
+        MU_MEMSET(s->hist_counts, 0, sizeof(uint32_t) * s->hist_cap);
 }
 
-MU_INLINE void mu_stats_push(mu_stats* s, double value)
-{
-    MU_ASSERT(s);
-    ++s->count;
+MU_INLINE uint64_t mu_stats_count(const mu_stats* s) { return s->count; }
+MU_INLINE double mu_stats_min(const mu_stats* s)  { return s->min; }
+MU_INLINE double mu_stats_max(const mu_stats* s)  { return s->max; }
+MU_INLINE double mu_stats_mean(const mu_stats* s) { return s->count ? s->mean : 0.0; }
 
-    if (s->count == 1)
-    {
-        s->mean = value;
-        s->m2   = 0.0;
-        s->min  = value;
-        s->max  = value;
-        return;
-    }
-
-    /* Welford: update in place, stable against large |value|. */
-    double delta    = value - s->mean;
-    s->mean        += delta / (double)s->count;
-    s->m2          += delta * (value - s->mean);
-
-    if (value < s->min)
-        s->min = value;
-    if (value > s->max)
-        s->max = value;
-}
-
-MU_INLINE double mu_stats_mean(const mu_stats* s)
-{
-    return (s && s->count) ? s->mean : 0.0;
-}
-
-/* Sample variance (n-1 denominator). */
 MU_INLINE double mu_stats_variance(const mu_stats* s)
 {
-    if (!s || s->count < 2)
-        return 0.0;
-    return s->m2 / (double)(s->count - 1);
+    return s->count > 1u ? s->m2 / (double)(s->count - 1u) : 0.0;
 }
 
 MU_INLINE double mu_stats_stddev(const mu_stats* s)
 {
-    double v = mu_stats_variance(s);
-    /* sqrt without libm: Newton iterations from a bit-derived seed.
-       Three iterations gives ~1e-7 relative error on IEEE doubles. */
-    if (v <= 0.0)
-        return 0.0;
-    double x = v * 0.5;
-    x        = (x + v / x) * 0.5;
-    x        = (x + v / x) * 0.5;
-    x        = (x + v / x) * 0.5;
-    return x;
+    return sqrt(mu_stats_variance(s));
 }
 
-MU_INLINE double mu_stats_min(const mu_stats* s)
+/* Push a sample. Welford update + histogram bucket. */
+MU_INLINE void mu_stats_push(mu_stats* s, double x)
 {
-    return (s && s->count) ? s->min : 0.0;
-}
+    MU_ASSERT(s != NULL);
 
-MU_INLINE double mu_stats_max(const mu_stats* s)
-{
-    return (s && s->count) ? s->max : 0.0;
-}
+    ++s->count;
+    double delta = x - s->mean;
+    s->mean += delta / (double)s->count;
+    double delta2 = x - s->mean;
+    s->m2 += delta * delta2;
 
-/* -------------------------------------------------------------------------- *
- * Log-linear histogram
- * -------------------------------------------------------------------------- */
+    if(s->count == 1u || x < s->min)
+        s->min = x;
+    if(s->count == 1u || x > s->max)
+        s->max = x;
 
-#define MU_HIST_OCTAVE_LOW  (-32)   /* smallest trackable value ~2^-32        */
-#define MU_HIST_OCTAVE_HIGH 63      /* largest  trackable value ~2^63         */
-#define MU_HIST_SUB_BITS    4
-#define MU_HIST_SUB_BUCKETS (1u << MU_HIST_SUB_BITS)                          /* 16 */
-#define MU_HIST_OCTAVES     ((uint32_t)(MU_HIST_OCTAVE_HIGH - MU_HIST_OCTAVE_LOW + 1))
-#define MU_HIST_BUCKETS     (MU_HIST_OCTAVES * MU_HIST_SUB_BUCKETS)           /* 1536 */
-
-typedef struct mu_histogram
-{
-    uint32_t buckets[MU_HIST_BUCKETS];
-    uint64_t total;
-} mu_histogram;
-
-MU_INLINE void mu_histogram_init(mu_histogram* h)
-{
-    MU_ASSERT(h);
-    MU_MEMSET(h->buckets, 0, sizeof(h->buckets));
-    h->total = 0;
-}
-
-MU_INLINE void mu_histogram_reset(mu_histogram* h)
-{
-    mu_histogram_init(h);
-}
-
-/* Index of the bucket containing `value`. Bit-shuffle, no libm. */
-MU_INLINE uint32_t mu_histogram__bucket(double value)
-{
-    if (!(value > 0.0))
-        return 0; /* zero, negative or NaN all fold into bucket 0 */
-
-    uint64_t bits;
-    MU_MEMCPY(&bits, &value, sizeof(bits));
-
-    int32_t exponent = (int32_t)((bits >> 52) & 0x7ffull) - 1023;
-    uint32_t mant    = (uint32_t)((bits >> (52u - MU_HIST_SUB_BITS)) & ((1u << MU_HIST_SUB_BITS) - 1u));
-
-    if (exponent < MU_HIST_OCTAVE_LOW)
-        exponent = MU_HIST_OCTAVE_LOW;
-    if (exponent > MU_HIST_OCTAVE_HIGH)
-        exponent = MU_HIST_OCTAVE_HIGH;
-
-    uint32_t oct = (uint32_t)(exponent - MU_HIST_OCTAVE_LOW);
-    uint32_t idx = oct * MU_HIST_SUB_BUCKETS + mant;
-    if (idx >= MU_HIST_BUCKETS)
-        idx = MU_HIST_BUCKETS - 1u;
-    return idx;
-}
-
-MU_INLINE void mu_histogram_push(mu_histogram* h, double value)
-{
-    ++h->buckets[mu_histogram__bucket(value)];
-    ++h->total;
-}
-
-/* Representative value at the low edge of a bucket: (1 + mant/16) * 2^e.
-   The exponent is materialised by writing the IEEE-754 exponent field —
-   again no pow(). */
-MU_INLINE double mu_histogram__bucket_low(uint32_t idx)
-{
-    if (idx >= MU_HIST_BUCKETS)
-        idx = MU_HIST_BUCKETS - 1u;
-
-    uint32_t oct = idx / MU_HIST_SUB_BUCKETS;
-    uint32_t sub = idx % MU_HIST_SUB_BUCKETS;
-    int32_t  e   = (int32_t)oct + MU_HIST_OCTAVE_LOW;
-
-    uint64_t exp_bits = (uint64_t)(uint32_t)(e + 1023) << 52; /* 2^e */
-    double   base;
-    MU_MEMCPY(&base, &exp_bits, sizeof(base));
-
-    return base * (1.0 + (double)sub / (double)MU_HIST_SUB_BUCKETS);
-}
-
-/* Value below which `p` (0.0 .. 1.0) of samples fall. */
-MU_INLINE double mu_histogram_percentile(const mu_histogram* h, double p)
-{
-    if (!h || h->total == 0)
-        return 0.0;
-
-    double want = p * (double)h->total;
-    if (want < 1.0)
-        want = 1.0;
-
-    double seen = 0.0;
-    for (uint32_t i = 0; i < MU_HIST_BUCKETS; ++i)
+    /* histogram bucket: find first edge >= x (clamped) */
+    if(x <= s->hist_lo)
     {
-        seen += (double)h->buckets[i];
-        if (seen >= want)
-            return mu_histogram__bucket_low(i);
+        if(s->hist_counts)
+            ++s->hist_counts[0];
     }
-    return mu_histogram__bucket_low(MU_HIST_BUCKETS - 1u);
-}
-
-MU_INLINE double mu_histogram_min(const mu_histogram* h)
-{
-    if (!h || h->total == 0)
-        return 0.0;
-    for (uint32_t i = 0; i < MU_HIST_BUCKETS; ++i)
-        if (h->buckets[i])
-            return mu_histogram__bucket_low(i);
-    return 0.0;
-}
-
-MU_INLINE double mu_histogram_max(const mu_histogram* h)
-{
-    if (!h || h->total == 0)
-        return 0.0;
-    for (uint32_t i = MU_HIST_BUCKETS; i-- > 0;)
-        if (h->buckets[i])
-            return mu_histogram__bucket_low(i);
-    return 0.0;
-}
-
-MU_INLINE double mu_histogram_mean_estimate(const mu_histogram* h)
-{
-    if (!h || h->total == 0)
-        return 0.0;
-
-    /* Bucket midpoints (low edge + half a sub-bucket) weighted by count. */
-    double sum   = 0.0;
-    double seen  = 0.0;
-    for (uint32_t i = 0; i < MU_HIST_BUCKETS; ++i)
+    else if(x >= s->hist_hi)
     {
-        if (!h->buckets[i])
-            continue;
-        double low  = mu_histogram__bucket_low(i);
-        double high = mu_histogram__bucket_low(i + 1u);
-        sum += (double)h->buckets[i] * (low + high) * 0.5;
-        seen += (double)h->buckets[i];
+        if(s->hist_counts)
+            ++s->hist_counts[s->hist_cap - 1u];
     }
-    return seen > 0.0 ? sum / seen : 0.0;
+    else if(s->hist_counts)
+    {
+        /* binary search over edges */
+        uint32_t lo = 0, hi = s->hist_cap - 1u;
+        while(lo < hi)
+        {
+            uint32_t mid = (lo + hi) / 2u;
+            if(x <= s->hist_edges[mid + 1u])
+                hi = mid;
+            else
+                lo = mid + 1u;
+        }
+        ++s->hist_counts[lo];
+    }
 }
+
+/* Histogram count in bucket i (0..hist_cap-1). */
+MU_INLINE uint32_t mu_stats_hist_count(const mu_stats* s, uint32_t i)
+{
+    MU_ASSERT(s != NULL);
+    if(i >= s->hist_cap || !s->hist_counts)
+        return 0u;
+    return s->hist_counts[i];
+}
+
+/* Percentile from the histogram (linear interpolation inside bucket).
+ * p in [0,100]. Returns 0 if no samples. */
+MU_INLINE double mu_stats_percentile(const mu_stats* s, double p)
+{
+    MU_ASSERT(s != NULL);
+    if(s->count == 0u || !s->hist_counts || !s->hist_edges)
+        return 0.0;
+    if(p <= 0.0)
+        return s->min;
+    if(p >= 100.0)
+        return s->max;
+
+    double target = (double)s->count * (p / 100.0);
+    double cum = 0.0;
+    for(uint32_t i = 0; i < s->hist_cap; ++i)
+    {
+        double edge_lo = s->hist_edges[i];
+        double edge_hi = s->hist_edges[i + 1u];
+        double cnt = (double)s->hist_counts[i];
+        if(cum + cnt >= target)
+        {
+            if(cnt <= 0.0)
+                return edge_lo;
+            double frac = (target - cum) / cnt;
+            return edge_lo + frac * (edge_hi - edge_lo);
+        }
+        cum += cnt;
+    }
+    return s->max;
+}
+
+MU_END_EXTERN_C

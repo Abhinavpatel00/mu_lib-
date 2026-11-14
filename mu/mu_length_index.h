@@ -1,5 +1,4 @@
-#ifndef MU_LENGTH_INDEX_H
-#define MU_LENGTH_INDEX_H
+#pragma once
 
 #include "mu_array.h"
 #include "mu_span.h"
@@ -205,5 +204,3 @@ MU_INLINE void mu_length_index_splice(MuLengthIndex *index, uint32_t first, uint
     }
     index->length_writes += count;
 }
-
-#endif

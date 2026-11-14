@@ -1,6 +1,4 @@
 #pragma once
-#ifndef MU_H
-#define MU_H
 
 /*
  * mu.h — umbrella header for the core `mu` library.
@@ -70,13 +68,37 @@
 #include "mu/mu_dlist.h"
 #include "mu/mu_skiplist.h"
 #include "mu/mu_shapes.h"
+#include "mu/mu_geom.h"
+#include "mu/mu_camera.h"
 #include "mu/mu_easing.h"
+#include "mu/mu_particles.h"
+#include "mu/mu_toposort.h"
+#include "mu/mu_behavior.h"
+#include "mu/mu_blackboard.h"
+#include "mu/mu_stats.h"
+#include "mu/mu_small_vec.h"
+#include "mu/mu_sync.h"
 #include "mu/mu_scope_stack.h"
 #include "mu/mu_time.h"
 #include "mu/mu_fixed.h"
 #include "mu/mu_save.h"
 #include "mu/mu_log.h"
 #include "mu/mu_input.h"
+#include "mu/mu_files.h"
+#include "mu/mu_grid.h"
+#include "mu/mu_timeline.h"
+#include "mu/mu_influence.h"
+#include "mu/mu_mcts.h"
+#include "mu/mu_htn.h"
+#include "mu/mu_production.h"
+#include "mu/mu_petri.h"
+#include "mu/mu_ngram.h"
+#include "mu/mu_genetic.h"
+#include "mu/mu_possibility.h"
+#include "mu/mu_constraint.h"
+#include "mu/mu_stochastic_grammar.h"
+#include "mu/mu_lsystem.h"
+#include "mu/mu_reaction_diffusion.h"
 
 /* mu/mu_bench.h is deliberately NOT in the umbrella: it defines a benchmark
  * registry and a main(), so it belongs in exactly one translation unit of a
@@ -85,4 +107,4 @@
 /* mu/mu_rand.h is intentionally not part of the umbrella; include it directly
    if you want its competing RNG alongside mu_pcg32. */
 
-#endif /* MU_H */
+

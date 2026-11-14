@@ -1,5 +1,4 @@
-#ifndef MU_ECS_H
-#define MU_ECS_H
+#pragma once
 
 /*
 ECS: Data-oriented entity system in C99
@@ -1180,4 +1179,4 @@ Example: registry binding for prefab blocks by kind.
 }
 #endif
 
-#endif /* MU_ECS_H */
+

@@ -1,5 +1,4 @@
-#ifndef MU_THREAD_SYSTEM_H
-#define MU_THREAD_SYSTEM_H
+#pragma once
 
 /*
     mu_thread_system.h
@@ -997,4 +996,4 @@ MU_INLINE void mu_ts_get_info(mu_ts_handle h, mu_ts_info* out_info)
 }
 #endif
 
-#endif /* MU_THREAD_SYSTEM_H */
+

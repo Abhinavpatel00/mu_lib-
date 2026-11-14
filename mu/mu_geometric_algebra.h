@@ -1,5 +1,4 @@
-#ifndef MU_GEOMETRIC_ALGEBRA_H
-#define MU_GEOMETRIC_ALGEBRA_H
+#pragma once
 
 /*
     mu_geometric_algebra.h
@@ -1987,6 +1986,4 @@ MU_INLINE mu_ga_round_point3 mu_ga_antiwedge_sphere3_point3(mu_ga_sphere3 s, mu_
 
 #ifdef __cplusplus
 }
-#endif
-
 #endif
