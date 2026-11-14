@@ -23,7 +23,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "mu_wfc.h"
+#include "mu/ai/mu_wfc.h"
 
 static int g_checks = 0;
 static int g_fails  = 0;

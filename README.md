@@ -72,18 +72,47 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | `mu_hier_bitset` | Bitset for extremely large ID domains, sparse allocation | Multi‑level hierarchy: top‑level chunk bitmap + per‑chunk word arrays; only allocates used branches |
 | `mu_length_index` | Sparse key → value map with O(1) average lookup | Flat array of entries + overflow linked list; linear probing within bucket; good for sparse mappings |
 | `mu_min_containers` | Small, zero‑overhead dynamic array + static perfect‑hash | Stretchy buffer that doubles in size; tiny `mu_hash64_static` for static keys, no runtime allocation |
+
+## Pick by AI problem
+
+| Problem | Use |
+| --- | --- |
+| Score desires / pick an action | `mu_utility` (response curves + aggregation) |
+| Movement, flocks, formations | `mu_steering` |
+| See / hear / notice | `mu_senses` (vision cone, hearing, awareness ladder) |
+| Structure a decision | `mu_behavior` (BT), `mu_htn`, `mu_goap`, `mu_production`, `mu_petri` |
+| Plan under uncertainty | `mu_mcts`, `mu_rhea` |
+| Pace the experience | `mu_director` (tension curve + event pools) |
+| Win a skirmish | `mu_micro` (target ledger, kiting, flee) |
+| Tune parameters live | `mu_bandit` (online), `mu_genetic` (offline) |
+| Rate skill / balance bots | `mu_elo` |
+| Replays, rollback, lockstep | `mu_replay` + `mu_fixed` + `mu_bitserial` |
+| Mood / personality bias | `mu_mood` |
+| Model the player | `mu_playermodel` (features, CUSUM drift) |
+| Procedural content | `mu_wfc`, `mu_stochastic_grammar`, `mu_lsystem`, `mu_pcg`, `mu_ngram` |
+| World scores / tactics | `mu_influence` |
+| Shared agent knowledge | `mu_blackboard` |
+
 ## Layout
 
 - `mu.h` — umbrella header for the core (`mu/` directory)
 - `mu/` — every library header and its implementations (containers, allocators,
   math, RNG, profiling, ECS, threading)
-- `docs/` — detailed per-module documentation
+- `mu/ai/` — the AI stack: decisions (utility, behavior trees, HTN, GOAP, MCTS,
+  production rules, Petri nets), movement (steering), perception (senses),
+  pacing (director), combat micro, tuning (bandits, genetic), rating (elo),
+  netcode substrate (replay), affect (mood), player modeling, PCG (WFC,
+  grammars, L-systems), and RHEA
+- `docs/` — detailed per-module documentation (`docs/ai.md` is the AI tour)
 
 ## Building the tests
 
 ```sh
-cc -std=c99 -O2 -D_POSIX_C_SOURCE=199309L test.c mu.c -o test && ./test
-c++ -std=c++17 -O2 -D_POSIX_C_SOURCE=199309L -pthread test.cpp mu.c -o test_cpp && ./test_cpp
+cc -std=c99 -O2 -I. -Imu test.c mu.c -o test -lm && ./test
+c++ -std=c++17 -O2 -I. -Imu -pthread test.cpp mu.c -o test_cpp -lm && ./test_cpp
 ```
+
+Per-module gates live in `perf_test/` (e.g. `make -C perf_test ai-test`,
+`headers-test`, `ds-test`, `wfc-test`).
 # mu_lib-
 # mu_lib-

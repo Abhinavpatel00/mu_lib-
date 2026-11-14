@@ -29,7 +29,7 @@ files=0
 
 echo "check_headers: no third-party math in the library"
 
-if grep -n --include='*.h' -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](cglm|glm)/' mu/*.h >"$TMP/hits" 2>/dev/null; then
+if grep -n --include='*.h' -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](cglm|glm)/' mu/*.h mu/ai/*.h >"$TMP/hits" 2>/dev/null; then
     echo "  FAIL cglm/glm include in a library header:"
     sed 's/^/        /' "$TMP/hits"
     fails=$((fails + 3))
@@ -39,9 +39,9 @@ fi
 
 echo "check_headers: every header stands alone (C99, C11, C++14)"
 
-for h in mu/*.h; do
+for h in mu/*.h mu/ai/*.h; do
     base=$(basename "$h")
-    printf '#include "%s"\nint main(void) { return 0; }\n' "$base" >"$TMP/tu.c"
+    printf '#include "%s"\nint main(void) { return 0; }\n' "$h" >"$TMP/tu.c"
     cp "$TMP/tu.c" "$TMP/tu.cpp"
     files=$((files + 1))
 

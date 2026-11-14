@@ -528,6 +528,23 @@ Consequences:
 - Table sizing is part of the fix: `3n + 8` slots is the worst case for an edge table (three unique edges per triangle) and cannot fill up, so the linear probe always terminates. `6n + 8` doubles the memset and the scan for nothing.
 - Introspection does not need the subdivision payload: a count-only table (`(count, winding)` in 2 bytes, 8-byte key array) is 60 ms -> 12 ms on a 261k-triangle mesh. When two tables classify the same thing, the gate must compare them on a closed, an open, a non-manifold and an inconsistently wound mesh.
 
+### 3.18 AI Modules Are Deterministic: Explicit Rng, Never the Platform's
+
+*(Scope: everything in `mu/ai/`; evidence `perf_test/test_ai.c`, the director and wander determinism rows)*
+
+**The rule.** An AI module never calls `rand()`, `random()`, `time()`, or any global RNG. Every random decision — wander jitter, bandit arm tie-breaks, director event picks, RHEA mutation — takes a `uint32_t*` xorshift state (or an explicit stream) owned by the caller. Same seed in, same behavior out, bit-for-bit, at `-O0`, `-O2`, and `-O3`.
+
+Why this is a correctness rule and not a style preference:
+
+1. **Rollback and replays require it.** `mu_replay` promises that re-simulating recorded inputs reproduces the run; the first hidden `rand()` in a behavior breaks the digest and the failure looks like a netcode bug.
+2. **The gate depends on it.** Determinism is what lets `test_ai.c` assert "same seed => same fire count" and "same seed => same genome" instead of statistical mush.
+3. **Tuning depends on it.** `mu_bandit`/`mu_genetic` measured differences must come from the parameters, not from rng noise; a fixed seed makes A/B runs comparable.
+
+Consequences:
+- Structs that decide randomly carry their rng state (`mu_director.rng_state`) or receive it per call (`mu_bandit_choose(b, &rng)`).
+- A behavior that needs "fresh" randomness each replay should derive a substream from `(tick, agent_id)` — deterministically.
+- If a module genuinely needs platform entropy (e.g. seeding a session), seed the xorshift ONCE at the edge and push the state down.
+
 ---
 
 ## 4. Existence-based processing

@@ -31,7 +31,7 @@
 #include <time.h>
 #include <sched.h>
 
-#include "mu_wfc.h"
+#include "mu/ai/mu_wfc.h"
 
 static volatile float g_sink;
 

@@ -20,6 +20,7 @@ hot ops (get/set), a span-based iteration form, plus autotile bitmask helpers.
 */
 
 #include "mu_common.h"
+#include "mu_span.h"
 
 #ifndef MU_GRID_CHUNK_BITS
 #  define MU_GRID_CHUNK_BITS 4u   /* 16 x 16 tiles per chunk */

@@ -72,9 +72,9 @@ static bool visit_bulk_collect(uint32_t id, void* slot, void* user)
     return true;
 }
 
-static mu_noise_vec2 test_noise_field2(float x, float y, uint32_t seed)
+static void test_noise_field2(mu_noise_vec2 out, float x, float y, uint32_t seed)
 {
-    return mu_noise_curl2(mu_noise_perlin2, x, y, seed, 1.0e-3f);
+    mu_noise_curl2(out, mu_noise_perlin2, x, y, seed, 1.0e-3f);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -684,7 +684,7 @@ int main()
         float h = 1.0e-3f;
         float fdx = (mu_noise_simplex3(1.25f + h, 2.75f, -0.5f, noise_seed) -
                      mu_noise_simplex3(1.25f - h, 2.75f, -0.5f, noise_seed)) / (2.0f * h);
-        check(std::fabs(sd.gradient.x - fdx) < 0.02f, "noise simplex3 analytic gradient");
+        check(std::fabs(sd.gradient[0] - fdx) < 0.02f, "noise simplex3 analytic gradient");
 
         float lo = 1.0e9f;
         float hi = -1.0e9f;
@@ -701,8 +701,10 @@ int main()
 
         mu_noise_worley2_result w = mu_noise_worley2(
             3.25f, -1.5f, noise_seed, MU_NOISE_DIST_EUCLIDEAN);
-        float center_dist = mu_noise_v2_len(
-            mu_noise_v2_sub(w.center1, mu_noise_v2(3.25f, -1.5f)));
+        mu_noise_vec2 want_center = { 3.25f, -1.5f };
+        mu_noise_vec2 center_delta;
+        mu_noise_v2_sub(center_delta, w.center1, want_center);
+        float center_dist = mu_noise_v2_len(center_delta);
         check(w.f2 >= w.f1, "noise worley f2 >= f1");
         check(std::fabs(center_dist - w.f1) < 1.0e-5f, "noise worley center matches f1");
 

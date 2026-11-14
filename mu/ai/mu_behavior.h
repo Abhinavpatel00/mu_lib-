@@ -32,6 +32,8 @@ Subsystems:
 #include "mu/mu_toposort.h"
 #include "mu/mu_easing.h"
 
+#include <float.h>
+
 MU_BEGIN_EXTERN_C
 
 /* ===========================================================================

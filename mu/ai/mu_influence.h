@@ -24,6 +24,7 @@ All flat arrays; no per-cell allocation.
 
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 MU_BEGIN_EXTERN_C
 

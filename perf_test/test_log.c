@@ -1,8 +1,14 @@
-/* test_log.c -- gate for mu_log.h.
+/* test_log.c -- gate for mu_log.h (the slog-style logger).
  *
  * A logger's failure modes are quiet: a filtered record that should have
- * appeared, a ring that returns the newest bytes instead of the oldest, a
- * fan-out that formats twice. Each of those gets an assertion here.
+ * appeared, a level that is checked one way and enforced another, a named
+ * logger whose settings leak into its neighbors. Each of those gets an
+ * assertion here.
+ *
+ * NOTE: this gate was rewritten for the current slog-style API (named
+ * loggers, log_set_* configuration, dump_fn capture). The previous gate
+ * tested the older per-instance mu_log API (callbacks, ring sink) that
+ * mu_log.h no longer provides.
  */
 
 #include <stdio.h>
@@ -18,161 +24,125 @@ static void check(int cond, const char *what)
     if (!cond) { ++g_fails; if (g_fails <= 20) printf("  FAIL %s\n", what); }
 }
 
-/* ---- capture sink ---- */
+/* ---- capture sink: dump_fn receives the formatted line ---- */
 
 static char  g_cap[4096];
 static size_t g_cap_len;
 static int   g_cap_n;
 
-static void capture(void *user, const mu_log_record *r)
+static void capture(void *user, const char *data, size_t len)
 {
     (void)user;
     ++g_cap_n;
-    g_cap_len += (size_t)snprintf(g_cap + g_cap_len, sizeof g_cap - g_cap_len,
-                                  "[%s]%s;", mu_log_level_name(r->level), r->msg ? r->msg : "");
+    if (g_cap_len + len < sizeof g_cap)
+    {
+        memcpy(g_cap + g_cap_len, data, len);
+        g_cap_len += len;
+        g_cap[g_cap_len] = '\0';
+    }
+}
+
+static void capture_reset(void)
+{
+    g_cap_n = 0;
+    g_cap_len = 0;
+    g_cap[0] = '\0';
 }
 
 static void test_levels(void)
 {
-    mu_log lg;
+    log_logger *lg = slog__find_or_create("t_levels");
+    log_set_level_ptr(lg, LOG_WARN);
+    log_set_quiet_ptr(lg, 0);
+    log_set_dump_fn_ptr(lg, capture, NULL);
+    capture_reset();
 
-    mu_log_init(&lg, "t", MU_LOG_WARN);
-    mu_log_add_callback(&lg, capture, NULL, MU_LOG_TRACE);
-    g_cap_n = 0; g_cap_len = 0; g_cap[0] = '\0';
-
-    mu_log_write(&lg, MU_LOG_DEBUG, 0xffffffffu, __FILE__, __LINE__, "f", "debug line");
-    mu_log_write(&lg, MU_LOG_INFO,  0xffffffffu, __FILE__, __LINE__, "f", "info line");
+    log_message(lg, LOG_DEBUG, __FILE__, __LINE__, __func__, "debug line");
+    log_message(lg, LOG_INFO,  __FILE__, __LINE__, __func__, "info line");
     check(g_cap_n == 0, "levels: records below the logger level are dropped");
-    check(mu_log_enabled(&lg, MU_LOG_DEBUG, 0xffffffffu) == 0, "levels: enabled(DEBUG) false");
-    check(mu_log_enabled(&lg, MU_LOG_ERROR, 0xffffffffu) == 1, "levels: enabled(ERROR) true");
+    check(slog__enabled(lg, LOG_DEBUG) == 0, "levels: enabled(DEBUG) false");
+    check(slog__enabled(lg, LOG_ERROR) == 1, "levels: enabled(ERROR) true");
 
-    MU_LOG_ERROR_(&lg, "error %d", 7);
+    log_message(lg, LOG_ERROR, __FILE__, __LINE__, __func__, "error %d", 7);
     check(g_cap_n == 1, "levels: the first record at the level arrives");
     check(strstr(g_cap, "error 7") != NULL, "levels: formatted with arguments");
 
-    mu_log_set_level(&lg, MU_LOG_TRACE);
-    MU_LOG_DEBUG_(&lg, "now visible");
+    log_set_level_ptr(lg, LOG_TRACE);
+    log_message(lg, LOG_DEBUG, __FILE__, __LINE__, __func__, "now visible");
     check(g_cap_n == 2, "levels: raising the level admits the record");
 }
 
-static void test_categories(void)
+static void test_quiet(void)
 {
-    mu_log lg;
+    log_logger *lg = slog__find_or_create("t_quiet");
+    log_set_level_ptr(lg, LOG_TRACE);
+    log_set_dump_fn_ptr(lg, capture, NULL);
+    capture_reset();
 
-    mu_log_init(&lg, "t", MU_LOG_TRACE);
-    mu_log_add_callback(&lg, capture, NULL, MU_LOG_TRACE);
-    g_cap_n = 0;
+    log_set_quiet_ptr(lg, 1);
+    log_message(lg, LOG_FATAL, __FILE__, __LINE__, __func__, "muted");
+    check(g_cap_n == 0, "quiet: even FATAL is suppressed");
+    check(slog__enabled(lg, LOG_ERROR) == 0, "quiet: enabled() is false");
 
-    mu_log_set_category(&lg, 3, MU_LOG_ERROR);
-    mu_log_write(&lg, MU_LOG_INFO, 3u, __FILE__, __LINE__, "f", "cat3 info");
-    check(g_cap_n == 0, "categories: a raised category filters its own level");
-    mu_log_write(&lg, MU_LOG_INFO, 4u, __FILE__, __LINE__, "f", "cat4 info");
-    check(g_cap_n == 1, "categories: other categories unaffected");
-    mu_log_write(&lg, MU_LOG_ERROR, 3u, __FILE__, __LINE__, "f", "cat3 error");
-    check(g_cap_n == 2, "categories: the error still passes in that category");
+    log_set_quiet_ptr(lg, 0);
+    log_message(lg, LOG_ERROR, __FILE__, __LINE__, __func__, "unmuted");
+    check(g_cap_n == 1, "quiet: clearing quiet admits records");
 }
 
-static void test_ring(void)
+static void test_named_isolation(void)
 {
-    mu_log lg;
-    char   ring[128];
-    char   out[256];
+    log_logger *a = slog__find_or_create("t_net");
+    log_logger *b = slog__find_or_create("t_gfx");
+    log_set_dump_fn_ptr(a, capture, NULL);
+    log_set_dump_fn_ptr(b, capture, NULL);
+    log_set_level_ptr(a, LOG_ERROR);
+    log_set_level_ptr(b, LOG_TRACE);
+    log_set_quiet_ptr(a, 0);
+    log_set_quiet_ptr(b, 0);
+    capture_reset();
 
-    mu_log_init(&lg, "t", MU_LOG_TRACE);
-    check(mu_log_add_ring(&lg, ring, sizeof ring, MU_LOG_TRACE) == 1, "ring: attached");
-
-    MU_LOG_INFO_(&lg, "alpha");
-    MU_LOG_INFO_(&lg, "beta");
-    mu_log_ring_read(&lg, 0, out, sizeof out);
-    check(strstr(out, "alpha") && strstr(out, "beta"), "ring: both records present");
-    check(strstr(out, "alpha") < strstr(out, "beta"), "ring: oldest first");
-    check(out[strlen(out) - 1] == '\n', "ring: newline terminated");
-
-    /* overflow: the ring keeps the NEWEST bytes and stays a C string */
-    {
-        int i;
-
-        for (i = 0; i < 40; ++i) MU_LOG_INFO_(&lg, "filler record %03d", i);
-        mu_log_ring_read(&lg, 0, out, sizeof out);
-        check(strstr(out, "filler record 039") != NULL, "ring: newest record survives the wrap");
-        check(strstr(out, "alpha") == NULL, "ring: oldest records were overwritten");
-        check(memchr(out, '\0', sizeof out) != NULL, "ring: still NUL-terminated");
-        check(strlen(out) < sizeof out, "ring: read respects the caller's buffer");
-    }
+    log_message(a, LOG_WARN, __FILE__, __LINE__, __func__, "net warn");
+    check(g_cap_n == 0, "named: strict logger filters its own record");
+    log_message(b, LOG_WARN, __FILE__, __LINE__, __func__, "gfx warn");
+    check(g_cap_n == 1, "named: loose logger still emits");
+    check(slog__find_or_create("t_net") == a, "named: find_or_create returns the same slot");
+    check(a != b, "named: distinct names get distinct loggers");
 }
 
-static void test_kv_and_hexdump(void)
+static void test_format(void)
 {
-    mu_log lg;
-    char   ring[512];
-    char   out[512];
+    log_logger *lg = slog__find_or_create("t_fmt");
+    log_set_level_ptr(lg, LOG_TRACE);
+    log_set_quiet_ptr(lg, 0);
+    log_set_dump_fn_ptr(lg, capture, NULL);
+    capture_reset();
 
-    mu_log_init(&lg, "t", MU_LOG_TRACE);
-    mu_log_add_ring(&lg, ring, sizeof ring, MU_LOG_TRACE);
-    mu_log_add_callback(&lg, capture, NULL, MU_LOG_TRACE);
-    g_cap_n = 0;
-
-    {
-        const char *k[] = { "host", "port" };
-        const char *v[] = { "example", "443" };
-
-        mu_log_kv(&lg, MU_LOG_INFO, 0xffffffffu, __FILE__, __LINE__, "f",
-                  "connected", 2, k, v);
-    }
-    mu_log_ring_read(&lg, 0, out, sizeof out);
-    check(strstr(out, "host=example") != NULL, "kv: key/value rendered");
-    check(strstr(out, "port=443") != NULL, "kv: second pair rendered");
-    check(g_cap_n == 1, "kv: one record, one fan-out");
-
-    mu_log_init(&lg, "t", MU_LOG_TRACE);
-    mu_log_add_ring(&lg, ring, sizeof ring, MU_LOG_TRACE);
-    mu_log_hexdump(&lg, MU_LOG_INFO, "ABCD", 4, "buf");
-    mu_log_ring_read(&lg, 0, out, sizeof out);
-    check(strstr(out, "41 42 43 44") != NULL, "hexdump: bytes rendered");
-    check(strstr(out, "ABCD") != NULL, "hexdump: ascii column rendered");
+    log_message(lg, LOG_WARN, __FILE__, __LINE__, __func__, "watch %s %d", "out", 42);
+    check(g_cap_n == 1, "fmt: one dump call per record");
+    check(strstr(g_cap, "watch out 42") != NULL, "fmt: printf substitution");
+    check(strstr(g_cap, "WARN") != NULL, "fmt: level name present");
+    check(strstr(g_cap, "t_fmt") != NULL, "fmt: logger name present");
 }
 
-static void test_default_and_timer(void)
+static void test_level_names(void)
 {
-    mu_log *def = mu_log_default();
-
-    check(def != NULL, "default: logger exists");
-    check(mu_log_enabled(def, MU_LOG_INFO, 0xffffffffu) == 1, "default: INFO enabled");
-
-#if MU_LOG_HAS_CLEANUP
-    {
-        int before = 0;
-        (void)before;
-        {
-            mu_log lg;
-            char   ring[256];
-            char   out[256];
-
-            mu_log_init(&lg, "t", MU_LOG_TRACE);
-            mu_log_add_ring(&lg, ring, sizeof ring, MU_LOG_TRACE);
-            {
-                MU_LOG_TIME_SCOPE(&lg, MU_LOG_DEBUG, "unit-of-work");
-            }
-            mu_log_ring_read(&lg, 0, out, sizeof out);
-            check(strstr(out, "unit-of-work") != NULL, "timer: fires at scope exit");
-            check(strstr(out, "ms") != NULL, "timer: reports a duration");
-        }
-    }
-#else
-    check(1, "timer: cleanup attribute unavailable on this compiler");
-#endif
+    check(strcmp(slog__level_name(LOG_TRACE), "TRACE") == 0, "names: TRACE");
+    check(strcmp(slog__level_name(LOG_DEBUG), "DEBUG") == 0, "names: DEBUG");
+    check(strncmp(slog__level_name(LOG_INFO),  "INFO",  4) == 0, "names: INFO");
+    check(strncmp(slog__level_name(LOG_WARN),  "WARN",  4) == 0, "names: WARN");
+    check(strcmp(slog__level_name(LOG_ERROR), "ERROR") == 0, "names: ERROR");
+    check(strcmp(slog__level_name(LOG_FATAL), "FATAL") == 0, "names: FATAL");
 }
 
 int main(void)
 {
-    printf("mu_log correctness gate\n");
-    printf("----------------------------------------------------------\n");
     test_levels();
-    test_categories();
-    test_ring();
-    test_kv_and_hexdump();
-    test_default_and_timer();
-    printf("----------------------------------------------------------\n");
-    printf("%s: %d checks, %d failures\n", g_fails ? "FAILED" : "PASSED", g_checks, g_fails);
-    return g_fails ? 1 : 0;
+    test_quiet();
+    test_named_isolation();
+    test_format();
+    test_level_names();
+
+    if (g_fails) { printf("FAILED: %d checks, %d failures\n", g_checks, g_fails); return 1; }
+    printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
 }

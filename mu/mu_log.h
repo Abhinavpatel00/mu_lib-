@@ -148,16 +148,21 @@ MU_SLOG__UNUSED static log_logger *slog__table(void)
     return tbl;
 }
 
-MU_SLOG__UNUSED static int slog__n_loggers(void)
+MU_SLOG__UNUSED static int *slog__n_loggers_slot(void)
 {
     static int n = 0;
-    return n;
+    return &n;
+}
+
+MU_SLOG__UNUSED static int slog__n_loggers(void)
+{
+    return *slog__n_loggers_slot();
 }
 
 MU_SLOG__UNUSED static int slog__n_loggers_inc(void)
 {
-    static int n = 0;
-    return n++;
+    int *n = slog__n_loggers_slot();
+    return (*n)++;
 }
 
 MU_SLOG__UNUSED static log_lock_fn *slog__lock_fn_slot(void)

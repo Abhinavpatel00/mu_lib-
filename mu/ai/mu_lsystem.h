@@ -30,6 +30,7 @@ All flat arrays; no per-symbol allocation after init.
 
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 MU_BEGIN_EXTERN_C
 

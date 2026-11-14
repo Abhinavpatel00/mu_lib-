@@ -84,13 +84,26 @@ run-mt-proofs: $(MT_PROOFS)
 # ---------------------------------------------------------------------------
 DS_TESTS = test_skiplist test_scope_stack test_log test_bench test_wfc
 
-test_wfc: test_wfc.c ../mu/mu_wfc.h
+test_wfc: test_wfc.c ../mu/ai/mu_wfc.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_wfc.c -lm
 
 wfc-test: test_wfc
 	./test_wfc
 
-wfc-bench: bench_wfc.c ../mu/mu_wfc.h
+# ---------------------------------------------------------------------------
+# mu/ai: the AI stack gate (utility, steering, senses, director, bandit,
+# micro, goap, elo, replay, mood, playermodel, rhea).
+# ---------------------------------------------------------------------------
+test_ai: test_ai.c ../mu/ai/mu_utility.h ../mu/ai/mu_steering.h ../mu/ai/mu_senses.h \
+         ../mu/ai/mu_director.h ../mu/ai/mu_bandit.h ../mu/ai/mu_micro.h \
+         ../mu/ai/mu_goap.h ../mu/ai/mu_elo.h ../mu/ai/mu_replay.h \
+         ../mu/ai/mu_mood.h ../mu/ai/mu_playermodel.h ../mu/ai/mu_rhea.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_ai.c -lm
+
+ai-test: test_ai
+	./test_ai
+
+wfc-bench: bench_wfc.c ../mu/ai/mu_wfc.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o bench_wfc bench_wfc.c -lm
 	./bench_wfc
 
@@ -405,6 +418,7 @@ offset-ab:
 	./bench_offset_la --counters
 
 .PHONY: all run-proofs run-mt-proofs math-test math-bench ds-test wfc-test wfc-bench bench-intrusive bench-normals \
+        ai-test \
         offset-test offset-test-la offset-bench offset-ab \
         fixed-test fixed-nolibm fixed-determinism fixed-bench \
         save-test save-test-nohw save-bench save-bytes \
