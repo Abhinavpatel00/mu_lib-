@@ -3,7 +3,7 @@
 #include "mu_common.h"
 
 /* ---------------------------------------------------------------------------
- * mu_grid — 2D uniform-grid spatial hash (count -> prefix-sum -> scatter).
+ * mu_spatial_hash2 — 2D uniform-grid spatial hash (count -> prefix-sum -> scatter).
  *
  * WHY: the broadphase layout AGENT.md recommends. No per-cell allocation and
  * no buckets: the whole structure is three flat arrays.
@@ -25,11 +25,15 @@
  * stores indices, not positions). Not thread safe.
  * --------------------------------------------------------------------------- */
 
-#ifndef MU_GRID_MAX_CELLS
-#define MU_GRID_MAX_CELLS (1u << 20) /* 1M cells ~= 4MB of offsets */
+#ifndef MU_SPATIAL_HASH2_MAX_CELLS
+#  ifdef MU_GRID_MAX_CELLS
+#    define MU_SPATIAL_HASH2_MAX_CELLS MU_GRID_MAX_CELLS
+#  else
+#    define MU_SPATIAL_HASH2_MAX_CELLS (1u << 20) /* 1M cells ~= 4MB of offsets */
+#  endif
 #endif
 
-typedef struct mu_grid
+typedef struct mu_spatial_hash2
 {
     uint32_t* offsets;  /* cell_count + 1                                     */
     uint32_t* items;    /* count, grouped by cell                             */
@@ -42,9 +46,9 @@ typedef struct mu_grid
     float     inv_cell_size;
     float     min_x;
     float     min_y;
-} mu_grid;
+} mu_spatial_hash2;
 
-MU_INLINE void mu_grid_init(mu_grid* g)
+MU_INLINE void mu_spatial_hash2_init(mu_spatial_hash2* g)
 {
     MU_ASSERT(g);
     g->offsets      = NULL;
@@ -60,7 +64,7 @@ MU_INLINE void mu_grid_init(mu_grid* g)
     g->min_y        = 0.0f;
 }
 
-MU_INLINE void mu_grid_destroy(mu_grid* g)
+MU_INLINE void mu_spatial_hash2_destroy(mu_spatial_hash2* g)
 {
     if (!g)
         return;
@@ -78,29 +82,29 @@ MU_INLINE void mu_grid_destroy(mu_grid* g)
     g->owned      = 0;
 }
 
-MU_INLINE void mu_grid_clear(mu_grid* g)
+MU_INLINE void mu_spatial_hash2_clear(mu_spatial_hash2* g)
 {
     MU_ASSERT(g);
     g->count = 0;
 }
 
-MU_INLINE uint32_t mu_grid_count(const mu_grid* g)
+MU_INLINE uint32_t mu_spatial_hash2_count(const mu_spatial_hash2* g)
 {
     return g ? g->count : 0u;
 }
 
-MU_INLINE uint32_t mu_grid_cell_count(const mu_grid* g)
+MU_INLINE uint32_t mu_spatial_hash2_cell_count(const mu_spatial_hash2* g)
 {
     return g ? g->cell_count : 0u;
 }
 
 /* Half-open [begin, end) range into items[] for a cell. */
-MU_INLINE uint32_t mu_grid_cell_begin(const mu_grid* g, uint32_t cell)
+MU_INLINE uint32_t mu_spatial_hash2_cell_begin(const mu_spatial_hash2* g, uint32_t cell)
 {
     return g->offsets[cell];
 }
 
-MU_INLINE uint32_t mu_grid_cell_end(const mu_grid* g, uint32_t cell)
+MU_INLINE uint32_t mu_spatial_hash2_cell_end(const mu_spatial_hash2* g, uint32_t cell)
 {
     return g->offsets[cell + 1u];
 }
@@ -109,11 +113,11 @@ MU_INLINE uint32_t mu_grid_cell_end(const mu_grid* g, uint32_t cell)
  * Build
  * ------------------------------------------------------------------ */
 
-MU_INLINE bool mu_grid_build(mu_grid* g, const float* xs, const float* ys, uint32_t count, float cell_size)
+MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, const float* ys, uint32_t count, float cell_size)
 {
     MU_ASSERT(g);
-    mu_grid_destroy(g);
-    mu_grid_init(g);
+    mu_spatial_hash2_destroy(g);
+    mu_spatial_hash2_init(g);
 
     if (count == 0)
         return true;
@@ -141,9 +145,9 @@ MU_INLINE bool mu_grid_build(mu_grid* g, const float* xs, const float* ys, uint3
        the raw ratio always lands under the cap (and costs no precision we
        care about — a broadphase only needs locality, not an exact size). */
     uint64_t total = (uint64_t)w * (uint64_t)h;
-    if (total > MU_GRID_MAX_CELLS)
+    if (total > MU_SPATIAL_HASH2_MAX_CELLS)
     {
-        float f = (float)((double)total / (double)MU_GRID_MAX_CELLS);
+        float f = (float)((double)total / (double)MU_SPATIAL_HASH2_MAX_CELLS);
         cell_size *= f;
         inv = 1.0f / cell_size;
         w   = (uint32_t)((max_x - min_x) * inv) + 1u;
@@ -151,7 +155,7 @@ MU_INLINE bool mu_grid_build(mu_grid* g, const float* xs, const float* ys, uint3
         if (w == 0) w = 1;
         if (h == 0) h = 1;
         total = (uint64_t)w * (uint64_t)h;
-        if (total > MU_GRID_MAX_CELLS)
+        if (total > MU_SPATIAL_HASH2_MAX_CELLS)
         {
             w = 1;
             h = 1;
@@ -227,7 +231,7 @@ MU_INLINE bool mu_grid_build(mu_grid* g, const float* xs, const float* ys, uint3
  * Query
  * ------------------------------------------------------------------ */
 
-MU_INLINE uint32_t mu_grid_cell(const mu_grid* g, float x, float y)
+MU_INLINE uint32_t mu_spatial_hash2_cell(const mu_spatial_hash2* g, float x, float y)
 {
     int32_t cx = (int32_t)((x - g->min_x) * g->inv_cell_size);
     int32_t cy = (int32_t)((y - g->min_y) * g->inv_cell_size);
@@ -240,7 +244,7 @@ MU_INLINE uint32_t mu_grid_cell(const mu_grid* g, float x, float y)
 
 /* Items within `radius` of (cx, cy), written into out[]. Returns how many
    were written; stops early at out_cap. radius <= 0 gives a point query. */
-MU_INLINE uint32_t mu_grid_query(const mu_grid* g, const float* xs, const float* ys, float cx, float cy,
+MU_INLINE uint32_t mu_spatial_hash2_query(const mu_spatial_hash2* g, const float* xs, const float* ys, float cx, float cy,
                                  float radius, uint32_t* out, uint32_t out_cap)
 {
     if (!g || g->cell_count == 0 || !out || out_cap == 0)
@@ -288,3 +292,21 @@ MU_INLINE uint32_t mu_grid_query(const mu_grid* g, const float* xs, const float*
     }
     return found;
 }
+
+/* Optional source-compatibility aliases for code that used this header's old
+ * colliding mu_grid names. Define before including, and do not combine with
+ * mu_grid.h (the chunked tile grid). The default API is mu_spatial_hash2_*. */
+#ifdef MU_SPATIAL_HASH_LEGACY_API
+typedef mu_spatial_hash2 mu_grid;
+#  define MU_GRID_MAX_CELLS MU_SPATIAL_HASH2_MAX_CELLS
+#  define mu_grid_init mu_spatial_hash2_init
+#  define mu_grid_destroy mu_spatial_hash2_destroy
+#  define mu_grid_clear mu_spatial_hash2_clear
+#  define mu_grid_count mu_spatial_hash2_count
+#  define mu_grid_cell_count mu_spatial_hash2_cell_count
+#  define mu_grid_cell_begin mu_spatial_hash2_cell_begin
+#  define mu_grid_cell_end mu_spatial_hash2_cell_end
+#  define mu_grid_build mu_spatial_hash2_build
+#  define mu_grid_cell mu_spatial_hash2_cell
+#  define mu_grid_query mu_spatial_hash2_query
+#endif

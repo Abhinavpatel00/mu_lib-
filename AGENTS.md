@@ -2024,6 +2024,7 @@ Subsystems are separate single headers:
 | Sub-allocation / GPU buffer aliasing | `mu_offset_allocator.h` | O(1) two-level segregated fit (`ffs`/`fls` bitmasks, Frostbite style) |
 | Interned / arena strings | `mu_intern.h` / `mu_string.h` | Intern strings to `uint32_t` IDs -> 1-cycle integer compare! |
 | Portable SIMD, codecs, hashing & RNG | `mu_simd.h` / `mu_fast_codec.h` / `mu_bitpacking.h` / `mu_pcg.h` / `mu_perf.h` | `mu_f32x4` & 8-wide `mu_f32x8` + `transpose8`, AES-NI/wyhash (`54.3 GB/s`), `fastmod`, `StreamVByte` |
+| Approximate scalar math | `mu_fast_math.h` | Opt-in reciprocal/rsqrt, bounded-angle sin/cos, and atan2; read the per-function range and error contracts before use |
 | *[Part II — MT]* SPSC lock-free ring | `mu_spsc_queue.h` | Acquire/release + shadow-cached + batched `mu_spsc_push_batch`/`pop_batch` (`127.12×`) |
 | *[Part II — MT]* Atomics, Seqlock, RCU | `mu_atomic.h` / `mu_sync.h` / `mu_deferred_free.h` | Zero-RMW readers (`27.44×`), epoch retire |
 | *[Part II — MT]* Per-thread Slab | `mu_slab.h` / `mu_slab_manager.h` | SLUB/Mesa lockless per-thread freelist (`932.84×`) |

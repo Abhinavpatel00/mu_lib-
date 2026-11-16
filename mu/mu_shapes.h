@@ -37,8 +37,9 @@
  *      because a UV seam is a duplicated vertex, not a hole — and
  *      mu_shape_validate() is the one call a test should make on any generated
  *      mesh. Plus signed volume and surface area from the divergence theorem,
- *      Loop subdivision, and per-corner-normal recomputation that is
- *      seam-aware.
+ *      Loop subdivision, per-corner-normal recomputation, and tangent-frame
+ *      generation for normal mapping; the latter writes a separate vec4 array
+ *      so the compact 32-byte vertex layout stays unchanged.
  *
  *   3. NO GLOBAL STATE.
  *      par_shapes keeps `PAR_SHAPES_EPSILON` and friends as file-scope globals
@@ -100,7 +101,7 @@
  *     hole, and mu_shape_weld(s, eps, 0) removes it if you don't want UVs.
  *
  * DEPENDENCIES: mu_macros.h, mu_math.h (vectors, matrices, mu_mat4_normal),
- * and optionally mu_noise_math.h for mu_shape_rock.
+ * mu_pcg.h, mu_spline.h, and optionally mu_noise_math.h for mu_shape_rock.
  * ========================================================================== */
 
 #include <stddef.h>
@@ -114,6 +115,7 @@
 #include "mu_macros.h"
 #include "mu_math.h"
 #include "mu_pcg.h"        /* seeded RNG for stochastic L-system grammars */
+#include "mu_spline.h"     /* spline-driven procedural paths and tube meshes */
 
 MU_BEGIN_EXTERN_C
 
@@ -1722,6 +1724,41 @@ MU_INLINE mu_shape mu_shape_tube(const mu_vec3 *path, int n, float radius, int s
     return mu_shape_tube_radii(path, n, radius, NULL, sides, closed, caps);
 }
 
+/* Procedural spline-to-mesh convenience. The curve is resampled by arc length
+ * before the existing RMF tube sweep, avoiding the uneven ring density caused
+ * by uniform parameter steps on curves with uneven control-point spacing.
+ * Set spline.closed for a closed curve (closed Bezier endpoints must match);
+ * closed loops omit the duplicate endpoint and are swept without caps.
+ * `path_points` is the ring count, and steps_per_segment controls the
+ * arc-length lookup precision. */
+MU_INLINE mu_shape mu_shape_spline_tube(const mu_spline *spline, int path_points,
+                                        int steps_per_segment, float radius,
+                                        int sides, int caps)
+{
+    mu_shape empty = mu_shape_empty();
+    mu_vec3 *path;
+    int closed;
+    mu_shape result;
+    if (!mu_spline_valid(spline) || path_points < 2 || sides < 3 ||
+        sides > INT32_MAX / 2 ||
+        path_points > (INT32_MAX - 2 * sides) / (2 * sides) ||
+        !(radius > 0.0f) || !isfinite(radius) ||
+        (size_t)path_points > (size_t)-1 / sizeof *path) return empty;
+    closed = spline->closed;
+    if (closed && path_points < 3) return empty;
+    path = (mu_vec3 *)MU_MALLOC((size_t)path_points * sizeof *path);
+    if (!path) return empty;
+    if (!mu_spline_resample(spline, path, path_points, steps_per_segment))
+    {
+        MU_FREE(path);
+        return empty;
+    }
+    result = mu_shape_tube(path, path_points, radius, sides, closed,
+                           closed ? 0 : caps);
+    MU_FREE(path);
+    return result;
+}
+
 /* Helix as a polyline: mu_shape_helix_path(out, n, ...) */
 MU_INLINE void mu_shape_helix_path(mu_vec3 *out, int n, float coil_radius,
                                    float pitch, float turns)
@@ -2305,6 +2342,107 @@ MU_INLINE int mu_shape_compute_normals(mu_shape *s)
     return 1;
 }
 
+/* Compute per-vertex tangent frames from indexed triangles and UVs. `out` must
+ * have npoints entries. Tangents are orthogonalized against the supplied vertex
+ * normals; if a normal is zero, a geometric normal is accumulated as fallback.
+ * `out[i][3]` is the bitangent handedness (+1/-1) for the usual shader formula
+ * B = handedness * cross(N,T). Vertices on UV seams should already be split.
+ * Degenerate UV triangles contribute no tangent; unsupported vertices get a
+ * deterministic perpendicular fallback. Returns 0 for invalid indices/OOM. */
+MU_INLINE int mu_shape_compute_tangents(const mu_shape *s, mu_vec4 *out)
+{
+    mu_vec3 *work, *tan_acc, *bitan_acc, *norm_acc;
+    size_t count;
+    uint32_t i;
+
+    if (!s || !out || !s->verts || !s->triangles || s->npoints == 0 ||
+        s->ntriangles == 0) return 0;
+    count = (size_t)s->npoints;
+    if (count > (size_t)-1 / (3u * sizeof *work)) return 0;
+    work = (mu_vec3 *)MU_MALLOC(count * 3u * sizeof *work);
+    if (!work) return 0;
+    for (i=0;i<s->npoints;++i)
+    {
+        int k;
+        for (k=0;k<3;++k)
+            if (!isfinite(s->verts[i].p[k]) || !isfinite(s->verts[i].n[k]))
+            { MU_FREE(work); return 0; }
+        for (k=0;k<2;++k)
+            if (!isfinite(s->verts[i].uv[k]))
+            { MU_FREE(work); return 0; }
+    }
+    tan_acc = work;
+    bitan_acc = work + count;
+    norm_acc = work + count * 2u;
+    memset(work, 0, count * 3u * sizeof *work);
+
+    for (i = 0; i < s->ntriangles; ++i)
+    {
+        uint32_t a=(uint32_t)s->triangles[3u*i],
+                 b=(uint32_t)s->triangles[3u*i+1u],
+                 c=(uint32_t)s->triangles[3u*i+2u];
+        mu_vec3 e1, e2, fn;
+        float du1, dv1, du2, dv2, det, area;
+        int k;
+        if (a >= s->npoints || b >= s->npoints || c >= s->npoints)
+        { MU_FREE(work); return 0; }
+        mu_vec3_sub(e1,s->verts[b].p,s->verts[a].p);
+        mu_vec3_sub(e2,s->verts[c].p,s->verts[a].p);
+        mu_vec3_cross(fn,e1,e2);
+        area=mu_vec3_length(fn);
+        if (!(area > 1e-20f) || !isfinite(area)) continue;
+        for (k=0;k<3;++k)
+        {
+            norm_acc[a][k]+=fn[k]; norm_acc[b][k]+=fn[k]; norm_acc[c][k]+=fn[k];
+        }
+        du1=s->verts[b].uv[0]-s->verts[a].uv[0];
+        dv1=s->verts[b].uv[1]-s->verts[a].uv[1];
+        du2=s->verts[c].uv[0]-s->verts[a].uv[0];
+        dv2=s->verts[c].uv[1]-s->verts[a].uv[1];
+        det=du1*dv2-du2*dv1;
+        if (!isfinite(det) || fabsf(det)<1e-12f) continue;
+        {
+            float inv=area/det;
+            for (k=0;k<3;++k)
+            {
+                float t=(e1[k]*dv2-e2[k]*dv1)*inv;
+                float bt=(e2[k]*du1-e1[k]*du2)*inv;
+                tan_acc[a][k]+=t; tan_acc[b][k]+=t; tan_acc[c][k]+=t;
+                bitan_acc[a][k]+=bt; bitan_acc[b][k]+=bt; bitan_acc[c][k]+=bt;
+            }
+        }
+    }
+
+    for (i=0;i<s->npoints;++i)
+    {
+        mu_vec3 n,t,cross;
+        float n2, t2, handed=1.0f;
+        mu_vec3_copy(n,s->verts[i].n);
+        n2=mu_vec3_length2(n);
+        if (!(n2>1e-20f)) { mu_vec3_copy(n,norm_acc[i]); n2=mu_vec3_length2(n); }
+        if (n2>1e-20f && isfinite(n2)) mu_vec3_normalize(n,n);
+        else mu_vec3_make(n,0.0f,1.0f,0.0f);
+
+        mu_vec3_copy(t,tan_acc[i]);
+        mu_vec3_muladd(t,n,-mu_vec3_dot(t,n),t);
+        t2=mu_vec3_length2(t);
+        if (!(t2>1e-20f) || !isfinite(t2))
+        {
+            mu_vec3 axis;
+            if (fabsf(n[1])<0.9f) mu_vec3_make(axis,0.0f,1.0f,0.0f);
+            else mu_vec3_make(axis,1.0f,0.0f,0.0f);
+            mu_vec3_cross(t,axis,n);
+        }
+        mu_vec3_normalize(t,t);
+        mu_vec3_cross(cross,n,t);
+        if (mu_vec3_dot(cross,bitan_acc[i])<0.0f) handed=-1.0f;
+        mu_vec3_copy(out[i],t);
+        out[i][3]=handed;
+    }
+    MU_FREE(work);
+    return 1;
+}
+
 /* Per-face normals, written to the three corners. Call mu_shape_unweld first if
  * you want each face to own its vertices. */
 MU_INLINE void mu_shape_compute_normals_flat(mu_shape *s)
@@ -2690,8 +2828,8 @@ MU_INLINE int mu_shape_stats_compute(const mu_shape *s, float weld_eps,
     return 1;
 }
 
-/* The one call a test should make on any generated mesh: every index in range,
- * no NaN, no zero-area triangle, and (optionally) closed. Writes a human
+/* The one call a test should make on any generated mesh: finite vertex
+ * attributes, every index in range, no zero-area triangle. Writes a human
  * sentence into err on failure. */
 MU_INLINE int mu_shape_validate(const mu_shape *s, char *err, size_t errlen)
 {
@@ -2712,10 +2850,14 @@ MU_INLINE int mu_shape_validate(const mu_shape *s, char *err, size_t errlen)
 
     for (i = 0; i < s->npoints; ++i)
     {
-        mu_vec3 p;
-        mu_vec3_copy(p, s->verts[i].p);
-        if (!(p[0] == p[0]) || !(p[1] == p[1]) || !(p[2] == p[2]))
-            MU_SHAPE_FAIL("NaN/Inf in positions");
+        int k;
+        for (k = 0; k < 3; ++k)
+        {
+            if (!isfinite(s->verts[i].p[k])) MU_SHAPE_FAIL("non-finite position");
+            if (!isfinite(s->verts[i].n[k])) MU_SHAPE_FAIL("non-finite normal");
+        }
+        for (k = 0; k < 2; ++k)
+            if (!isfinite(s->verts[i].uv[k])) MU_SHAPE_FAIL("non-finite UV");
     }
     for (i = 0; i < s->ntriangles * 3u; ++i)
         if ((uint32_t)s->triangles[i] >= s->npoints)

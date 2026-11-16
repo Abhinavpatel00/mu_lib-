@@ -13,7 +13,15 @@ of work*. The measured evidence, including the rows mu loses, is in
 ```sh
 make -C perf_test math-test     # correctness gate, non-zero exit on failure
 make -C perf_test math-bench    # paired table vs cglm + results_math.csv
+make -C perf_test fast-math-test # approximate scalar-math correctness/error gates
+make -C perf_test fast-math-bench # approximate scalar-math vs libm microbench
 ```
+
+For explicitly approximate scalar replacements of common libm operations, see
+[`mu_fast_math.h`](../mu/mu_fast_math.h). These helpers are opt-in and carry
+narrower input/error contracts; they do not replace the standard functions
+above. The tests sample their stated domains, but users must still validate the
+error budget and measure the end-to-end call site before adopting them.
 
 ---
 

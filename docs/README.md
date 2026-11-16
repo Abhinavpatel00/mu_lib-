@@ -25,7 +25,23 @@ Subsystems ship as their own single headers:
 #include "mu/mu_scope_stack.h"       /* scoped linear allocator + destructors     */
 #include "mu/mu_log.h"               /* flexible logging, zero allocation         */
 #include "mu/mu_bench.h"             /* benchmark harness (one TU per binary)     */
-#include "mu/mu_shapes.h"            /* parametric shapes, SDF bake, L-systems    */
+#include "mu/mu_shapes.h"            /* meshes, SDF bake, L-systems, spline tubes  */
+#include "mu/mu_spline.h"            /* Bezier/Catmull-Rom eval + arc-length paths */
+#include "mu/mu_morph2d.h"          /* prepared 2D polygon-ring morphs       */
+#include "mu/mu_ccd.h"               /* GJK distance/intersection + EPA       */
+#include "mu/mu_bvh.h"                /* static flattened 3D AABB BVH           */
+#include "mu/mu_kdtree.h"              /* static 3D point KD-tree                */
+#include "mu/mu_rtree.h"                /* bulk-loaded static 3D R-tree           */
+#include "mu/mu_loose_octree.h"         /* static loose 3D AABB octree            */
+#include "mu/mu_geom_extra.h"          /* 2D geometry, planes, frustum & cells    */
+#include "mu/mu_spatial_hash.h"         /* 2D CSR point grid (mu_spatial_hash2)     */
+#include "mu/mu_spatial_grid3.h"       /* 3D point grid, dense CSR cell membership*/
+#include "mu/mu_spatial_hash3.h"       /* sparse 3D hash grid, signed cell coords  */
+#include "mu/mu_sparse_voxel_grid.h"  /* sparse occupancy bricks, Morton order   */
+#include "mu/mu_svo.h"                 /* sparse voxel octree occupancy index     */
+#include "mu/mu_voxel_dag.h"            /* shared-subtree occupancy DAG            */
+#include "mu/mu_sdf_volume.h"           /* sparse trilinear scalar/SDF volume      */
+#include "mu/mu_vdb_tree.h"              /* VDB-style flat sparse scalar hierarchy  */
 #include "mu/mu_easing.h"            /* 33 curves, derivatives, Bezier, LUT       */
 #include "mu/mu_time.h"             /* steady clock, calendar, ISO 8601, durations  */
 #include "mu/mu_fixed.h"            /* Q16.16 fixed point + CORDIC/table trig       */
@@ -33,11 +49,18 @@ Subsystems ship as their own single headers:
 #include "mu/mu_input.h"            /* device state, timestamped events, action maps */
 ```
 
+`mu/mu_grid.h` is the chunked 2D tile container. The spatial-hash header now
+uses `mu_spatial_hash2_*` names so both can be included together. Define
+`MU_SPATIAL_HASH_LEGACY_API` before including it only when migrating old code
+that used its previous colliding `mu_grid_*` names; do not use that opt-in with
+`mu_grid.h`.
+
 ## Documentation index
 
 | Doc | Contents |
 |-----|----------|
 | [core.md](core.md) | `mu/mu_common.h` macros, bit intrinsics, `mu/mu_allocators.h` (linear/ring), `mu/mu_perf.h`, `mu/mu_pcg.h` |
+| [alloc-stats.md](alloc-stats.md) | `mu/mu_alloc_stats.h`: opt-in per-allocator current/peak/cumulative accounting without global malloc interposition |
 | [intrusive.md](intrusive.md) | `mu/mu_dlist.h`: intrusive doubly-linked list, the AGENTS.md 3.15 rule, and the measured intrusive-vs-node-owning numbers |
 | [skiplist.md](skiplist.md) | `mu/mu_skiplist.h`: intrusive skip list with widths (order statistics), pooled recycled level blocks, embedded nodes |
 | [bench.md](bench.md) | `mu/mu_bench.h`: ubench-style micro-benchmark harness, the input-operand barrier, auto-sized batches, 99% CI, CSV |
@@ -49,7 +72,11 @@ Subsystems ship as their own single headers:
 | [input.md](input.md) | `mu/mu_input.h`: device state with an ordered timestamped event ring, per-frame tap latch, actions-as-data maps with per-axis deadzones, stateless repeat; platform-free core + 6-call adapter contract (`demos/common/platform.c`); 170 ns/frame measured; the two bugs the live `xdotool` run caught |
 | [scope-stack.md](scope-stack.md) | `mu/mu_scope_stack.h`: scoped linear allocator with destructors, `cleanup`-based auto rewind, longjmp purge |
 | [easing.md](easing.md) | `mu/mu_easing.h`: 33 Penner curves (par\_easings.h extended and corrected), curves as data, analytic velocities, parametric back/elastic, CSS cubic-bezier, Fritsch-Carlson monotone spline, CSS steps, baked LUTs; measured vs `par_easings.h` (geomean 1.27x) |
-| [shapes.md](shapes.md) | `mu/mu_shapes.h` (on `mu_math.h`): supershape, seashell, Möbius, Klein, RMF tube, lathe, twist extrusion, SDF→mesh (marching tets), L-systems, weld/subdivide/stats/validate; measured vs `par_shapes.h` |
+| [shapes.md](shapes.md) | `mu/mu_shapes.h`: procedural primitives and sweeps, spline tubes, SDF→mesh, L-systems, mesh operations, tangent frames, topology validation |
+| [spline.md](spline.md) | `mu/mu_spline.h`: cubic Bezier, centripetal Catmull-Rom, analytic tangents, arc-length resampling, spline-to-tube procedural meshes |
+| [morph2d.md](morph2d.md) | `mu/mu_morph2d.h`: allocation-once polygon ring preparation, winding normalization, point matching, and allocation-free 2D morph evaluation |
+| [ccd.md](ccd.md) | `mu/mu_ccd.h`: convex support maps, GJK distance, fixed-workspace EPA penetration estimates, and cached search directions |
+| [spatial.md](spatial.md) | Geometry queries; dense/sparse 3D grids; BVH, KD-tree, R-tree, loose octree; sparse occupancy bricks, SVO/DAG, SDF volume and VDB-style tree |
 | [normals.md](normals.md) | `mu_mat3_cofactor` / `mu_mat4_normal`: cofactor instead of inverse-transpose (2.9x, and correct under reflection) |
 | [debug-break.md](debug-break.md) | `mu/mu_debug_break.h`: portable software breakpoint / `MU_DEBUG_BREAK()` |
 | [allocators.md](allocators.md) | `mu/allocators.h` arena/pool/buddy, `mu/offset_allocator.h`, `mu/mu_mmgr.h` |

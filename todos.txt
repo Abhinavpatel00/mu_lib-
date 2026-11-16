@@ -1,0 +1,6 @@
+TODOs
+=====
+
+[ ] Explore physics headers for 2D and 3D soft-body simulation, and 2D and 3D rigid-body simulation. Survey suitable algorithms, API/data layouts, scope, and correctness/performance tests before implementing.
+
+[ ] Explore how to provide our own mesh-optimization functionality so projects can use it without vendoring or separately dragging meshoptimizer into every project. Compare implementing the required algorithms in this library, optional integration, and packaging/linking approaches; document a recommended path before implementing.

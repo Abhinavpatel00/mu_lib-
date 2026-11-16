@@ -5,7 +5,7 @@ built on `mu_math.h` instead of its own vector helpers, with the shapes and the
 mesh operations that a `(u,v)` grid cannot give you.
 
 ```c
-#include "mu/mu_shapes.h"          /* needs mu_macros.h, mu_math.h, mu_pcg.h */
+#include "mu/mu_shapes.h"          /* needs mu_macros.h, mu_math.h, mu_pcg.h, mu_spline.h */
 
 mu_shape s = mu_shape_sphere(48, 24, 1.0f);   /* owns its arrays, returned by value */
 if (s.npoints == 0) { /* out of memory; already cleaned up */ }
@@ -90,8 +90,8 @@ grammar is a *string rewriting* system rather than par's stack machine (below).
 | 2–3 | primitive builders and `mu_shape_parametric` (the `(u,v)` surface that every grid generator goes through, with pole collapse) |
 | 4–5 | cube / rounded box, the five platonic solids |
 | 6 | the shapes a `(u,v)` square cannot express: supershape, seashell, Möbius, Klein bottle |
-| 7 | construction kit: `lathe`, `tube` (rotation-minimizing frames), `tube_radii`, `spring`, `trefoil_knot`, `extrude` (ear-clipped caps, helical twist) |
-| 8 | mesh operations: `weld`, `unweld`, `compute_normals`, `aabb`, `area`, `volume`, `stats_compute`, `validate`, `loop_subdivide`, `transform`/`translate`/`rotate`/`scale`, `merge`, `export_obj` |
+| 7 | construction kit: `lathe`, `tube` (rotation-minimizing frames), `tube_radii`, `spline_tube`, `spring`, `trefoil_knot`, `extrude` (ear-clipped caps, helical twist) |
+| 8 | mesh operations: `weld`, `unweld`, `compute_normals`, `compute_tangents`, `aabb`, `area`, `volume`, `stats_compute`, `validate`, `loop_subdivide`, transforms, `merge`, `export_obj` |
 | 9 | signed distance fields: `mu_sdf_*` primitives and operators, `mu_shape_from_sdf` |
 | 10 | L-systems: `mu_shape_lsystem` |
 
@@ -105,6 +105,12 @@ double-reflection RMF (Wang et al., *Computation of rotation minimizing frames*,
 2008): one reflection to transport the frame, one to remove the error, two cross
 products per step. The gate checks a swept ribbon does not twist, and
 `mu_shape_trefoil_knot` is a path whose torsion a naive frame gets wrong.
+
+For control-point curves, `mu_spline.h` adds cubic Bezier and centripetal
+Catmull-Rom evaluation plus equal-distance resampling. `mu_shape_spline_tube()`
+uses that resampling before the RMF sweep, so a fast-changing spline does not
+put most of its rings in one part of the curve. See [spline.md](spline.md) for
+the standalone curve API and its correctness gate.
 
 ### Ear-clipped extrusion caps (`mu_shape_extrude`)
 
@@ -158,12 +164,19 @@ even Euler characteristic, `euler <= 2`. A Möbius strip and a Klein bottle are
 non-orientable, so they get `genus == -1` and no volume claim — the gate asserts
 that rather than pretending.
 
-`validate` is the one call a test should make on any generated mesh: finite
-positions, unit-ish normals, indices in range, no duplicate triangles, and no
-degenerate triangles. Degenerate is *relative*: `area < 1e-12 * mean_area`, plus
-an exact-zero test. An absolute epsilon rejects every small model; a relative one
-that is too aggressive rejects honest bakes — a 24³ gyroid bottoms out at
-2.8e-11 against a mean of 3.1e-3, a ratio of 9e-9.
+`validate` checks finite positions, normals and UVs; indices in range; repeated
+indices within a face; and zero-area or extremely small triangles. Sliver
+rejection is *relative*: `area < 1e-12 * mean_area`, plus an exact-zero test.
+An absolute epsilon rejects every small model; a relative one that is too
+aggressive rejects honest bakes — a 24³ gyroid bottoms out at 2.8e-11 against a
+mean of 3.1e-3, a ratio of 9e-9.
+
+`mu_shape_compute_tangents(shape, out)` fills a caller-owned `mu_vec4` array
+(one entry per vertex), orthogonalized against the shape normals. The fourth
+component is the bitangent sign for `B = sign * cross(N,T)`. UV-seam vertices
+should be split first; degenerate UV triangles are ignored, and vertices without
+a usable tangent get a deterministic perpendicular fallback. Tangents stay out
+of `mu_shapes_vertex`, preserving its 32-byte upload-friendly layout.
 
 There are two edge tables in the header on purpose. `mu_shape__edges_build` keeps
 the per-edge payload (both opposite corners) that Loop subdivision needs and costs
