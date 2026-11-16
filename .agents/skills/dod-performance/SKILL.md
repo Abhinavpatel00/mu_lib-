@@ -93,6 +93,8 @@ Answer, in writing if the task is non-trivial:
 
 ### Step 3 — Remove branches, break serial chains, and kill divisions
 
+**Approximate scalar math is an explicit, measured trade—not a global libm swap.** If a profile shows libm calls are a real hot cost, inspect `mu/mu_fast_math.h` for opt-in approximations (`mu_rcp_fast_f32`, `mu_rsqrt_fast_f32`, bounded-angle `mu_sin/cos/sincos_fast_f32`, and `mu_atan2_fast_f32`). Read each input range and error contract before use. Prefer standard libm for strict IEEE/exceptions, wide-angle trigonometry, out-of-contract values, or when the caller's error budget is unknown. Do not use approximations in finance, reproducibility-sensitive code, or iterative numerical algorithms without domain-specific validation. Run `make -C perf_test fast-math-test` for correctness and `make -C perf_test fast-math-bench` for comparisons; benchmark the real caller on the target CPU/compiler and retain a substitution only when it improves end-to-end workload performance within the application's numerical tolerance.
+
 - Delete dead/hurt/visible/idle entities from the hot table (swap-remove); `if (!dead)` disappears (`55.32×` over vtables when combined with SoA+AVX2!).
 - Replace `enum + switch` dispatch with **separate homogeneous tables + specialized transforms**.
 - Sort/bucket by the branch's deciding axis (`9.49×`) or use branchless masks (`13.96×`) / AVX2 predicates (`32.74×`).

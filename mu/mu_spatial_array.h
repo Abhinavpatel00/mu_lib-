@@ -9,7 +9,7 @@
  *
  * WHY
  * ---
- * `mu_grid` (mu_spatial_hash.h) is a broadphase over float positions: it
+ * `mu_spatial_hash2` (mu_spatial_hash.h) is a broadphase over float positions: it
  * buckets items for range queries. `mu_rog_grid_*` (mu_roguelike.h) is a
  * fixed-size dense map with an explicit origin. Neither is a dense table
  * addressed by arbitrary signed 3D coordinates that keeps growing as new

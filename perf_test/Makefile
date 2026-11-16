@@ -64,6 +64,24 @@ CGLM_INC ?= ../../cglm/include
 math-test: test_math
 	./test_math
 
+alloc-stats-test: test_alloc_stats
+	./test_alloc_stats
+
+test_alloc_stats: test_alloc_stats.c ../mu/mu_alloc_stats.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_alloc_stats.c
+
+fast-math-test: test_fast_math
+	./test_fast_math
+
+test_fast_math: test_fast_math.c ../mu/mu_fast_math.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_fast_math.c -lm
+
+fast-math-bench: bench_fast_math
+	./bench_fast_math
+
+bench_fast_math: bench_fast_math.c ../mu/mu_fast_math.h ../mu/mu_bench.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_fast_math.c -lm
+
 test_math: test_math.c ../mu/mu_math.h
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(CGLM_INC) -o $@ test_math.c -lm
 
@@ -145,6 +163,96 @@ shapes-test: test_shapes
 
 test_shapes: test_shapes.c ../mu/mu_shapes.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_shapes.c -lm
+
+spline-test: test_spline
+	./test_spline
+
+test_spline: test_spline.c ../mu/mu_spline.h ../mu/mu_shapes.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_spline.c -lm
+
+morph2d-test: test_morph2d
+	./test_morph2d
+
+test_morph2d: test_morph2d.c ../mu/mu_morph2d.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_morph2d.c -lm
+
+ccd-test: test_ccd
+	./test_ccd
+
+test_ccd: test_ccd.c ../mu/mu_ccd.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_ccd.c -lm
+
+spatial-hash2-test: test_spatial_hash2
+	./test_spatial_hash2
+
+test_spatial_hash2: test_spatial_hash2.c ../mu/mu_spatial_hash.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_spatial_hash2.c -lm
+
+spatial-hash3-test: test_spatial_hash3
+	./test_spatial_hash3
+
+test_spatial_hash3: test_spatial_hash3.c ../mu/mu_spatial_hash3.h ../mu/mu_geom.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_spatial_hash3.c -lm
+
+spatial-test: test_spatial
+	./test_spatial
+
+test_spatial: test_spatial.c ../mu/mu_bvh.h ../mu/mu_spatial_grid3.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_spatial.c -lm
+
+voxel-dag-test: test_voxel_dag
+	./test_voxel_dag
+
+test_voxel_dag: test_voxel_dag.c ../mu/mu_voxel_dag.h ../mu/mu_svo.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_voxel_dag.c
+
+sdf-volume-test: test_sdf_volume
+	./test_sdf_volume
+
+test_sdf_volume: test_sdf_volume.c ../mu/mu_sdf_volume.h ../mu/mu_vdb_tree.h ../mu/mu_sparse_voxel_grid.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_sdf_volume.c -lm
+
+svo-test: test_svo
+	./test_svo
+
+test_svo: test_svo.c ../mu/mu_svo.h ../mu/mu_sparse_voxel_grid.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_svo.c
+
+loose-octree-test: test_loose_octree
+	./test_loose_octree
+
+test_loose_octree: test_loose_octree.c ../mu/mu_loose_octree.h ../mu/mu_geom.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_loose_octree.c -lm
+
+rtree-test: test_rtree
+	./test_rtree
+
+test_rtree: test_rtree.c ../mu/mu_rtree.h ../mu/mu_geom.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_rtree.c -lm
+
+kdtree-test: test_kdtree
+	./test_kdtree
+
+test_kdtree: test_kdtree.c ../mu/mu_kdtree.h ../mu/mu_geom_extra.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_kdtree.c -lm
+
+geom-extra-test: test_geom_extra
+	./test_geom_extra
+
+test_geom_extra: test_geom_extra.c ../mu/mu_geom_extra.h ../mu/mu_geom.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_geom_extra.c -lm
+
+sparse-voxel-test: test_sparse_voxel
+	./test_sparse_voxel
+
+test_sparse_voxel: test_sparse_voxel.c ../mu/mu_sparse_voxel_grid.h ../mu/mu_fast_codec.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_sparse_voxel.c
+
+spatial-bench: bench_spatial
+	taskset -c 0 ./bench_spatial --samples=61 --confidence=15
+
+bench_spatial: bench_spatial.c ../mu/mu_bvh.h ../mu/mu_spatial_grid3.h ../mu/mu_spatial_hash3.h ../mu/mu_kdtree.h ../mu/mu_rtree.h ../mu/mu_loose_octree.h ../mu/mu_bench.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_spatial.c -lm
 
 # Wants >=21 samples on one pinned core: not part of run-proofs.
 shapes-bench: bench_shapes
@@ -300,8 +408,8 @@ time-pairs: bench_time
 
 clean:
 	rm -f $(ORIG_TARGETS) $(ST_PROOFS) $(MT_PROOFS) card_asm_dump.s \
-	      test_math bench_math results_math.csv $(DS_TESTS) bench_intrusive bench_normals bench_wfc \
-	      test_shapes bench_shapes bench_shapes_vs_par test_easing bench_easing bench_easing_vs_par \
+	      test_math bench_math results_math.csv test_fast_math bench_fast_math test_alloc_stats $(DS_TESTS) bench_intrusive bench_normals bench_wfc \
+	      test_shapes test_spline test_morph2d test_ccd test_spatial test_spatial_hash2 test_spatial_hash3 test_sparse_voxel test_geom_extra test_kdtree test_rtree test_loose_octree test_svo test_sdf_volume test_voxel_dag bench_spatial bench_shapes bench_shapes_vs_par test_easing bench_easing bench_easing_vs_par \
 	      test_roguelike bench_roguelike test_noise bench_noise test_allocators \
       bench_allocators bench_allocators_big test_time bench_time \
       test_offset test_offset_lookahead bench_offset bench_offset_ff bench_offset_la \
@@ -422,5 +530,5 @@ offset-ab:
         offset-test offset-test-la offset-bench offset-ab \
         fixed-test fixed-nolibm fixed-determinism fixed-bench \
         save-test save-test-nohw save-bench save-bytes \
-        shapes-test shapes-bench shapes-par easing-test easing-bench easing-par \
+        shapes-test spline-test morph2d-test ccd-test spatial-test spatial-hash2-test spatial-hash3-test sparse-voxel-test geom-extra-test kdtree-test rtree-test loose-octree-test svo-test voxel-dag-test sdf-volume-test spatial-bench shapes-bench shapes-par easing-test easing-bench easing-par \
         headers-test noise-test noise-bench alloc-test alloc-bench alloc-bench-big clean

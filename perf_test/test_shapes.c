@@ -4,7 +4,7 @@
  * Every generator is checked for the properties that actually matter and can be
  * checked without a human:
  *
- *   1. mu_shape_validate(): indexes in range, no NaN, no zero-area triangles.
+ *   1. mu_shape_validate(): finite position/normal/UV data, valid indexes and no zero-area triangles.
  *   2. Topology from mu_shape_stats(): closed shapes have zero boundary edges,
  *      the right Euler characteristic and the right genus. This is computed after
  *      merging coincident positions, so a UV seam is not mistaken for a hole.
@@ -983,10 +983,52 @@ int main(void)
         bad = mu_shape_clone(&s);
         bad.verts[3].p[0] = NAN;
         check(mu_shape_validate(&bad, err, sizeof err) == 0,
-              "validate: catches NaN");
+              "validate: catches NaN position");
+        mu_shape_free(&bad);
+
+        bad = mu_shape_clone(&s);
+        bad.verts[3].p[0] = INFINITY;
+        check(mu_shape_validate(&bad, err, sizeof err) == 0,
+              "validate: catches infinite position");
+        mu_shape_free(&bad);
+
+        bad = mu_shape_clone(&s);
+        bad.verts[3].n[1] = NAN;
+        check(mu_shape_validate(&bad, err, sizeof err) == 0,
+              "validate: catches non-finite normal");
+        mu_shape_free(&bad);
+
+        bad = mu_shape_clone(&s);
+        bad.verts[3].uv[0] = INFINITY;
+        check(mu_shape_validate(&bad, err, sizeof err) == 0,
+              "validate: catches non-finite UV");
         mu_shape_free(&bad);
 
         check(mu_shape_validate(&s, err, sizeof err) == 1, "validate: passes a good mesh");
+        mu_shape_free(&s);
+    }
+
+    /* ---- tangent frames for normal-mapped procedural meshes ---- */
+
+    {
+        mu_shape s = mu_shape_cube(1, 1.0f);
+        mu_vec4 tangent[24];
+        uint32_t i;
+        int valid = mu_shape_compute_tangents(&s, tangent);
+        check(valid, "tangents: computes cube frames");
+        if (valid)
+        {
+            int bad = 0;
+            for (i=0;i<s.npoints;++i)
+            {
+                float len = mu_vec3_length(tangent[i]);
+                float ortho = mu_vec3_dot(tangent[i],s.verts[i].n);
+                if (!isfinite(len) || fabsf(len-1.0f)>1e-4f ||
+                    fabsf(ortho)>1e-4f ||
+                    (tangent[i][3]!=1.0f && tangent[i][3]!=-1.0f)) ++bad;
+            }
+            check(bad==0, "tangents: unit, orthogonal, finite handed frames");
+        }
         mu_shape_free(&s);
     }
 
