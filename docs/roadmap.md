@@ -19,7 +19,7 @@ is measured against *that* tree, not against a general idea of a game engine.
 | **camera** | `mu_math.h` has `mu_frustum`, `mu_frustum_test_sphere`, `mu_frustum_cull_spheres_compact` | no camera at all: no follow, deadzone, lookahead, shake, bounds, screen↔world; `grep -in camera mu/*.h` → nothing | **gap** |
 | **geometry queries** | `mu_shape_aabb()` returns a lo/hi pair; frustum spheres | no AABB *type*, no ray/segment, no sweep, no closest-point, no ray-sphere/capsule test. `grep -E "mu_ray\|intersect\|sweep" mu_math.h` → nothing | **gap** |
 | **sequencing** | `mu_easing.h` (33 curves, velocities, cubic-bezier, steps) | curve *math* only. Nothing schedules anything: no tracks, keyframes, markers, loops, ping-pong, sub-tick events | **gap** |
-| **audio** | nothing | no mixer, buses, gain ramps, voice pool, panning, sample-accurate scheduling | **gap (large)** |
+| **audio** | **`mu/mu_audio.h` — first pass shipped** (miniaudio device, fixed voice pool, SoA loops/one-shots, per-voice fades, voice groups, buses, gain/pan/pitch, owned PCM + whole-file decode, async-safe unload) | no bus/master ramps, priority stealing, streaming music, spatial attenuation/effects, end events, sample-accurate scheduling; needs target-platform/device and load testing | **partial; production hardening ongoing** |
 | **animation** | `mu_math` quaternion `slerp`/`nlerp`, 3×4 skinning matrices | no clips, channels, blend spaces, state machine, additive layers, root motion, event markers | **gap (large)** |
 | **text / fonts** | `mu_text_editor.h`, `mu_loom.h` (editing, not rendering) | no glyph atlas, no layout, no kerning, no text shaping | gap |
 | **assets** | `mu_intern.h` (string interning), `mu_id_pool.h`, `mu_dag.h` | no handle registry, refcounting, async load, hot reload; also no file IO header at all | gap (blocked by IO) |
@@ -174,26 +174,38 @@ markers inside one step fire in time order, once each).
 
 *Bench:* O(active) update vs a naive full scan over 10 000 tracks.
 
-### 5. `mu_audio.h` — mixer and voices
+### 5. `mu_audio.h` — mixer and voices (first pass shipped)
 
-*Gap:* nothing at all. This is the largest missing subsystem and the one I
-would defer until the four above are in, because it needs a device layer that
-the library should not own (it can mix into a buffer and let the host feed the
-OS).
+`mu/mu_audio.h` is now an opt-in miniaudio-backed module rather than an
+OS-device abstraction: miniaudio owns device/backend portability, while the
+`mu` layer owns fixed-capacity voices, PCM asset lifetimes, SoA mixing, buses,
+and the SPSC command/reclaim boundaries. It is deliberately not in `mu.h` so
+the core stays dependency-free. See [audio.md](audio.md) for its contracts and
+the headless test gate.
 
-*Scope I would take:* buses (a tiny graph, gains in dB or linear), gain ramps
-that are **discontinuity-free** (no clicks: every gain change is a linear ramp
-over at least one buffer), voice pool with priority-based stealing and a
-fade-out instead of a hard cut, sample-accurate start/stop scheduling, spatial
-panning and distance attenuation, and a deterministic integer mix path so
-audio can be regression-tested.
+*What is in the first pass:* fixed voice IDs with generation handles,
+round-robin bounded stealing, mono/stereo float PCM assets, whole-file decode
+for known-length short clips, one-shot/loop kernels, balance pan, bus/master
+gain, deferred safe asset unload, and offline rendering. The callback performs
+no allocation, file I/O, user callbacks, or mutex waits.
 
-*Gate:* no-clipping and no-discontinuity invariants over randomised automation
-(enormous value, nobody tests it); ramp continuity: `|x[n] - x[n-1]|` bounded
-across every voice start/stop; and a null test — silence in, exact silence out.
+*Production hardening still required:* cross-platform backend/device smoke tests
+(Windows WASAPI, Apple CoreAudio, Linux ALSA/Pulse/PipeWire and mobile targets
+if supported); long-session queue/asset churn and memory high-water tests;
+bus/master gain ramps and click-free voice replacement; voice priorities;
+streamed music; spatial attenuation; event delivery; and explicit
+clipping/limiter policy.
 
-*Bench:* samples/second vs a naive per-sample virtual-call mixer; the
-"denormal + voice count" sweep that shows where the per-voice cost lands.
+*Next correctness gates:* randomized asset/voice state-machine traces against a
+scalar reference; unload/reload under command pressure; callback-block-size
+and sample-rate variation; no UAF under TSan/ASan; and documented behavior for
+device disconnect/reopen. Do not describe the module as production-proven
+until those platform and lifetime gates have run.
+
+*Next benchmark:* paired samples-per-second and callback-time/p99 measurements
+at 1/16/64/128 voices across callback sizes, source rates, compiler flags and
+CPUs, including silence/denormal-heavy buffers. Compare against a simple
+reference mixer, not a virtual-call strawman.
 
 ---
 

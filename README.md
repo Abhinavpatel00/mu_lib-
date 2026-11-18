@@ -36,6 +36,8 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | variable children        | `mu_chunked_u32_array`       |
 | packed strings           | `mu_string_arena`            |
 | intrusive lists          | `mu_pool_link` / `mu_index_list` |
+| game audio               | `mu/mu_audio.h` (miniaudio opt-in) |
+| game audio               | `mu/mu_audio.h` (miniaudio opt-in) |
 
 ## Quick reference
 
@@ -103,6 +105,7 @@ Full documentation lives in [docs/README.md](docs/README.md).
   pacing (director), combat micro, tuning (bandits, genetic), rating (elo),
   netcode substrate (replay), affect (mood), player modeling, PCG (WFC,
   grammars, L-systems), and RHEA
+- `mu/mu_audio.h` — opt-in miniaudio backend, fixed-capacity game mixer
 - `docs/` — detailed per-module documentation (`docs/ai.md` is the AI tour)
 
 ## Building the tests
@@ -113,6 +116,7 @@ c++ -std=c++17 -O2 -I. -Imu -pthread test.cpp mu.c -o test_cpp -lm && ./test_cpp
 ```
 
 Per-module gates live in `perf_test/` (e.g. `make -C perf_test ai-test`,
-`headers-test`, `ds-test`, `wfc-test`).
+`headers-test`, `ds-test`, `wfc-test`). The optional audio gate needs miniaudio:
+`make -C perf_test fetch-miniaudio audio-test`.
 # mu_lib-
 # mu_lib-

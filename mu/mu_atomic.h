@@ -106,9 +106,9 @@ MU_INLINE uint32_t mu_atomic32_load_acquire(const mu_atomic32_t* a)
 #if defined(MU_ATOMIC_GNU)
     return __atomic_load_n(&a->v, __ATOMIC_ACQUIRE);
 #elif defined(MU_ATOMIC_MSVC)
-    uint32_t v = a->v;
-    _ReadBarrier();
-    return v;
+    /* Interlocked RMW provides a hardware acquire barrier on MSVC ARM64 too;
+       _ReadBarrier alone only constrains the compiler. */
+    return (uint32_t)_InterlockedCompareExchange((volatile long*)&a->v, 0, 0);
 #else
     return a->v;
 #endif
@@ -128,8 +128,9 @@ MU_INLINE void mu_atomic32_store_release(mu_atomic32_t* a, uint32_t value)
 #if defined(MU_ATOMIC_GNU)
     __atomic_store_n(&a->v, value, __ATOMIC_RELEASE);
 #elif defined(MU_ATOMIC_MSVC)
-    _WriteBarrier();
-    a->v = value;
+    /* Interlocked exchange provides a hardware release barrier on weakly
+       ordered targets; a compiler-only _WriteBarrier is insufficient. */
+    (void)_InterlockedExchange((volatile long*)&a->v, (long)value);
 #else
     a->v = value;
 #endif

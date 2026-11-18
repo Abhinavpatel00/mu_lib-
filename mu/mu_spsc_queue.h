@@ -34,11 +34,13 @@ MU_BEGIN_EXTERN_C
 #  define MU_SPSC_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #elif defined(_MSC_VER)
 #  include <intrin.h>
+   /* Interlocked RMWs are used as portable acquire/release barriers here.
+      _ReadWriteBarrier is compiler-only and is not sufficient on ARM64. */
    MU_INLINE uint32_t mu_spsc__load_acq(const volatile uint32_t* p) {
-       uint32_t v = *p; _ReadWriteBarrier(); return v;
+       return (uint32_t)_InterlockedCompareExchange((volatile long*)p, 0, 0);
    }
    MU_INLINE void mu_spsc__store_rel(volatile uint32_t* p, uint32_t v) {
-       _ReadWriteBarrier(); *p = v;
+       (void)_InterlockedExchange((volatile long*)p, (long)v);
    }
 #  define MU_SPSC_LOAD_ACQ(p)     mu_spsc__load_acq((const volatile uint32_t*)(p))
 #  define MU_SPSC_LOAD_RLX(p)     (*(const volatile uint32_t*)(p))

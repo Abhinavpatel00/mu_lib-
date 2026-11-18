@@ -47,13 +47,13 @@ Subsystems ship as their own single headers:
 #include "mu/mu_fixed.h"            /* Q16.16 fixed point + CORDIC/table trig       */
 #include "mu/mu_save.h"             /* chunked save file: CRC32C, migration, atomic  */
 #include "mu/mu_input.h"            /* device state, timestamped events, action maps */
+#include "mu/mu_audio.h"            /* opt-in miniaudio mixer/device + owned PCM assets */
 ```
 
-`mu/mu_grid.h` is the chunked 2D tile container. The spatial-hash header now
-uses `mu_spatial_hash2_*` names so both can be included together. Define
-`MU_SPATIAL_HASH_LEGACY_API` before including it only when migrating old code
-that used its previous colliding `mu_grid_*` names; do not use that opt-in with
-`mu_grid.h`.
+`mu/mu_grid.h` is the chunked tile container and owns the `mu_grid_*` namespace.
+`mu/mu_spatial_hash.h` owns the distinct `mu_spatial_hash2_*` namespace. The
+spatial hash no longer defines legacy `mu_grid_*` aliases, so both headers can
+be included in either order without type, function, or macro collisions.
 
 ## Documentation index
 
@@ -70,6 +70,7 @@ that used its previous colliding `mu_grid_*` names; do not use that opt-in with
 | [save.md](save.md) | `mu/mu_save.h`: chunked save container with per-chunk + whole-file CRC32C (table 1.7 GB/s vs SSE4.2 8.7 GB/s), versioned chunks that old binaries skip, a v1→v2→v3 migration ladder, and an atomic temp+fsync+rename write; gated by truncating at every byte, flipping a bit in every byte, and a roguelite save that must resume identically |
 | [fixed.md](fixed.md) | `mu/mu_fixed.h`: Q16.16 arithmetic, turns-based angles, table sin/cos (1 LSB), CORDIC atan2, integer sqrt; 262 249-check gate, no-libm link check, optimization-level determinism digest; measured vs glibc (sin 2.7× faster, atan2 1.6× slower, sqrt 44× slower) |
 | [input.md](input.md) | `mu/mu_input.h`: device state with an ordered timestamped event ring, per-frame tap latch, actions-as-data maps with per-axis deadzones, stateless repeat; platform-free core + 6-call adapter contract (`demos/common/platform.c`); 170 ns/frame measured; the two bugs the live `xdotool` run caught |
+| [audio.md](audio.md) | `mu/mu_audio.h`: miniaudio-backed fixed-capacity voice mixer, SoA active voice sets, SPSC command/reclaim queues, generation handles, owned PCM, buses, whole-file decode and headless correctness gate |
 | [scope-stack.md](scope-stack.md) | `mu/mu_scope_stack.h`: scoped linear allocator with destructors, `cleanup`-based auto rewind, longjmp purge |
 | [easing.md](easing.md) | `mu/mu_easing.h`: 33 Penner curves (par\_easings.h extended and corrected), curves as data, analytic velocities, parametric back/elastic, CSS cubic-bezier, Fritsch-Carlson monotone spline, CSS steps, baked LUTs; measured vs `par_easings.h` (geomean 1.27x) |
 | [shapes.md](shapes.md) | `mu/mu_shapes.h`: procedural primitives and sweeps, spline tubes, SDF→mesh, L-systems, mesh operations, tangent frames, topology validation |
@@ -102,9 +103,10 @@ that used its previous colliding `mu_grid_*` names; do not use that opt-in with
 
 ## Design rules (apply to everything)
 
-- **C99, single header, no dependencies** beyond the OS itself (pthreads or
-  Win32 for threading). The geometric-algebra header now runs on `mu_math.h`
-  instead of cglm, so nothing in `mu/` includes a third-party header.
+- **C99-first, single-header modules.** The core has no third-party dependency
+  beyond the OS itself (pthreads or Win32 for threading). Opt-in `mu/mu_audio.h`
+  is the explicit exception: it requires the upstream `miniaudio.h`; it is not
+  pulled into `mu.h`, so users of the core do not acquire that dependency.
 - **Customization via macros, not vtables.** Override `mu_malloc` / `mu_free`,
   `MU_TS_MALLOC`, `MUC_MALLOC`, etc. before including to redirect allocation.
 - **`MU_API` / `MU_STATIC` linkage model.** Define `MU_STATIC` to make all

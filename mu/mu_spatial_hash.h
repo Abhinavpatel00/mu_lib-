@@ -26,11 +26,7 @@
  * --------------------------------------------------------------------------- */
 
 #ifndef MU_SPATIAL_HASH2_MAX_CELLS
-#  ifdef MU_GRID_MAX_CELLS
-#    define MU_SPATIAL_HASH2_MAX_CELLS MU_GRID_MAX_CELLS
-#  else
-#    define MU_SPATIAL_HASH2_MAX_CELLS (1u << 20) /* 1M cells ~= 4MB of offsets */
-#  endif
+#  define MU_SPATIAL_HASH2_MAX_CELLS (1u << 20) /* 1M cells ~= 4MB of offsets */
 #endif
 
 typedef struct mu_spatial_hash2
@@ -292,21 +288,3 @@ MU_INLINE uint32_t mu_spatial_hash2_query(const mu_spatial_hash2* g, const float
     }
     return found;
 }
-
-/* Optional source-compatibility aliases for code that used this header's old
- * colliding mu_grid names. Define before including, and do not combine with
- * mu_grid.h (the chunked tile grid). The default API is mu_spatial_hash2_*. */
-#ifdef MU_SPATIAL_HASH_LEGACY_API
-typedef mu_spatial_hash2 mu_grid;
-#  define MU_GRID_MAX_CELLS MU_SPATIAL_HASH2_MAX_CELLS
-#  define mu_grid_init mu_spatial_hash2_init
-#  define mu_grid_destroy mu_spatial_hash2_destroy
-#  define mu_grid_clear mu_spatial_hash2_clear
-#  define mu_grid_count mu_spatial_hash2_count
-#  define mu_grid_cell_count mu_spatial_hash2_cell_count
-#  define mu_grid_cell_begin mu_spatial_hash2_cell_begin
-#  define mu_grid_cell_end mu_spatial_hash2_cell_end
-#  define mu_grid_build mu_spatial_hash2_build
-#  define mu_grid_cell mu_spatial_hash2_cell
-#  define mu_grid_query mu_spatial_hash2_query
-#endif
