@@ -182,6 +182,16 @@ ccd-test: test_ccd
 test_ccd: test_ccd.c ../mu/mu_ccd.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_ccd.c -lm
 
+grid-name-collision-test: test_grid_name_collision_tile_first test_grid_name_collision_hash_first
+	./test_grid_name_collision_tile_first
+	./test_grid_name_collision_hash_first
+
+test_grid_name_collision_tile_first: test_grid_name_collision.c ../mu/mu_grid.h ../mu/mu_spatial_hash.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_grid_name_collision.c -lm
+
+test_grid_name_collision_hash_first: test_grid_name_collision.c ../mu/mu_grid.h ../mu/mu_spatial_hash.h
+	$(CC) $(CFLAGS) $(INCLUDES) -DMU_TEST_HASH_FIRST -o $@ test_grid_name_collision.c -lm
+
 spatial-hash2-test: test_spatial_hash2
 	./test_spatial_hash2
 
@@ -329,6 +339,32 @@ bench_roguelike: bench_roguelike.c ../mu/mu_roguelike.h ../mu/mu_bench.h
 # ---------------------------------------------------------------------------
 headers-test:
 	sh ./check_headers.sh
+
+# ---------------------------------------------------------------------------
+# mu/mu_audio.h: miniaudio-backed mixer correctness gate (headless, no device).
+# Miniaudio is an opt-in dependency; fetch to third_party or set MINIAUDIO_DIR.
+# ---------------------------------------------------------------------------
+MINIAUDIO_DIR ?= ../third_party/miniaudio
+# miniaudio v0.11.26 pinned commit (ABI compatibility is not guaranteed across versions).
+MINIAUDIO_REV ?= 877ea4a7c2601c7b0f2a44e83dfac42e6470fea6
+
+audio-test: test_audio
+	./test_audio
+
+audio-bench: bench_audio
+	./bench_audio
+
+bench_audio: bench_audio.c ../mu/mu_audio.h $(wildcard $(MINIAUDIO_DIR)/miniaudio.h)
+	@test -f "$(MINIAUDIO_DIR)/miniaudio.h" || { echo "miniaudio.h missing; run 'make fetch-miniaudio' or set MINIAUDIO_DIR"; exit 2; }
+	$(CC) $(CFLAGS) $(INCLUDES) -isystem $(MINIAUDIO_DIR) -o $@ bench_audio.c -lm -ldl -pthread
+
+test_audio: test_audio.c ../mu/mu_audio.h $(wildcard $(MINIAUDIO_DIR)/miniaudio.h)
+	@test -f "$(MINIAUDIO_DIR)/miniaudio.h" || { echo "miniaudio.h missing; run 'make fetch-miniaudio' or set MINIAUDIO_DIR"; exit 2; }
+	$(CC) $(CFLAGS) $(INCLUDES) -isystem $(MINIAUDIO_DIR) -o $@ test_audio.c -lm -ldl -pthread
+
+fetch-miniaudio:
+	mkdir -p $(MINIAUDIO_DIR)
+	curl -fL https://raw.githubusercontent.com/mackron/miniaudio/$(MINIAUDIO_REV)/miniaudio.h -o $(MINIAUDIO_DIR)/miniaudio.h
 
 # ---------------------------------------------------------------------------
 # mu_noise_math.h: correctness gate and per-family cost table.

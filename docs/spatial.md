@@ -37,13 +37,15 @@ static; it is not a dynamic tree and does not perform triangle intersection.
 
 ## 2D point CSR grid
 
-The pre-existing `mu/mu_spatial_hash.h` surface is now exposed with the
-collision-free `mu_spatial_hash2_*` API. It builds a dense 2D CSR uniform grid
-from borrowed SoA positions and supports radius queries. The previous
-`mu_grid_*` names remain available only when `MU_SPATIAL_HASH_LEGACY_API` is
-defined before inclusion; those aliases must not be used together with the
-chunked-tile `mu_grid.h` API. (The distinct 3D sparse hash grid is documented
-below.)
+`mu/mu_spatial_hash.h` uses the `mu_spatial_hash2_*` namespace and builds a
+dense 2D CSR uniform grid from borrowed SoA positions for radius queries.
+`mu/mu_grid.h` independently owns `mu_grid_*` for chunked tiles. No compatibility
+macros alias spatial-hash names into the tile-grid namespace, so both headers
+can coexist in either include order. Migration: replace old spatial-hash
+`mu_grid_*` calls with `mu_spatial_hash2_*`; tile-grid `mu_grid_*` calls stay
+unchanged. (The distinct 3D sparse hash grid is documented below.) A
+compile-and-runtime regression gate includes both headers in each possible
+order: `make -C perf_test grid-name-collision-test`.
 
 ## 3D point grid
 

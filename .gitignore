@@ -48,6 +48,11 @@ tags
 /perf_test/bench_allocators_big
 /perf_test/test_time
 /perf_test/bench_time
+/perf_test/test_audio
+/perf_test/bench_audio
+/perf_test/test_grid_name_collision_tile_first
+/perf_test/test_grid_name_collision_hash_first
+/third_party/miniaudio/miniaudio.h
 
 # built binaries at the root and in example folders
 /test

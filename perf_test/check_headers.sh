@@ -1,16 +1,16 @@
 #!/bin/sh
-# check_headers.sh -- the library must build with nothing but the C standard
-# library, and every header must stand alone.
+# check_headers.sh -- every core header stands alone. mu_audio is opt-in and
+# has the explicit third-party miniaudio.h dependency; set MINIAUDIO_DIR to
+# compile its public header too, otherwise that one header is reported skipped.
 #
 # Two checks, both cheap enough to run per commit:
 #
 #   1. no library header may include cglm/glm. mu_math.h is the math backend
 #      now; perf_test/bench_math_vs_cglm.c may still include cglm, because it is
 #      a benchmark, not part of the library.
-#   2. each mu/*.h compiles as the first include of an empty translation unit,
-#      in C99, C11 and C++14, with -Wall -Wextra -Werror and no cglm on the
-#      include path. A header that only works after some other header has been
-#      included is a header with a hidden dependency.
+#   2. each dependency-free mu/*.h compiles as the first include of an empty
+#      translation unit in C99, C11 and C++14, with -Wall -Wextra -Werror.
+#      mu_audio.h is compiled too when MINIAUDIO_DIR points to miniaudio.h.
 #
 #   sh perf_test/check_headers.sh          # or: make -C perf_test headers-test
 #
@@ -21,6 +21,9 @@ cd "$(dirname "$0")/.." || exit 125
 
 CC=${CC:-gcc}
 CXX=${CXX:-g++}
+MINIAUDIO_DIR=${MINIAUDIO_DIR:-third_party/miniaudio}
+HAVE_MINIAUDIO=0
+[ -f "$MINIAUDIO_DIR/miniaudio.h" ] && HAVE_MINIAUDIO=1
 TMP=$(mktemp -d) || exit 125
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
@@ -40,19 +43,22 @@ fi
 echo "check_headers: every header stands alone (C99, C11, C++14)"
 
 for h in mu/*.h mu/ai/*.h; do
-    base=$(basename "$h")
+    if [ "$h" = "mu/mu_audio.h" ] && [ "$HAVE_MINIAUDIO" -eq 0 ]; then
+        echo "  SKIP $h (set MINIAUDIO_DIR or run make -C perf_test fetch-miniaudio)"
+        continue
+    fi
     printf '#include "%s"\nint main(void) { return 0; }\n' "$h" >"$TMP/tu.c"
     cp "$TMP/tu.c" "$TMP/tu.cpp"
     files=$((files + 1))
 
     for std in c99 c11; do
-        if ! $CC -std=$std -O1 -Wall -Wextra -Werror -I mu -I . -fsyntax-only "$TMP/tu.c" 2>"$TMP/err"; then
+        if ! $CC -std=$std -O1 -Wall -Wextra -Werror -I mu -I . -isystem "$MINIAUDIO_DIR" -fsyntax-only "$TMP/tu.c" 2>"$TMP/err"; then
             echo "  FAIL $h ($std)"
             head -4 "$TMP/err" | sed 's/^/        /'
             fails=$((fails + 1))
         fi
     done
-    if ! $CXX -std=c++14 -O1 -Wall -Wextra -Werror -I mu -I . -fsyntax-only "$TMP/tu.cpp" 2>"$TMP/err"; then
+    if ! $CXX -std=c++14 -O1 -Wall -Wextra -Werror -I mu -I . -isystem "$MINIAUDIO_DIR" -fsyntax-only "$TMP/tu.cpp" 2>"$TMP/err"; then
         echo "  FAIL $h (c++14)"
         head -4 "$TMP/err" | sed 's/^/        /'
         fails=$((fails + 1))
@@ -77,5 +83,9 @@ fi
 
 echo "check_headers: $files headers, $fails failure(s)"
 [ "$fails" -eq 0 ] || exit $((fails > 125 ? 125 : fails))
-echo "PASSED: library has no cglm dependency and every header stands alone"
+if [ "$HAVE_MINIAUDIO" -eq 1 ]; then
+    echo "PASSED: core headers and miniaudio-backed mu_audio compile standalone"
+else
+    echo "PASSED: core headers compile standalone (mu_audio dependency check skipped)"
+fi
 exit 0
