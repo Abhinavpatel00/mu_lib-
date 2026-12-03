@@ -155,6 +155,16 @@ MU_SCOPE_TIMER("gen_meshes");     /* prints "gen_meshes: 1.234 ms"      */
 > Strict C99 on glibc needs `-D_POSIX_C_SOURCE=199309L` for
 > `clock_gettime`/`CLOCK_MONOTONIC`.
 
+Cycle counters & lock-free timeline trace export:
+
+```c
+uint64_t cyc  = mu_perf_rdtsc();        /* raw rdtsc / cntvct_el0      */
+uint64_t fcyc = mu_perf_rdtsc_fenced(); /* lfence; rdtsc / isb         */
+
+MU_TRACE_SCOPE("physics_step");         /* mu/mu_profile.h + mu_profile.c */
+mu_profile_export_chrome_json("trace.json"); /* Chrome / Perfetto JSON */
+```
+
 ---
 
 ## mu_pcg.h — PCG32 random

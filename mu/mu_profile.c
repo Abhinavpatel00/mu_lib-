@@ -47,6 +47,35 @@ static uint32_t         g_retired_epoch;
 static MuProfileEntry   g_merged[MU_PROFILE_CAPACITY];
 static uint32_t         g_merged_count;
 
+typedef struct MU_ALIGN(MU_CACHE_LINE_SIZE) MuProfileTraceSlot {
+    mu_atomic32_t       stamp; /* odd = writing, even (ticket * 2 + 2) = committed */
+    uint32_t            tid;
+    uint64_t            start_ns;
+    uint64_t            dur_ns;
+    uint64_t            tsc_delta;
+    char                name[32];
+} MuProfileTraceSlot;
+
+MU_STATIC_ASSERT(sizeof(MuProfileTraceSlot) == 64u, "MuProfileTraceSlot must be 64 bytes");
+
+static MuProfileTraceSlot g_trace_ring[MU_PROFILE_TRACE_CAP];
+static mu_atomic32_t      g_trace_write_seq = { 0u };
+static mu_atomic32_t      g_trace_tid_alloc = { 1u };
+#if MU_HAS_THREAD_LOCAL
+static MU_THREAD_LOCAL uint32_t t_trace_tid = 0u;
+#endif
+
+static uint32_t mu_profile__current_tid(void)
+{
+#if MU_HAS_THREAD_LOCAL
+    if (MU_UNLIKELY(t_trace_tid == 0u))
+        t_trace_tid = mu_atomic32_fetch_add(&g_trace_tid_alloc, 1u);
+    return t_trace_tid;
+#else
+    return 1u;
+#endif
+}
+
 #if !defined(_WIN32)
 static pthread_key_t    g_tls_key;
 static pthread_once_t   g_tls_once = PTHREAD_ONCE_INIT;
@@ -257,10 +286,11 @@ static void mu_profile__rebuild_merged_locked(void)
 MuProfileScope mu_profile_begin(const char *function, const char *name)
 {
     MuProfileScope scope = {
-        .function = function,
-        .name     = name,
-        .start_ns = mu_time_now(),
-        .active   = true
+        .function  = function,
+        .name      = name,
+        .start_ns  = mu_time_now(),
+        .start_tsc = 0ull,
+        .active    = true
     };
 
     return scope;
@@ -339,4 +369,153 @@ void mu_profile_reset(void)
     memset(g_merged, 0, sizeof(g_merged));
     g_merged_count  = 0;
     mu_spinlock_unlock(&g_registry_lock);
+}
+
+MuProfileScope mu_profile_trace_begin(const char *function, const char *name)
+{
+    MuProfileScope scope = {
+        .function  = function,
+        .name      = name,
+        .start_ns  = mu_time_now(),
+        .start_tsc = mu_perf_rdtsc(),
+        .active    = true
+    };
+    return scope;
+}
+
+void mu_profile_trace_end(MuProfileScope *scope)
+{
+    if (!scope || !scope->active)
+        return;
+
+    uint64_t end_ns  = mu_time_now();
+    uint64_t end_tsc = mu_perf_rdtsc();
+    uint64_t dur_ns  = (end_ns >= scope->start_ns) ? (end_ns - scope->start_ns) : 0ull;
+    uint64_t tsc_d   = (end_tsc >= scope->start_tsc) ? (end_tsc - scope->start_tsc) : 0ull;
+
+    uint32_t ticket = mu_atomic32_fetch_add(&g_trace_write_seq, 1u);
+    uint32_t idx    = ticket & (MU_PROFILE_TRACE_CAP - 1u);
+    MuProfileTraceSlot *slot = &g_trace_ring[idx];
+
+    /* Odd stamp signals active write so lock-free readers retry torn slots. */
+    uint32_t lap_odd = (ticket * 2u) + 1u;
+    mu_atomic32_store_release(&slot->stamp, lap_odd);
+    slot->tid       = mu_profile__current_tid();
+    slot->start_ns  = scope->start_ns;
+    slot->dur_ns    = dur_ns;
+    slot->tsc_delta = tsc_d;
+
+    const char *src = (scope->name && scope->name[0]) ? scope->name
+                    : (scope->function ? scope->function : "");
+    size_t len = strlen(src);
+    if (len >= sizeof(slot->name))
+        len = sizeof(slot->name) - 1u;
+    if (len > 0u)
+        memcpy(slot->name, src, len);
+    slot->name[len] = '\0';
+
+    mu_atomic32_store_release(&slot->stamp, lap_odd + 1u);
+    mu_profile_end(scope);
+}
+
+uint32_t mu_profile_trace_count(void)
+{
+    uint32_t total = mu_atomic32_load_acquire(&g_trace_write_seq);
+    return (total < MU_PROFILE_TRACE_CAP) ? total : MU_PROFILE_TRACE_CAP;
+}
+
+bool mu_profile_trace_get(uint32_t index, MuProfileTraceEvent *out_event)
+{
+    if (!out_event)
+        return false;
+    uint32_t total = mu_atomic32_load_acquire(&g_trace_write_seq);
+    uint32_t count = (total < MU_PROFILE_TRACE_CAP) ? total : MU_PROFILE_TRACE_CAP;
+    if (index >= count)
+        return false;
+
+    uint32_t oldest = (total > MU_PROFILE_TRACE_CAP) ? (total - MU_PROFILE_TRACE_CAP) : 0u;
+    uint32_t ticket = oldest + index;
+    MuProfileTraceSlot *slot = &g_trace_ring[ticket & (MU_PROFILE_TRACE_CAP - 1u)];
+
+    for (uint32_t tries = 0u; tries < 64u; ++tries)
+    {
+        uint32_t s1 = mu_atomic32_load_acquire(&slot->stamp);
+        if ((s1 & 1u) != 0u || s1 == 0u)
+        {
+            mu_cpu_relax();
+            continue;
+        }
+        MuProfileTraceEvent ev;
+        memcpy(ev.name, slot->name, sizeof(ev.name));
+        ev.start_ns  = slot->start_ns;
+        ev.dur_ns    = slot->dur_ns;
+        ev.tsc_delta = slot->tsc_delta;
+        ev.tid       = slot->tid;
+        ev.seq       = ticket;
+        uint32_t s2  = mu_atomic32_load_acquire(&slot->stamp);
+        if (s1 == s2)
+        {
+            *out_event = ev;
+            return true;
+        }
+    }
+    return false;
+}
+
+void mu_profile_trace_clear(void)
+{
+    mu_atomic32_store_release(&g_trace_write_seq, 0u);
+    for (uint32_t i = 0u; i < MU_PROFILE_TRACE_CAP; ++i)
+        mu_atomic32_store_release(&g_trace_ring[i].stamp, 0u);
+}
+
+static void mu_profile__write_json_escaped(FILE *fp, const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
+    {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\')
+            fputc('\\', fp), fputc((int)c, fp);
+        else if (c < 0x20u)
+            fprintf(fp, "\\u%04x", (unsigned)c);
+        else
+            fputc((int)c, fp);
+    }
+}
+
+bool mu_profile_export_chrome_json(const char *path)
+{
+    if (!path)
+        return false;
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return false;
+
+    uint32_t cnt = mu_profile_trace_count();
+    uint64_t base_ns = 0ull;
+    MuProfileTraceEvent first_ev;
+    if (cnt > 0u && mu_profile_trace_get(0u, &first_ev))
+        base_ns = first_ev.start_ns;
+
+    fprintf(fp, "{\"traceEvents\":[");
+    bool need_comma = false;
+    for (uint32_t i = 0u; i < cnt; ++i)
+    {
+        MuProfileTraceEvent ev;
+        if (!mu_profile_trace_get(i, &ev))
+            continue;
+        uint64_t rel_ns = (ev.start_ns >= base_ns) ? (ev.start_ns - base_ns) : 0ull;
+        double ts_us    = (double)rel_ns / 1000.0;
+        double dur_us   = (double)ev.dur_ns / 1000.0;
+        if (need_comma)
+            fputc(',', fp);
+        fprintf(fp, "{\"name\":\"");
+        mu_profile__write_json_escaped(fp, ev.name);
+        fprintf(fp, "\",\"cat\":\"mu\",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,\"pid\":1,\"tid\":%u,\"args\":{\"tsc\":%llu}}",
+                ts_us, dur_us, ev.tid, (unsigned long long)ev.tsc_delta);
+        need_comma = true;
+    }
+    fprintf(fp, "]}\n");
+    fclose(fp);
+    return true;
 }

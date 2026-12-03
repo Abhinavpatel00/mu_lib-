@@ -69,6 +69,8 @@
 #include "mu/mu_stable_vec.h"
 #include "mu/mu_handle_pool.h"
 #include "mu/mu_columnar.h"
+#include "mu/mu_compress.h"
+#include "mu/mu_dbvh.h"
 #include "mu/mu_math.h"
 #include "mu/mu_fast_math.h"
 #include "mu/mu_dlist.h"

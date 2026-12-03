@@ -215,7 +215,7 @@ MU_INLINE void mu_id_alloc_reserve(mu_id_alloc* buf, uint32_t id)
     idx = id / 32u;
     if (idx >= buf->num_elements)
     {
-        unsigned new_elements = (idx + 1u) * 2u;
+        unsigned new_elements = (idx <= (UINT32_MAX / 2u) - 1u) ? ((idx + 1u) * 2u) : (idx + 1u);
         if (!mu_id_alloc_resize(buf, new_elements))
             return;
     }
@@ -300,16 +300,17 @@ MU_INLINE bool mu_id_alloc_sparse_init(mu_id_alloc_sparse* buf)
     unsigned i;
     MU_ASSERT(buf != NULL);
 
+    /* Lazy segment initialization: 0 heap allocations on init. */
     for (i = 0; i < MU_ID_ALLOC_SPARSE_SEGMENTS; ++i)
-    {
-        if (!mu_id_alloc_init(&buf->segment[i], 1))
-        {
-            while (i > 0)
-                mu_id_alloc_fini(&buf->segment[--i]);
-            return false;
-        }
-    }
+        mu_id_alloc__zero(&buf->segment[i]);
     return true;
+}
+
+MU_INLINE bool mu_id_alloc_sparse__ensure(mu_id_alloc_sparse* buf, unsigned seg_idx)
+{
+    if (buf->segment[seg_idx].data != NULL)
+        return true;
+    return mu_id_alloc_init(&buf->segment[seg_idx], 32u);
 }
 
 MU_INLINE void mu_id_alloc_sparse_fini(mu_id_alloc_sparse* buf)
@@ -330,7 +331,10 @@ MU_INLINE uint32_t mu_id_alloc_sparse_alloc(mu_id_alloc_sparse* buf)
     {
         if (buf->segment[i].lowest_free_idx < MU_ID_ALLOC_SPARSE_ELEMS_PER_SEGMENT)
         {
-            uint32_t id = mu_id_alloc_alloc(&buf->segment[i]);
+            uint32_t id;
+            if (!mu_id_alloc_sparse__ensure(buf, i))
+                return MU_INVALID_INDEX;
+            id = mu_id_alloc_alloc(&buf->segment[i]);
             if (id == MU_INVALID_INDEX)
                 continue;
             if (id < MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT)
@@ -355,7 +359,10 @@ MU_INLINE uint32_t mu_id_alloc_sparse_alloc_range(mu_id_alloc_sparse* buf, unsig
         mu_id_alloc* seg = &buf->segment[i];
         if (seg->lowest_free_idx + num_elems <= MU_ID_ALLOC_SPARSE_ELEMS_PER_SEGMENT)
         {
-            uint32_t base = mu_id_alloc_alloc_range(seg, num);
+            uint32_t base;
+            if (!mu_id_alloc_sparse__ensure(buf, i))
+                return MU_INVALID_INDEX;
+            base = mu_id_alloc_alloc_range(seg, num);
             if (base != MU_INVALID_INDEX &&
                 base + num <= MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT)
             {
@@ -374,20 +381,26 @@ MU_INLINE uint32_t mu_id_alloc_sparse_alloc_range(mu_id_alloc_sparse* buf, unsig
 
 MU_INLINE void mu_id_alloc_sparse_free(mu_id_alloc_sparse* buf, uint32_t id)
 {
+    unsigned seg_idx;
     MU_ASSERT(buf != NULL);
     if (id == MU_INVALID_INDEX)
         return;
-    mu_id_alloc_free(&buf->segment[id / MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT],
-                     id % MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT);
+    seg_idx = id / MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT;
+    if (buf->segment[seg_idx].data == NULL)
+        return;
+    mu_id_alloc_free(&buf->segment[seg_idx], id % MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT);
 }
 
 MU_INLINE void mu_id_alloc_sparse_reserve(mu_id_alloc_sparse* buf, uint32_t id)
 {
+    unsigned seg_idx;
     MU_ASSERT(buf != NULL);
     if (id == MU_INVALID_INDEX)
         return;
-    mu_id_alloc_reserve(&buf->segment[id / MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT],
-                        id % MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT);
+    seg_idx = id / MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT;
+    if (!mu_id_alloc_sparse__ensure(buf, seg_idx))
+        return;
+    mu_id_alloc_reserve(&buf->segment[seg_idx], id % MU_ID_ALLOC_SPARSE_IDS_PER_SEGMENT);
 }
 
 MU_END_EXTERN_C

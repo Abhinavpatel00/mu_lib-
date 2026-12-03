@@ -174,6 +174,15 @@ copies payloads and preserves the background value. This is a VDB-style
 library-native tree, not OpenVDB-compatible storage or a mesher. Run
 `make -C perf_test sdf-volume-test` for dense-brick vs tree parity checks.
 
+## Dynamic AABB BVH (`mu/mu_dbvh.h`)
+
+For moving entities and dynamic broadphase without full O(N log N) rebuilds,
+`mu/mu_dbvh.h` (in `mu.h`) maintains a pooled array of 64-byte fattened-AABB
+nodes (`mu_dbvh`). `mu_dbvh_move` skips re-insertion whenever an object stays
+within its fattened bounds and updates tree structure via SAH best-sibling
+search and AVL height rotations when breached. Supports `mu_dbvh_query_aabb`,
+front-to-back `mu_dbvh_query_ray`, and `mu_dbvh_query_pairs`.
+
 ## Focused query benchmark
 
 Run `make -C perf_test spatial-bench` to compare the broadphase indexes with

@@ -5,7 +5,7 @@ A survey done the way the rest of this repo is done: **a gap is only a gap if
 gate that could prove the result.** This is the list I would work down if the
 target is shipping a game rather than growing a library.
 
-Status of the evidence: `137` headers under `mu/` (plus `mu.h`), `43` docs in `docs/`, checked against `mu.h` and `docs/README.md`. What follows
+Status of the evidence: `146` headers under `mu/` (plus `mu.h`), `43` docs in `docs/`, checked against `mu.h` and `docs/README.md`. What follows
 is measured against *that* tree, not against a general idea of a game engine.
 
 ---
@@ -27,13 +27,13 @@ is measured against *that* tree, not against a general idea of a game engine.
 | **particles** | **`mu/mu_particles.h` — shipped** (in `mu.h`) | — | **shipped** |
 | **tilemap** | **`mu/mu_grid.h` — shipped** (chunked tile container in `mu.h`); `mu_roguelike.h` grids | autotiling, chunk streaming | **partial (core shipped)** |
 | **behaviour** | **`mu/ai/mu_behavior.h`, `mu_utility.h`, `mu_steering.h`, `mu_goap.h`, `mu_htn.h`, `mu_blackboard.h` — shipped** ([ai.md](ai.md)) | — | **shipped** |
-| **profiling** | `mu_perf.h`, `mu_profile.h`, `mu_stats.h`, `mu_bench.h` | `mu_profile.c` now ships wait-free per-thread TLS hash scopes merged on query; lock-free timeline trace ring + `rdtsc` frame export remaining | **partial (per-thread TLS shipped)** |
+| **profiling** | `mu_perf.h` (`rdtsc`/`rdtsc_fenced`), `mu_profile.h`/`mu_profile.c` (`MU_TIMER` TLS hash + `MU_TRACE_SCOPE` timeline ring & Chrome JSON export), `mu_stats.h`, `mu_bench.h` | ETW/eBPF OS kernel callstack sampler outside scope | **shipped** |
 | **entities / hierarchy** | `mu_ecs.h` (generations, flat & 1024-entry paged pools, 64B-aligned SoA archetype tables, transform hierarchy) | multi-threaded hierarchy propagation, archetype edge transition cache | **partial (core & SoA archetypes shipped)** |
 | **paths / grids / FOV** | `mu_roguelike.h`: A*, Dijkstra, FOV, schedulers, WFC in `mu_wfc.h` | already good | fine |
 | **randomness** | `mu_pcg.h`, `mu_rand.h`, `mu_hash_table.h` | deterministic, seedable, jumpable | fine |
 | **determinism primitives** | `mu_fixed.h` (integer trig), `mu_time.h` (steady clock) | the *substrate* for replay exists; the *system* does not | fine as substrate |
 
-The pattern: **saving (`mu_save.h`), camera (`mu_camera.h`), geometry queries (`mu_geom.h`/`mu_ccd.h`), sequencing (`mu_timeline.h`), particles (`mu_particles.h`), and AI (`mu/ai/`) are shipped**, while **input ergonomics (`mu_input.h` chords/buffers), audio hardening (`mu_audio.h`), animation, text/fonts, asset streaming, and rollback (`mu_rollback.h` unshipped)** remain the primary game-level gaps.
+The pattern: **saving (`mu_save.h`), block/integer compression (`mu_compress.h`), camera (`mu_camera.h`), static & dynamic geometry queries (`mu_geom.h`/`mu_ccd.h`/`mu_dbvh.h`), sequencing (`mu_timeline.h`), profiling (`mu_profile.c` + Chrome JSON trace), and AI (`mu/ai/`) are shipped**, while **input ergonomics (`mu_input.h` chords/buffers), audio hardening (`mu_audio.h`), animation, text/fonts, async asset streaming, and rollback (`mu_rollback.h` unshipped)** remain the primary game-level gaps.
 
 ---
 

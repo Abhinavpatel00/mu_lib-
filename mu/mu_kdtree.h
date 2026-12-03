@@ -13,14 +13,18 @@
 MU_BEGIN_EXTERN_C
 #define MU_KDTREE_LEAF_SIZE 8u
 #define MU_KDTREE_STACK_CAP 64u
+#define MU_KDTREE_LEAF_BIT  UINT32_C(0x80000000)
+#define MU_KDTREE_AXIS_SHIFT 29u
+#define MU_KDTREE_VAL_MASK  UINT32_C(0x1FFFFFFF)
 
 typedef struct mu_kdtree_node
 {
-    mu_aabb bounds;
-    uint32_t a,b;       /* leaf: first,count; internal: left,right */
-    uint8_t axis,leaf;
-    uint16_t reserved;
+    mu_aabb bounds; /* 24 B */
+    uint32_t a;     /* leaf: first primitive; internal: left child */
+    uint32_t b;     /* leaf: LEAF_BIT | count; internal: (axis << 29) | right */
 } mu_kdtree_node;
+
+MU_STATIC_ASSERT(sizeof(mu_kdtree_node) == 32u, "KD-tree node must fit two nodes per 64B cache line");
 typedef struct mu_kdtree3
 {
     mu_kdtree_node *nodes;
@@ -33,7 +37,7 @@ typedef struct mu_kdtree_nearest { bool found;uint32_t id;float distance_sq; } m
 MU_INLINE int mu_kdtree3__count_fits(uint64_t n,size_t es)
 { uint64_t m=(uint64_t)(size_t)-1;return n==0u||n<=m/(uint64_t)es; }
 MU_INLINE void mu_kdtree3_init(mu_kdtree3 *t){if(t)memset(t,0,sizeof *t);}
-MU_INLINE void mu_kdtree3_destroy(mu_kdtree3 *t){if(t){MU_FREE(t->nodes);MU_FREE(t->indices);memset(t,0,sizeof *t);}}
+MU_INLINE void mu_kdtree3_destroy(mu_kdtree3 *t){if(t){MU_CACHE_ALIGNED_FREE(t->nodes);MU_CACHE_ALIGNED_FREE(t->indices);memset(t,0,sizeof *t);}}
 MU_INLINE int mu_kdtree3__less(const mu_kdtree3 *t,uint32_t a,uint32_t b,int axis)
 {
     float x=axis==0?t->xs[a]:(axis==1?t->ys[a]:t->zs[a]);
@@ -66,15 +70,15 @@ MU_INLINE uint32_t mu_kdtree3__build_range(mu_kdtree3 *t,uint32_t first,uint32_t
         for(k=0;k<3u;++k){if(p[k]<mn[k])mn[k]=p[k];if(p[k]>mx[k])mx[k]=p[k];}
     }
     for(i=0;i<3u;++i){n->bounds.min[i]=mn[i];n->bounds.max[i]=mx[i];}
-    if(count<=MU_KDTREE_LEAF_SIZE){n->leaf=1u;n->a=first;n->b=count;n->axis=0;return ni;}
+    if(count<=MU_KDTREE_LEAF_SIZE){n->a=first;n->b=MU_KDTREE_LEAF_BIT|(count&MU_KDTREE_VAL_MASK);return ni;}
     {
         int axis=(mx[1]-mn[1]>mx[0]-mn[0])?1:0;
         if(mx[2]-mn[2]>mx[axis]-mn[axis])axis=2;
-        uint32_t mid=first+count/2u;
+        uint32_t mid=first+count/2u, right;
         mu_kdtree3__select(t,first,count,mid,axis);
-        n->leaf=0u;n->axis=(uint8_t)axis;
         n->a=mu_kdtree3__build_range(t,first,mid-first);
-        n->b=mu_kdtree3__build_range(t,mid,first+count-mid);
+        right=mu_kdtree3__build_range(t,mid,first+count-mid);
+        n->b=(((uint32_t)axis&3u)<<MU_KDTREE_AXIS_SHIFT)|(right&MU_KDTREE_VAL_MASK);
     }
     return ni;
 }
@@ -85,13 +89,13 @@ MU_INLINE int mu_kdtree3_build(mu_kdtree3 *t,const float *xs,const float *ys,
     if(!t)return 0;
     mu_kdtree3_destroy(t);
     if(!count)return 1;
-    if(!xs||!ys||!zs||count>0x40000000u)return 0;
+    if(!xs||!ys||!zs||count>0x10000000u)return 0;
     for(i=0;i<count;++i)if(!isfinite(xs[i])||!isfinite(ys[i])||!isfinite(zs[i]))return 0;
     t->node_capacity=count*2u-1u;
     if(!mu_kdtree3__count_fits(t->node_capacity,sizeof *t->nodes)||
        !mu_kdtree3__count_fits(count,sizeof *t->indices)){mu_kdtree3_init(t);return 0;}
-    t->nodes=(mu_kdtree_node *)MU_MALLOC((size_t)t->node_capacity*sizeof *t->nodes);
-    t->indices=(uint32_t *)MU_MALLOC((size_t)count*sizeof *t->indices);
+    t->nodes=(mu_kdtree_node *)MU_CACHE_ALIGNED_MALLOC((size_t)t->node_capacity*sizeof *t->nodes);
+    t->indices=(uint32_t *)MU_CACHE_ALIGNED_MALLOC((size_t)count*sizeof *t->indices);
     if(!t->nodes||!t->indices){mu_kdtree3_destroy(t);return 0;}
     t->xs=xs;t->ys=ys;t->zs=zs;t->count=count;
     for(i=0;i<count;++i)t->indices[i]=i;
@@ -108,9 +112,12 @@ MU_INLINE uint32_t mu_kdtree3_query_aabb(const mu_kdtree3 *t,const mu_aabb *q,
     {
         const mu_kdtree_node *n=&t->nodes[stack[--sp]];uint32_t i;
         if(!mu_aabb_intersects_aabb(&n->bounds,q))continue;
-        if(n->leaf)
-            for(i=0;i<n->b;++i){uint32_t id=t->indices[n->a+i];if(t->xs[id]>=q->min[0]&&t->xs[id]<=q->max[0]&&t->ys[id]>=q->min[1]&&t->ys[id]<=q->max[1]&&t->zs[id]>=q->min[2]&&t->zs[id]<=q->max[2]){if(total<cap&&out)out[total]=id;else if(overflow)*overflow=1;++total;}}
-        else {if(sp+2u>MU_KDTREE_STACK_CAP){if(overflow)*overflow=1;return total;}stack[sp++]=n->a;stack[sp++]=n->b;}
+        if(n->b&MU_KDTREE_LEAF_BIT)
+        {
+            uint32_t cnt=n->b&MU_KDTREE_VAL_MASK;
+            for(i=0;i<cnt;++i){uint32_t id=t->indices[n->a+i];if(t->xs[id]>=q->min[0]&&t->xs[id]<=q->max[0]&&t->ys[id]>=q->min[1]&&t->ys[id]<=q->max[1]&&t->zs[id]>=q->min[2]&&t->zs[id]<=q->max[2]){if(total<cap&&out)out[total]=id;else if(overflow)*overflow=1;++total;}}
+        }
+        else {uint32_t r=n->b&MU_KDTREE_VAL_MASK;if(sp+2u>MU_KDTREE_STACK_CAP){if(overflow)*overflow=1;return total;}stack[sp++]=n->a;stack[sp++]=r;}
     }
     return total;
 }
@@ -125,14 +132,19 @@ MU_INLINE mu_kdtree_nearest mu_kdtree3_nearest(const mu_kdtree3 *t,const float p
     {
         uint32_t ni=stack[--sp],i;const mu_kdtree_node *n=&t->nodes[ni];
         if(mu_kdtree3__box_dist(&n->bounds,p)>best.distance_sq)continue;
-        if(n->leaf)
-            for(i=0;i<n->b;++i){uint32_t id=t->indices[n->a+i];float x=t->xs[id]-p[0],y=t->ys[id]-p[1],z=t->zs[id]-p[2],d=x*x+y*y+z*z;if(d<best.distance_sq){best.found=true;best.id=id;best.distance_sq=d;}}
+        if(n->b&MU_KDTREE_LEAF_BIT)
+        {
+            uint32_t cnt=n->b&MU_KDTREE_VAL_MASK;
+            for(i=0;i<cnt;++i){uint32_t id=t->indices[n->a+i];float x=t->xs[id]-p[0],y=t->ys[id]-p[1],z=t->zs[id]-p[2],d=x*x+y*y+z*z;if(d<best.distance_sq){best.found=true;best.id=id;best.distance_sq=d;}}
+        }
         else
         {
-            const mu_kdtree_node *l=&t->nodes[n->a],*r=&t->nodes[n->b];float dl=mu_kdtree3__box_dist(&l->bounds,p),dr=mu_kdtree3__box_dist(&r->bounds,p);
+            uint32_t ri=n->b&MU_KDTREE_VAL_MASK;
+            const mu_kdtree_node *l=&t->nodes[n->a],*r=&t->nodes[ri];
+            float dl=mu_kdtree3__box_dist(&l->bounds,p),dr=mu_kdtree3__box_dist(&r->bounds,p);
             if(sp+2u>MU_KDTREE_STACK_CAP)break;
-            if(dl<dr){if(dr<=best.distance_sq)stack[sp++]=n->b;if(dl<=best.distance_sq)stack[sp++]=n->a;}
-            else {if(dl<=best.distance_sq)stack[sp++]=n->a;if(dr<=best.distance_sq)stack[sp++]=n->b;}
+            if(dl<dr){if(dr<=best.distance_sq)stack[sp++]=ri;if(dl<=best.distance_sq)stack[sp++]=n->a;}
+            else {if(dl<=best.distance_sq)stack[sp++]=n->a;if(dr<=best.distance_sq)stack[sp++]=ri;}
         }
     }
     return best;
