@@ -1545,3 +1545,77 @@ MU_INLINE uint32_t mu_simd_prefix_sum_u32(
     }
     return carry;
 }
+
+/* Vectorized squared Euclidean distance between a[0..n) and b[0..n). */
+MU_INLINE float mu_simd_l2_sq_f32(const float* MU_RESTRICT a, const float* MU_RESTRICT b, uint32_t n)
+{
+    if (!a || !b || n == 0u)
+        return 0.0f;
+
+    mu_f32x8 s0 = mu_f32x8_zero();
+    mu_f32x8 s1 = mu_f32x8_zero();
+    mu_f32x8 s2 = mu_f32x8_zero();
+    mu_f32x8 s3 = mu_f32x8_zero();
+
+    uint32_t i = 0u;
+    for (; i + 32u <= n; i += 32u)
+    {
+        mu_f32x8 d0 = mu_f32x8_sub(mu_f32x8_load(a + i),       mu_f32x8_load(b + i));
+        mu_f32x8 d1 = mu_f32x8_sub(mu_f32x8_load(a + i +  8u), mu_f32x8_load(b + i +  8u));
+        mu_f32x8 d2 = mu_f32x8_sub(mu_f32x8_load(a + i + 16u), mu_f32x8_load(b + i + 16u));
+        mu_f32x8 d3 = mu_f32x8_sub(mu_f32x8_load(a + i + 24u), mu_f32x8_load(b + i + 24u));
+        s0 = mu_f32x8_fmadd(d0, d0, s0);
+        s1 = mu_f32x8_fmadd(d1, d1, s1);
+        s2 = mu_f32x8_fmadd(d2, d2, s2);
+        s3 = mu_f32x8_fmadd(d3, d3, s3);
+    }
+    s0 = mu_f32x8_add(mu_f32x8_add(s0, s1), mu_f32x8_add(s2, s3));
+    for (; i + 8u <= n; i += 8u)
+    {
+        mu_f32x8 d = mu_f32x8_sub(mu_f32x8_load(a + i), mu_f32x8_load(b + i));
+        s0 = mu_f32x8_fmadd(d, d, s0);
+    }
+
+    float sum = 0.0f;
+    for (int lane = 0; lane < 8; ++lane)
+        sum += s0.m[lane];
+    for (; i < n; ++i)
+    {
+        float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
+/* SIMD mask-compacting filter: collects indices i where vals[i] > threshold. */
+MU_INLINE uint32_t mu_simd_filter_gt_f32(
+    const float* MU_RESTRICT vals, uint32_t n, float threshold,
+    uint32_t* MU_RESTRICT out_indices, uint32_t max_out)
+{
+    if (!vals || !out_indices || n == 0u || max_out == 0u)
+        return 0u;
+
+    uint32_t hit  = 0u;
+    uint32_t i    = 0u;
+    mu_f32x8 vthr = mu_f32x8_set1(threshold);
+
+    for (; i + 8u <= n && hit + 8u <= max_out; i += 8u)
+    {
+        mu_f32x8 v    = mu_f32x8_load(vals + i);
+        int      mask = mu_f32x8_movemask(mu_f32x8_cmpgt(v, vthr));
+        if (mask == 0)
+            continue;
+        while (mask != 0)
+        {
+            uint32_t bit = (uint32_t)mu_trailing_zeroes_u64((uint64_t)(uint32_t)mask);
+            out_indices[hit++] = i + bit;
+            mask &= mask - 1;
+        }
+    }
+    for (; i < n && hit < max_out; ++i)
+    {
+        if (vals[i] > threshold)
+            out_indices[hit++] = i;
+    }
+    return hit;
+}

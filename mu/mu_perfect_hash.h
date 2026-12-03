@@ -3,6 +3,7 @@
 #define MU_PERFECT_HASH_H
 
 #include "mu_common.h"
+#include "mu_sort.h"
 
 MU_BEGIN_EXTERN_C
 
@@ -32,16 +33,21 @@ MU_INLINE uint64_t mu_phf__mix(uint64_t x)
     return x;
 }
 
-MU_INLINE uint32_t mu_phf__h1(uint64_t key, uint64_t seed, uint32_t bucket_count)
+MU_FORCE_INLINE uint32_t mu_phf__fastrange(uint64_t h, uint32_t limit)
 {
-    return (uint32_t)(mu_phf__mix(key ^ seed) % bucket_count);
+    return (uint32_t)(((uint64_t)(uint32_t)(h >> 32) * (uint64_t)limit) >> 32);
 }
 
-MU_INLINE uint32_t mu_phf__h2(uint64_t key, uint64_t seed, uint32_t d, uint32_t n)
+MU_FORCE_INLINE uint32_t mu_phf__h1(uint64_t key, uint64_t seed, uint32_t bucket_count)
+{
+    return mu_phf__fastrange(mu_phf__mix(key ^ seed), bucket_count);
+}
+
+MU_FORCE_INLINE uint32_t mu_phf__h2(uint64_t key, uint64_t seed, uint32_t d, uint32_t n)
 {
     uint64_t x = key ^ (seed + UINT64_C(0x9e3779b97f4a7c15));
     x ^= (uint64_t)d * UINT64_C(0xbf58476d1ce4e5b9);
-    return (uint32_t)(mu_phf__mix(x) % n);
+    return mu_phf__fastrange(mu_phf__mix(x), n);
 }
 
 MU_INLINE int mu_phf__bucket_cmp(const void* a, const void* b)
@@ -79,9 +85,9 @@ MU_INLINE void mu_phf_destroy(mu_phf* phf)
 {
     if (!phf)
         return;
-    MU_FREE(phf->keys);
-    MU_FREE(phf->values);
-    MU_FREE(phf->displacement);
+    MU_CACHE_ALIGNED_FREE(phf->keys);
+    MU_CACHE_ALIGNED_FREE(phf->values);
+    MU_CACHE_ALIGNED_FREE(phf->displacement);
     mu_phf_init(phf);
 }
 
@@ -108,9 +114,11 @@ MU_INLINE bool mu_phf__build_attempt(mu_phf* phf,
 
     word_count = ((size_t)n + 63u) / 64u;
 
-    phf->keys = (uint64_t*)MU_MALLOC((size_t)n * sizeof(uint64_t));
-    phf->values = (uint64_t*)MU_MALLOC((size_t)n * sizeof(uint64_t));
-    phf->displacement = (uint32_t*)MU_CALLOC(bucket_count, sizeof(uint32_t));
+    phf->keys = (uint64_t*)MU_CACHE_ALIGNED_MALLOC((size_t)n * sizeof(uint64_t));
+    phf->values = (uint64_t*)MU_CACHE_ALIGNED_MALLOC((size_t)n * sizeof(uint64_t));
+    phf->displacement = (uint32_t*)MU_CACHE_ALIGNED_MALLOC((size_t)bucket_count * sizeof(uint32_t));
+    if (phf->displacement)
+        MU_MEMSET(phf->displacement, 0, (size_t)bucket_count * sizeof(uint32_t));
     counts = (uint32_t*)MU_CALLOC(bucket_count, sizeof(uint32_t));
     offsets = (uint32_t*)MU_MALLOC(((size_t)bucket_count + 1u) * sizeof(uint32_t));
     cursor = (uint32_t*)MU_MALLOC((size_t)bucket_count * sizeof(uint32_t));
@@ -248,7 +256,8 @@ MU_INLINE bool mu_phf_build(mu_phf* phf,
         if (!sorted)
             return false;
         memcpy(sorted, keys, (size_t)n * sizeof(uint64_t));
-        qsort(sorted, n, sizeof(uint64_t), mu_phf__u64_cmp);
+        if (!mu_radix_sort_u64(sorted, NULL, n))
+            qsort(sorted, n, sizeof(uint64_t), mu_phf__u64_cmp);
 
         for (i = 1; i < n; ++i)
         {

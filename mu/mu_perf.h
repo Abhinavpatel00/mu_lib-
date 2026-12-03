@@ -46,6 +46,45 @@ MU_INLINE double mu_time_freq()
 }
 #endif
 
+MU_INLINE uint64_t mu_perf_rdtsc(void)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    return __rdtsc();
+#elif defined(__GNUC__) || defined(__clang__)
+#  if defined(__x86_64__) || defined(__i386__)
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#  elif defined(__aarch64__)
+    uint64_t cnt = 0;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
+    return cnt;
+#  else
+    return mu_time_now();
+#  endif
+#else
+    return mu_time_now();
+#endif
+}
+
+MU_INLINE uint64_t mu_perf_rdtsc_fenced(void)
+{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_lfence();
+    return __rdtsc();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__SSE2__))
+    uint32_t lo, hi;
+    __asm__ __volatile__("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    uint64_t cnt = 0;
+    __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt) : : "memory");
+    return cnt;
+#else
+    return mu_perf_rdtsc();
+#endif
+}
+
 #define MU_SCOPE_TIMER(name)                                                                                           \
     for(uint64_t __start = mu_time_now(), __once                                                   = 1; __once;        \
         printf("%s: %.3f ms\n", name, (mu_time_now() - __start) * 1000.0 / mu_time_freq()), __once = 0)

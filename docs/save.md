@@ -132,8 +132,10 @@ native v3 writer emits for the same content, not merely equivalent.
 * **Windows rename is not atomic** through this header (the CRT refuses to
   overwrite, so it falls back to remove+rename). Swap in `MoveFileExW` in a
   shipping build; the comment in the header says so.
-* **No compression, no encryption, no signing.** Wrap the file in whatever
-  container you like; the chunk CRCs and footer keep working inside it.
+* **No compression inside the core wire framing.** For fast LZ4-style byte
+  compression or 128-integer Frame-of-Reference bit-packing (`mu_for_compress_u32`),
+  compress buffers with `mu/mu_compress.h` before passing payloads to
+  `mu_save_bytes` (the per-chunk and footer CRCs guard the stored payload).
 * **Single-threaded writer per buffer.** Two threads writing one `mu_save_writer`
   is a data race; two writers on two buffers is fine.
 

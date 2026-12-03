@@ -38,13 +38,14 @@ Standalone opt-in subsystems not included by `mu.h`:
 #include "mu/mu_loom.h"              /* relative-length ordered text buffer       */
 #include "mu/mu_text_editor.h"       /* core text editor state + commands         */
 #include "mu/mu_quill.h"             /* minimal markup / rich text formatting     */
-#include "mu/mu_profile.h"           /* MU_TIMER scoped profiler (+ mu_profile.c) */
+#include "mu/mu_profile.h"           /* MU_TIMER + MU_TRACE_SCOPE (+ mu_profile.c)*/
+#include "mu/mu_rand.h"              /* deterministic PRNG alongside mu_pcg32     */
 #include "mu/ai/mu_wfc.h"            /* wave function collapse procedural gen     */
 #include "mu/mu_audio.h"             /* opt-in miniaudio mixer/device + PCM assets*/
 ```
 
 Standalone-capable headers that are also included in `mu.h` (for direct single-header includes):
-`mu_skiplist.h`, `mu_dlist.h`, `mu_bplus_tree.h`, `mu_stable_vec.h`, `mu_handle_pool.h`, `mu_columnar.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
+`mu_skiplist.h`, `mu_dlist.h`, `mu_bplus_tree.h`, `mu_stable_vec.h`, `mu_handle_pool.h`, `mu_columnar.h`, `mu_compress.h`, `mu_dbvh.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
 
 `mu/mu_grid.h` is the chunked tile container and owns the `mu_grid_*` namespace.
 `mu/mu_spatial_hash.h` owns the distinct `mu_spatial_hash2_*` namespace. The
@@ -55,7 +56,7 @@ be included in either order without type, function, or macro collisions.
 
 | Doc | Contents |
 |-----|----------|
-| [core.md](core.md) | `mu/mu_common.h` macros, bit intrinsics, `mu/mu_allocators.h` (linear/ring), `mu/mu_perf.h`, `mu/mu_pcg.h` |
+| [core.md](core.md) | `mu/mu_common.h` macros, bit intrinsics, `mu/mu_allocators.h` (linear/ring), `mu/mu_perf.h` (`rdtsc`), `mu/mu_profile.h` (`MU_TRACE_SCOPE` Chrome JSON), `mu/mu_pcg.h` |
 | [alloc-stats.md](alloc-stats.md) | `mu/mu_alloc_stats.h`: opt-in per-allocator current/peak/cumulative accounting without global malloc interposition |
 | [intrusive.md](intrusive.md) | `mu/mu_dlist.h`: intrusive doubly-linked list, the AGENTS.md 3.15 rule, and the measured intrusive-vs-node-owning numbers |
 | [skiplist.md](skiplist.md) | `mu/mu_skiplist.h`: intrusive skip list with widths (order statistics), pooled recycled level blocks, embedded nodes |
@@ -63,7 +64,7 @@ be included in either order without type, function, or macro collisions.
 | [log.md](log.md) | `mu/mu_log.h`: levels, per-category thresholds, 4 sink kinds, ring buffer, structured kv, compile-time strip |
 | [time.md](time.md) | `mu/mu_time.h`: steady vs wall clock, proleptic Gregorian calendar, ISO 8601 timestamps, duration formatting; fixes `mu_log.h`'s "monotonic" timestamp; measured vs glibc (format 5.7x/8.1x, parse 4.1x, 8 179 268-check gate) |
 | [roadmap.md](roadmap.md) | what a **game** still needs from `mu`: the grep-backed gap table (save/load, input, camera, geometry queries, sequencing, audio, animation, assets), the five I would build in order with API shape + gate plan + bench plan, the half-day ones, and what I would not build |
-| [save.md](save.md) | `mu/mu_save.h`: chunked save container with per-chunk + whole-file CRC32C (table 1.7 GB/s vs SSE4.2 8.7 GB/s), versioned chunks that old binaries skip, a v1→v2→v3 migration ladder, and an atomic temp+fsync+rename write; gated by truncating at every byte, flipping a bit in every byte, and a roguelite save that must resume identically |
+| [save.md](save.md) | `mu/mu_save.h`: chunked save container with per-chunk + whole-file CRC32C (table 1.7 GB/s vs SSE4.2 8.7 GB/s), versioned chunks, atomic writes; `mu/mu_compress.h`: LZ4-style block codec & FOR integer packing |
 | [fixed.md](fixed.md) | `mu/mu_fixed.h`: Q16.16 arithmetic, turns-based angles, table sin/cos (1 LSB), CORDIC atan2, integer sqrt; 262 249-check gate, no-libm link check, optimization-level determinism digest; measured vs glibc (sin 2.7× faster, atan2 1.6× slower, sqrt 44× slower) |
 | [input.md](input.md) | `mu/mu_input.h`: device state with an ordered timestamped event ring, per-frame tap latch, actions-as-data maps with per-axis deadzones, stateless repeat; platform-free core + 6-call adapter contract (`demos/common/platform.c`); 170 ns/frame measured; the two bugs the live `xdotool` run caught |
 | [audio.md](audio.md) | `mu/mu_audio.h`: miniaudio-backed fixed-capacity voice mixer, SoA active voice sets, SPSC command/reclaim queues, generation handles, owned PCM, buses, whole-file decode and headless correctness gate |
@@ -73,7 +74,7 @@ be included in either order without type, function, or macro collisions.
 | [spline.md](spline.md) | `mu/mu_spline.h`: cubic Bezier, centripetal Catmull-Rom, analytic tangents, arc-length resampling, spline-to-tube procedural meshes |
 | [morph2d.md](morph2d.md) | `mu/mu_morph2d.h`: allocation-once polygon ring preparation, winding normalization, point matching, and allocation-free 2D morph evaluation |
 | [ccd.md](ccd.md) | `mu/mu_ccd.h`: convex support maps, GJK distance, fixed-workspace EPA penetration estimates, and cached search directions |
-| [spatial.md](spatial.md) | Geometry queries; dense/sparse 3D grids; BVH, KD-tree, R-tree, loose octree; sparse occupancy bricks, SVO/DAG, SDF volume and VDB-style tree |
+| [spatial.md](spatial.md) | Geometry queries; dense/sparse 3D grids; static/dynamic BVH (`mu_bvh`, `mu_dbvh`), KD-tree, R-tree, loose octree; sparse occupancy bricks, SVO/DAG, SDF volume and VDB-style tree |
 | [normals.md](normals.md) | `mu_mat3_cofactor` / `mu_mat4_normal`: cofactor instead of inverse-transpose (2.9x, and correct under reflection) |
 | [debug-break.md](debug-break.md) | `mu/mu_debug_break.h`: portable software breakpoint / `MU_DEBUG_BREAK()` |
 | [allocators.md](allocators.md) | `mu/allocators.h` arena/pool/buddy, `mu/mu_offset_allocator.h`, `mu/mu_mmgr.h` |

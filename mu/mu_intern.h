@@ -38,16 +38,36 @@ typedef struct mu_intern
     uint32_t  owned;
 } mu_intern;
 
-/* FNV-1a: 1 multiply + xor per byte, no table. */
+/* Fast unaligned 8-byte-stride word mixer (zero 1-byte loop dependency). */
 MU_INLINE uint32_t mu_intern__hash(const char* s, uint32_t len)
 {
-    uint32_t h = 2166136261u;
-    for (uint32_t i = 0; i < len; ++i)
+    uint64_t h = UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)len;
+    uint32_t i = 0u;
+    for (; i + 8u <= len; i += 8u)
+    {
+        uint64_t w;
+        MU_MEMCPY(&w, s + i, 8u);
+        h ^= w;
+        h *= UINT64_C(0xBF58476D1CE4E5B9);
+        h ^= h >> 29;
+    }
+    if (i + 4u <= len)
+    {
+        uint32_t w4;
+        MU_MEMCPY(&w4, s + i, 4u);
+        h ^= (uint64_t)w4;
+        h *= UINT64_C(0x94D049BB133111EB);
+        i += 4u;
+    }
+    for (; i < len; ++i)
     {
         h ^= (uint8_t)s[i];
-        h *= 16777619u;
+        h *= UINT64_C(0x100000001B3);
     }
-    return h;
+    h ^= h >> 33;
+    h *= UINT64_C(0xFF51AFD7ED558CCD);
+    h ^= h >> 33;
+    return (uint32_t)(h ^ (h >> 32));
 }
 
 MU_INLINE bool mu_intern__equals(const mu_intern* m, uint32_t id, const char* s, uint32_t len)
@@ -81,13 +101,13 @@ MU_INLINE bool mu_intern_init(mu_intern* m, uint32_t arena_bytes, uint32_t table
         slots <<= 1;
     }
 
-    m->table      = (uint32_t*)MU_MALLOC((size_t)slots * sizeof(uint32_t));
+    m->table      = (uint32_t*)MU_CACHE_ALIGNED_MALLOC((size_t)slots * sizeof(uint32_t));
     m->offsets    = (uint32_t*)MU_MALLOC(256 * sizeof(uint32_t));
     m->lengths    = (uint32_t*)MU_MALLOC(256 * sizeof(uint32_t));
     m->arena      = (char*)MU_MALLOC(arena_bytes ? arena_bytes : 1u);
     if (!m->table || !m->offsets || !m->lengths || !m->arena)
     {
-        MU_FREE(m->table);
+        MU_CACHE_ALIGNED_FREE(m->table);
         MU_FREE(m->offsets);
         MU_FREE(m->lengths);
         MU_FREE(m->arena);
@@ -111,7 +131,7 @@ MU_INLINE void mu_intern_destroy(mu_intern* m)
         return;
     if (m->owned)
     {
-        MU_FREE(m->table);
+        MU_CACHE_ALIGNED_FREE(m->table);
         MU_FREE(m->offsets);
         MU_FREE(m->lengths);
         MU_FREE(m->arena);
@@ -153,7 +173,7 @@ MU_INLINE bool mu_intern__grow_table(mu_intern* m)
     if (new_slots < old_slots || new_slots == 0)
         return false;
 
-    uint32_t* fresh = (uint32_t*)MU_MALLOC((size_t)new_slots * sizeof(uint32_t));
+    uint32_t* fresh = (uint32_t*)MU_CACHE_ALIGNED_MALLOC((size_t)new_slots * sizeof(uint32_t));
     if (!fresh)
         return false;
     MU_MEMSET(fresh, 0, (size_t)new_slots * sizeof(uint32_t));
@@ -173,7 +193,7 @@ MU_INLINE bool mu_intern__grow_table(mu_intern* m)
         fresh[at] = id_plus;
     }
 
-    MU_FREE(m->table);
+    MU_CACHE_ALIGNED_FREE(m->table);
     m->table      = fresh;
     m->table_mask = mask;
     return true;
@@ -181,8 +201,10 @@ MU_INLINE bool mu_intern__grow_table(mu_intern* m)
 
 MU_INLINE bool mu_intern__grow_ids(mu_intern* m)
 {
+    if (m->id_capacity > UINT32_MAX / 2u)
+        return false;
     uint32_t cap = m->id_capacity * 2u;
-    if (cap < m->id_capacity)
+    if (cap == 0u)
         return false;
 
     uint32_t* o = (uint32_t*)MU_REALLOC(m->offsets, (size_t)cap * sizeof(uint32_t));
@@ -244,8 +266,11 @@ MU_INLINE uint32_t mu_intern_get_n(mu_intern* m, const char* s, uint32_t len)
         return MU_INVALID_INDEX;
 
     uint32_t offset = m->arena_used;
-    /* +1 for the NUL we append so mu_intern_str() works as a C string. */
-    if ((uint64_t)offset + len + 1ull > m->arena_capacity && !mu_intern__grow_arena(m, offset + len + 1u))
+    /* Guard uint32 wrap before grow_arena (+1 for NUL terminator). */
+    if ((uint64_t)offset + (uint64_t)len + 1ull > (uint64_t)UINT32_MAX)
+        return MU_INVALID_INDEX;
+    uint32_t need = offset + len + 1u;
+    if (need > m->arena_capacity && !mu_intern__grow_arena(m, need))
         return MU_INVALID_INDEX;
 
     uint32_t id = m->count;

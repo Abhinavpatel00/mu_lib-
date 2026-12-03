@@ -68,8 +68,9 @@ during initialization.
 ## Sparse allocator
 
 The sparse allocator splits the 32-bit ID space into 1024 segments of 2^22
-IDs. Each segment grows independently, so touching a high ID does not reserve
-a 512 MB bitmap.
+IDs. Segments are initialized lazily on first `alloc` / `reserve` (`0` heap
+allocations at `init`) and grow independently, so touching a high ID neither
+reserves a 512 MB bitmap nor allocates unused segments.
 
 ```c
 mu_id_alloc_sparse ids;
