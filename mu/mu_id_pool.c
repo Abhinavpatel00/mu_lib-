@@ -4,12 +4,15 @@
 
 bool mu_id_pool_is_id(const mu_id_pool* pool, uint32_t id)
 {
+    if(!pool || !pool->ranges || pool->count == 0u || id > pool->max_id)
+        return false;
+
     uint32_t i0 = 0;
     uint32_t i1 = pool->count - 1;
 
     for(;;)
     {
-        uint32_t i = (i0 + i1) / 2;
+        uint32_t i = i0 + (i1 - i0) / 2u;
 
         if(id < pool->ranges[i].first)
         {
@@ -120,22 +123,42 @@ void mu_id_pool_deinit(mu_id_pool* pool)
 
 void mu_id_pool_destroy_all(mu_id_pool* pool)
 {
-    uint32_t pool_size = pool->max_id + 1;
-    pool->used_ids     = 0;
-
-    mu_id_pool_deinit(pool);
-    mu_id_pool_init(pool, pool_size);
+    MU_ASSERT(pool);
+    if(!pool->ranges)
+    {
+        uint32_t pool_size = pool->max_id + 1u;
+        mu_id_pool_init(pool, pool_size);
+        return;
+    }
+    pool->ranges[0].first = 0u;
+    pool->ranges[0].last  = pool->max_id;
+    pool->count           = 1u;
+    pool->used_ids        = 0u;
 }
 
 bool mu_id_pool_create_id(mu_id_pool* pool, uint32_t* out_id)
 {
+    if(!pool || !out_id || !pool->ranges || pool->count == 0u)
+        return false;
     if(pool->ranges[0].first <= pool->ranges[0].last)
     {
         *out_id = pool->ranges[0].first;
 
-        if(pool->ranges[0].first == pool->ranges[0].last && pool->count > 1)
+        if(pool->ranges[0].first == pool->ranges[0].last)
         {
-            mu_id_pool_destroy_range(pool, 0);
+            if(pool->count > 1u)
+            {
+                mu_id_pool_destroy_range(pool, 0);
+            }
+            else if(pool->ranges[0].last == UINT32_MAX)
+            {
+                /* Exhausted 2^32 pool without wrapping ranges[0].first to 0. */
+                pool->count = 0u;
+            }
+            else
+            {
+                pool->ranges[0].first++;
+            }
         }
         else
         {
@@ -183,15 +206,27 @@ bool mu_id_pool_destroy_id(mu_id_pool* pool, uint32_t id)
 
 bool mu_id_pool_destroy_range_id(mu_id_pool* pool, uint32_t id, uint32_t count)
 {
+    if(!pool || count == 0u || id > pool->max_id || (uint64_t)id + (uint64_t)count > (uint64_t)pool->max_id + 1ull)
+        return false;
+
     uint32_t end_id = id + count;
-    MU_ASSERT(end_id <= pool->max_id + 1);
+    if(pool->count == 0u)
+    {
+        if(pool->capacity == 0u)
+            return false;
+        pool->ranges[0].first = id;
+        pool->ranges[0].last  = end_id - 1u;
+        pool->count           = 1u;
+        pool->used_ids       -= count;
+        return true;
+    }
 
     uint32_t i0 = 0;
     uint32_t i1 = pool->count - 1;
 
     for(;;)
     {
-        uint32_t i = (i0 + i1) / 2;
+        uint32_t i = i0 + (i1 - i0) / 2u;
 
         if(id < pool->ranges[i].first)
         {

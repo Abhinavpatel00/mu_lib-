@@ -28,10 +28,11 @@ MU_BEGIN_EXTERN_C
 
 typedef struct mu_small_vec
 {
-    void*   data;      /* points at inline_buf or heap */
+    void*    data;      /* points at inline_buf, caller storage, or heap */
     uint32_t count;
     uint32_t cap;
     uint32_t elem_size;
+    uint32_t owned;     /* 1 = heap allocated by mu_small_vec, 0 = inline/static */
     uint8_t  inline_buf[(MU_SMALLVEC_INLINE_CAP) * sizeof(void*)];
 } mu_small_vec;
 
@@ -45,22 +46,41 @@ MU_INLINE bool mu_small_vec_init(mu_small_vec* v, uint32_t elem_size,
     MU_ASSERT(v != NULL);
     MU_ASSERT(elem_size > 0u);
 
+    v->data = NULL;
     v->elem_size = elem_size;
     v->count = 0;
+    v->cap = 0;
+    v->owned = 0;
 
-    if(inline_cap > 0u && inline_cap <= MU_SMALLVEC_INLINE_CAP)
+    if(inline_cap > 0u &&
+       (uint64_t)inline_cap * (uint64_t)elem_size <= (uint64_t)sizeof(v->inline_buf))
     {
         v->data = v->inline_buf;
         v->cap = inline_cap;
         return true;
     }
 
+    if(inline_cap == 0u)
+    {
+        uint32_t fit = (uint32_t)(sizeof(v->inline_buf) / elem_size);
+        if(fit > 0u)
+        {
+            v->data = v->inline_buf;
+            v->cap = fit;
+            return true;
+        }
+        inline_cap = 1u;
+    }
+
     /* caller asked for more than inline fits -> pure heap */
+    if((uint64_t)inline_cap * (uint64_t)elem_size > (uint64_t)SIZE_MAX)
+        return false;
     void* heap = MU_MALLOC((size_t)inline_cap * (size_t)elem_size);
     if(!heap)
         return false;
     v->data = heap;
     v->cap = inline_cap;
+    v->owned = 1u;
     return true;
 }
 
@@ -78,6 +98,7 @@ MU_INLINE bool mu_small_vec_init_static(mu_small_vec* v, uint32_t elem_size,
     v->count = 0;
     v->data = inline_storage;
     v->cap = inline_cap;
+    v->owned = 0u;
     return true;
 }
 
@@ -85,12 +106,13 @@ MU_INLINE void mu_small_vec_destroy(mu_small_vec* v)
 {
     if(v == NULL)
         return;
-    if(v->data != v->inline_buf)
+    if(v->owned && v->data && v->data != v->inline_buf)
         MU_FREE(v->data);
     v->data = NULL;
     v->count = 0;
     v->cap = 0;
     v->elem_size = 0;
+    v->owned = 0;
     MU_MEMSET(v->inline_buf, 0, sizeof(v->inline_buf));
 }
 
@@ -139,21 +161,37 @@ MU_INLINE bool mu_small_vec_push(mu_small_vec* v, const void* elem)
 
     if(v->count == v->cap)
     {
-        uint32_t new_cap = v->cap ? v->cap * 2u : 8u;
-        /* if currently on inline buffer, move to heap */
-        uint8_t* old_data = (uint8_t*)v->data;
-        bool was_inline = (old_data == v->inline_buf);
-        size_t old_bytes = (size_t)v->cap * (size_t)v->elem_size;
-
-        uint8_t* heap = (uint8_t*)MU_MALLOC((size_t)new_cap * (size_t)v->elem_size);
-        if(!heap)
+        if(v->cap > UINT32_MAX / 2u)
             return false;
-        if(old_bytes > 0u)
-            MU_MEMCPY(heap, old_data, old_bytes);
+        uint32_t new_cap = v->cap ? v->cap * 2u : 8u;
+        if((uint64_t)new_cap > (uint64_t)SIZE_MAX / (uint64_t)v->elem_size)
+            return false;
+
+        size_t new_bytes = (size_t)new_cap * (size_t)v->elem_size;
+        uint8_t* heap = NULL;
+        if(v->owned)
+        {
+            heap = (uint8_t*)MU_REALLOC(v->data, new_bytes);
+            if(!heap)
+                return false;
+        }
+        else
+        {
+            uint8_t* old_data = (uint8_t*)v->data;
+            bool was_inline = (old_data == v->inline_buf);
+            size_t old_bytes = (size_t)v->count * (size_t)v->elem_size;
+
+            heap = (uint8_t*)MU_MALLOC(new_bytes);
+            if(!heap)
+                return false;
+            if(old_bytes > 0u && old_data)
+                MU_MEMCPY(heap, old_data, old_bytes);
+            if(was_inline)
+                MU_MEMSET(v->inline_buf, 0, sizeof(v->inline_buf));
+            v->owned = 1u;
+        }
         v->data = heap;
         v->cap = new_cap;
-        if(was_inline)
-            MU_MEMSET(v->inline_buf, 0, sizeof(v->inline_buf));
     }
     MU_MEMCPY((uint8_t*)v->data + (size_t)v->count * (size_t)v->elem_size,
               elem, (size_t)v->elem_size);

@@ -384,17 +384,21 @@ MU_INLINE void mu_radix_sort_f32_scratch(
     if (n < 2u)
         return;
 
-    uint32_t* ukeys = (uint32_t*)keys;
+    /* Copy out-of-place via MU_MEMCPY first pass so float* is never accessed
+       through an incompatible uint32_t* lvalue (-fstrict-aliasing safe). */
     for (uint32_t i = 0; i < n; ++i)
     {
         uint32_t u;
         MU_MEMCPY(&u, &keys[i], sizeof(u));
         uint32_t mask = (uint32_t)(-(int32_t)(u >> 31)) | 0x80000000u;
-        ukeys[i]      = u ^ mask;
+        tmp_keys[i]   = u ^ mask;
     }
 
-    mu_radix_sort_u32_scratch(ukeys, payload, tmp_keys, tmp_payload, n);
-
+#if defined(__GNUC__) || defined(__clang__)
+    typedef uint32_t __attribute__((__may_alias__)) mu_sort__u32_alias;
+    mu_sort__u32_alias* ukeys = (mu_sort__u32_alias*)keys;
+    MU_MEMCPY(ukeys, tmp_keys, (size_t)n * sizeof(uint32_t));
+    mu_radix_sort_u32_scratch((uint32_t*)ukeys, payload, tmp_keys, tmp_payload, n);
     for (uint32_t i = 0; i < n; ++i)
     {
         uint32_t k    = ukeys[i];
@@ -402,6 +406,20 @@ MU_INLINE void mu_radix_sort_f32_scratch(
         uint32_t u    = k ^ mask;
         MU_MEMCPY(&keys[i], &u, sizeof(u));
     }
+#else
+    /* Bytewise buffer alias through unsigned char* (legal in all C/C++ standards). */
+    unsigned char* raw = (unsigned char*)keys;
+    MU_MEMCPY(raw, tmp_keys, (size_t)n * sizeof(uint32_t));
+    mu_radix_sort_u32_scratch((uint32_t*)(void*)raw, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t k;
+        MU_MEMCPY(&k, raw + (size_t)i * sizeof(uint32_t), sizeof(k));
+        uint32_t mask = ((k >> 31) - 1u) | 0x80000000u;
+        uint32_t u    = k ^ mask;
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#endif
 }
 
 MU_INLINE bool mu_radix_sort_f32(float* keys, uint32_t* payload, uint32_t n)

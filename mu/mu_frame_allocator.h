@@ -53,6 +53,12 @@ MU_INLINE bool mu_frame_arena_init(mu_frame_arena* a, uint64_t capacity_bytes)
     a->peak     = 0;
     a->owned    = 1;
 
+    if (capacity_bytes > (uint64_t)SIZE_MAX)
+    {
+        a->capacity = 0;
+        a->owned    = 0;
+        return false;
+    }
     a->base = (uint8_t*)MU_MALLOC(capacity_bytes ? (size_t)capacity_bytes : 1u);
     if (!a->base)
     {
@@ -122,9 +128,18 @@ MU_INLINE void* mu_frame_arena_alloc(mu_frame_arena* a, uint64_t size, uint32_t 
         return NULL;
     if (alignment == 0)
         alignment = MU_DEFAULT_ALIGN;
+    if ((alignment & (alignment - 1u)) != 0u)
+        return NULL;
 
-    uint64_t aligned = (a->used + (alignment - 1u)) & ~((uint64_t)alignment - 1u);
-    if (aligned + size > a->capacity)
+    uintptr_t base = (uintptr_t)a->base;
+    uintptr_t cur  = base + (uintptr_t)a->used;
+    uintptr_t mask = (uintptr_t)alignment - 1u;
+    if (cur < base || cur > UINTPTR_MAX - mask)
+        return NULL;
+
+    uintptr_t aligned_addr = (cur + mask) & ~mask;
+    uint64_t  aligned      = (uint64_t)(aligned_addr - base);
+    if (aligned > a->capacity || size > a->capacity - aligned)
         return NULL;
 
     void* ptr = a->base + aligned;
@@ -203,7 +218,7 @@ MU_INLINE void mu_frame_allocator_destroy(mu_frame_allocator* f)
 MU_INLINE void mu_frame_allocator_begin_frame(mu_frame_allocator* f)
 {
     MU_ASSERT(f);
-    f->current = (f->current + 1u) % f->depth;
+    f->current = (f->current + 1u == f->depth) ? 0u : (f->current + 1u);
     mu_frame_arena_reset(&f->lanes[f->current]);
 }
 

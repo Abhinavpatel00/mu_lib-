@@ -7,3 +7,4 @@
 
 #include "mu/mu_sparse_set.c"
 #include "mu/mu_offset_allocator.c"
+#include "mu/mu_profile.c"

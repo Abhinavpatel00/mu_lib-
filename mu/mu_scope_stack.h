@@ -121,6 +121,7 @@ typedef struct mu_scope_frame
                                      * which is all __attribute__((cleanup))
                                      * will hand us */
     size_t   top;
+    size_t   n_live;
     uint32_t n_actions;
     uint32_t depth;
 } mu_scope_frame;
@@ -164,6 +165,7 @@ MU_INLINE mu_scope_frame mu_scope_enter(mu_scope_stack *ss)
 
     f.ss = ss;
     f.top = ss->top;
+    f.n_live = ss->n_live;
     f.n_actions = ss->n_actions;
     f.depth = ss->depth;
     ss->depth += 1u;
@@ -182,13 +184,14 @@ MU_INLINE void mu_scope_rewind_to(mu_scope_stack *ss, size_t mark, uint32_t n_ac
         if (a->fn) a->fn(a->ptr, a->user);
     }
     ss->top = mark;
+    if (mark == 0u) ss->n_live = 0u;
     if (ss->depth > 0u) ss->depth -= 1u;
-    /* n_live is only a report; recompute it rather than try to track it */
 }
 
 MU_INLINE void mu_scope_leave(mu_scope_stack *ss, mu_scope_frame f)
 {
     mu_scope_rewind_to(ss, f.top, f.n_actions);
+    ss->n_live = f.n_live;
 }
 
 /* Tear down everything above `depth` without unwinding — the setjmp/longjmp
@@ -196,6 +199,7 @@ MU_INLINE void mu_scope_leave(mu_scope_stack *ss, mu_scope_frame f)
 MU_INLINE void mu_scope_purge_to(mu_scope_stack *ss, mu_scope_frame f)
 {
     mu_scope_rewind_to(ss, f.top, f.n_actions);
+    ss->n_live = f.n_live;
     ss->depth = f.depth;
 }
 
@@ -206,9 +210,19 @@ MU_INLINE void mu_scope_purge_to(mu_scope_stack *ss, mu_scope_frame f)
 MU_INLINE void *mu_scope_alloc_aligned(mu_scope_stack *ss, size_t bytes, size_t align)
 {
     const size_t mask = (size_t)(align - 1u);
-    size_t       start = (ss->top + mask) & ~mask;
+    uintptr_t    base;
+    uintptr_t    cur;
+    size_t       start;
 
-    if (align == 0u || (align & mask) != 0u) return NULL;
+    if (!ss || !ss->base || align == 0u || (align & mask) != 0u) return NULL;
+    base = (uintptr_t)ss->base;
+    cur  = base + (uintptr_t)ss->top;
+    if (cur < base || cur > UINTPTR_MAX - (uintptr_t)mask)
+    {
+        ss->n_overflow += 1u;
+        return NULL;
+    }
+    start = (size_t)(((cur + (uintptr_t)mask) & ~(uintptr_t)mask) - base);
     if (start > ss->capacity || bytes > ss->capacity - start)
     {
         ss->n_overflow += 1u;
@@ -244,22 +258,30 @@ MU_INLINE char *mu_scope_strdup(mu_scope_stack *ss, const char *s)
  * destructor, so the frame owns it too. This is the C stand-in for acquiring a
  * C++ object whose destructor runs at scope exit. Pass the same mark semantics:
  * the destructor runs when the frame that registered it is left. */
-MU_INLINE void mu_scope_register(mu_scope_stack *ss, void *ptr, mu_scope_dtor fn, void *user)
+MU_INLINE bool mu_scope_register(mu_scope_stack *ss, void *ptr, mu_scope_dtor fn, void *user)
 {
     mu_scope_action *a;
 
-    if (ss->n_actions >= MU_SCOPE_MAX_ACTIONS) return;
+    MU_ASSERT(ss->n_actions < MU_SCOPE_MAX_ACTIONS);
+    if (ss->n_actions >= MU_SCOPE_MAX_ACTIONS) return false;
     a = &ss->actions[ss->n_actions++];
     a->fn = fn;
     a->ptr = ptr;
     a->user = user;
     a->mark = ss->top;
+    return true;
 }
 
-/* Allocate and register a destructor in one step. */
+/* Claim and register a destructor in one step. On action-table overflow, run
+ * `fn` immediately rather than leak `ptr`. */
 MU_INLINE void *mu_scope_own(mu_scope_stack *ss, void *ptr, mu_scope_dtor fn)
 {
-    if (ptr) mu_scope_register(ss, ptr, fn, NULL);
+    if (!ptr) return NULL;
+    if (!mu_scope_register(ss, ptr, fn, NULL))
+    {
+        if (fn) fn(ptr, NULL);
+        return NULL;
+    }
     return ptr;
 }
 
@@ -267,13 +289,23 @@ MU_INLINE void *mu_scope_own(mu_scope_stack *ss, void *ptr, mu_scope_dtor fn)
  * once, and rewind to it repeatedly when you want to reuse the memory. */
 MU_INLINE mu_scope_frame mu_scope_checkpoint(mu_scope_stack *ss)
 {
-    ss->top = (ss->top + (MU_SCOPE_ALIGN - 1u)) & ~(size_t)(MU_SCOPE_ALIGN - 1u);
+    if (ss && ss->base)
+    {
+        const uintptr_t mask = (uintptr_t)(MU_SCOPE_ALIGN - 1u);
+        uintptr_t base = (uintptr_t)ss->base;
+        uintptr_t cur  = base + (uintptr_t)ss->top;
+        size_t    next = (cur >= base && cur <= UINTPTR_MAX - mask)
+                             ? (size_t)(((cur + mask) & ~mask) - base)
+                             : ss->capacity;
+        ss->top = next <= ss->capacity ? next : ss->capacity;
+    }
     return mu_scope_enter(ss);
 }
 
 MU_INLINE void mu_scope_rewind(mu_scope_stack *ss, mu_scope_frame f)
 {
     mu_scope_rewind_to(ss, f.top, f.n_actions);
+    ss->n_live = f.n_live;
     ss->depth += 1u;                 /* rewind_to un-entered the frame */
 }
 

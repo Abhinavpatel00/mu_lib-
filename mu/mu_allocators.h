@@ -4,6 +4,9 @@
 #pragma once
 
 #include "mu_common.h"
+#ifndef MU_DEFAULT_ALIGN
+#  define MU_DEFAULT_ALIGN 16u
+#endif
 typedef struct
 {
     uint8_t* memory;
@@ -27,15 +30,28 @@ MU_INLINE void mu_linear_init(mu_linear_allocator* a, void* memory, uint32_t siz
 
 MU_INLINE void* mu_linear_alloc(mu_linear_allocator* a, uint32_t size, uint32_t align)
 {
-    uint32_t head = MU_ALIGN_UP(a->head, align);
-
-    if(head + size > a->buffer.size)
+    MU_ASSERT(a);
+    if(!a->buffer.memory || size == 0u)
+        return NULL;
+    if(align == 0u)
+        align = MU_DEFAULT_ALIGN;
+    if((align & (align - 1u)) != 0u)
         return NULL;
 
-    void* ptr = a->buffer.memory + head;
-    a->head   = head + size;
+    uintptr_t base = (uintptr_t)a->buffer.memory;
+    uintptr_t cur  = base + (uintptr_t)a->head;
+    uintptr_t mask = (uintptr_t)align - 1u;
+    if(cur > UINTPTR_MAX - mask)
+        return NULL;
 
-    return ptr;
+    uintptr_t aligned_addr = (cur + mask) & ~mask;
+    uintptr_t delta        = aligned_addr - base;
+    if(delta > (uintptr_t)a->buffer.size || (size_t)size > (size_t)a->buffer.size - (size_t)delta)
+        return NULL;
+
+    uint32_t head = (uint32_t)delta;
+    a->head       = head + size;
+    return a->buffer.memory + head;
 }
 MU_INLINE void mu_linear_reset(mu_linear_allocator* a)
 {
@@ -58,28 +74,61 @@ MU_INLINE void mu_ring_init(mu_ring_allocator* r, void* memory, uint32_t size)
 }
 MU_INLINE void* mu_ring_alloc(mu_ring_allocator* r, uint32_t size, uint32_t align, uint32_t* out_offset)
 {
-    uint32_t head = MU_ALIGN_UP(r->head, align);
+    MU_ASSERT(r);
+    if(!r->buffer.memory || size == 0u)
+        return NULL;
+    if(align == 0u)
+        align = MU_DEFAULT_ALIGN;
+    if((align & (align - 1u)) != 0u)
+        return NULL;
 
-    // Case 1: normal region
-    if(head >= r->tail)
+    uintptr_t base = (uintptr_t)r->buffer.memory;
+    uintptr_t mask = (uintptr_t)align - 1u;
+
+    // Branch on raw ring state BEFORE alignment so alignment cannot wrap across tail.
+    if(r->head >= r->tail)
     {
-        if(head + size <= r->buffer.size)
+        uintptr_t cur = base + (uintptr_t)r->head;
+        if(cur <= UINTPTR_MAX - mask)
         {
-            *out_offset = head;
-            r->head     = head + size;
-            return r->buffer.memory + head;
+            uintptr_t delta = ((cur + mask) & ~mask) - base;
+            if(delta <= (uintptr_t)r->buffer.size && (size_t)size <= (size_t)r->buffer.size - (size_t)delta)
+            {
+                uint32_t off = (uint32_t)delta;
+                if(out_offset)
+                    *out_offset = off;
+                r->head = off + size;
+                return r->buffer.memory + off;
+            }
         }
 
-        // wrap
-        head = 0;
+        // wrap to start of buffer (aligned to virtual address)
+        if(base > UINTPTR_MAX - mask)
+            return NULL;
+        uintptr_t wrap_delta = ((base + mask) & ~mask) - base;
+        if(wrap_delta <= (uintptr_t)r->tail && (size_t)size <= (size_t)r->tail - (size_t)wrap_delta)
+        {
+            uint32_t off = (uint32_t)wrap_delta;
+            if(out_offset)
+                *out_offset = off;
+            r->head = off + size;
+            return r->buffer.memory + off;
+        }
+        return NULL;
     }
 
-    // Case 2: after wrap
-    if(head + size <= r->tail)
+    // Wrapped state: r->head < r->tail (strictly bounded by tail)
+    uintptr_t cur = base + (uintptr_t)r->head;
+    if(cur > UINTPTR_MAX - mask)
+        return NULL;
+    uintptr_t delta = ((cur + mask) & ~mask) - base;
+    if(delta <= (uintptr_t)r->tail && (size_t)size <= (size_t)r->tail - (size_t)delta)
     {
-        *out_offset = head;
-        r->head     = head + size;
-        return r->buffer.memory + head;
+        uint32_t off = (uint32_t)delta;
+        if(out_offset)
+            *out_offset = off;
+        r->head = off + size;
+        return r->buffer.memory + off;
     }
 
     return NULL;

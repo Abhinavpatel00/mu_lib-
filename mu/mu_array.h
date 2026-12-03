@@ -49,27 +49,35 @@ typedef struct
 
 MU_INLINE void* array_grow(void* arr, size_t elem_size, uint32_t min_capacity)
 {
-    uint32_t new_capacity = 16;
+    uint32_t new_capacity = 16u;
 
     if(arr)
     {
-        new_capacity = array_capacity(arr) * 2;
+        uint32_t cur = array_capacity(arr);
+        new_capacity = (cur > UINT32_MAX / 2u) ? min_capacity : (cur * 2u);
     }
 
     if(new_capacity < min_capacity)
         new_capacity = min_capacity;
 
-    size_t new_size = sizeof(array_header_t) + new_capacity * elem_size;
+    if(elem_size > (SIZE_MAX - sizeof(array_header_t)) / (size_t)(new_capacity ? new_capacity : 1u))
+        return arr;
+
+    size_t new_size = sizeof(array_header_t) + (size_t)new_capacity * elem_size;
 
     array_header_t* new_header;
 
     if(arr)
     {
         new_header = (array_header_t*)MU_REALLOC(array_header(arr), new_size);
+        if(!new_header)
+            return arr;
     }
     else
     {
-        new_header       = (array_header_t*)MU_MALLOC(new_size);
+        new_header = (array_header_t*)MU_MALLOC(new_size);
+        if(!new_header)
+            return NULL;
         new_header->size = 0;
     }
 
@@ -82,7 +90,11 @@ MU_INLINE void* array_grow(void* arr, size_t elem_size, uint32_t min_capacity)
     {                                                                                                                  \
         if(!(a) || array_full(a))                                                                                      \
         {                                                                                                              \
-            (a) = MU_ARRAY_CAST(a, array_grow((a), sizeof(*(a)), array_size(a) + 1));                                 \
+            uint32_t mu__prev_cap = array_capacity(a);                                                                 \
+            uint32_t mu__need     = array_size(a) + 1u;                                                                \
+            if(mu__need == 0u) break;                                                                                  \
+            (a) = MU_ARRAY_CAST(a, array_grow((a), sizeof(*(a)), mu__need));                                           \
+            if(!(a) || array_capacity(a) == mu__prev_cap) break;                                                       \
         }                                                                                                              \
         (a)[array_header(a)->size++] = (val);                                                                          \
     } while(0)
@@ -90,9 +102,10 @@ MU_INLINE void* array_grow(void* arr, size_t elem_size, uint32_t min_capacity)
 #define array_reserve(a, n)                                                                                            \
     do                                                                                                                 \
     {                                                                                                                  \
-        if(!(a) || array_capacity(a) < (n))                                                                            \
+        uint32_t mu__n = (n);                                                                                          \
+        if(!(a) || array_capacity(a) < mu__n)                                                                          \
         {                                                                                                              \
-            (a) = MU_ARRAY_CAST(a, array_grow((a), sizeof(*(a)), (n)));                                               \
+            (a) = MU_ARRAY_CAST(a, array_grow((a), sizeof(*(a)), mu__n));                                              \
         }                                                                                                              \
     } while(0)
 

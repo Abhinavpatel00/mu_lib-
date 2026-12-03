@@ -12,8 +12,18 @@ void mu_sparse_set_init(mu_sparse_set* set, uint32_t capacity)
     set->count    = 0;
     set->capacity = capacity;
 
-    array_reserve(set->dense, capacity);
-    array_reserve(set->sparse, capacity);
+    uint32_t alloc_cap = capacity ? capacity : 1u;
+    array_reserve(set->dense, alloc_cap);
+    array_reserve(set->sparse, alloc_cap);
+    if(!set->dense || !set->sparse)
+    {
+        array_free(set->dense);
+        array_free(set->sparse);
+        set->dense    = NULL;
+        set->sparse   = NULL;
+        set->capacity = 0;
+        return;
+    }
 
     /*
         We need actual logical size = capacity,
@@ -31,8 +41,11 @@ void mu_sparse_set_init(mu_sparse_set* set, uint32_t capacity)
         but zeroing removes debugger noise and makes the universe
         marginally less cursed.
     */
-    MU_MEMSET(set->dense, 0, capacity * sizeof(uint32_t));
-    MU_MEMSET(set->sparse, 0, capacity * sizeof(uint32_t));
+    if(capacity > 0u)
+    {
+        MU_MEMSET(set->dense, 0, (size_t)capacity * sizeof(uint32_t));
+        MU_MEMSET(set->sparse, 0, (size_t)capacity * sizeof(uint32_t));
+    }
 }
 
 void mu_sparse_set_destroy(mu_sparse_set* set)

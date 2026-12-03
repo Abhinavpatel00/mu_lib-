@@ -225,9 +225,9 @@ MU_INLINE size_t mu_bitset__popcnt_binop(
 
 mu_bitset* mu_bitset_create()
 {
-    mu_bitset* bitset = NULL;
-    /* Allocate the bitset itself. */
-    bitset                = (mu_bitset*)MU_MALLOC(sizeof(mu_bitset));
+    mu_bitset* bitset = (mu_bitset*)MU_MALLOC(sizeof(mu_bitset));
+    if(!bitset)
+        return NULL;
     bitset->array         = NULL;
     bitset->word_count    = 0;
     bitset->word_capacity = 0;
@@ -244,28 +244,47 @@ So the real question is:
 mu_bitset* mu_bitset_create_with_capacity(size_t size)
 {
     mu_bitset* bitset = (mu_bitset*)MU_MALLOC(sizeof(mu_bitset));
-    //“bits per word = bytes per word × 8”
-    bitset->word_count    = MU_CEIL(size, sizeof(uint64_t) * 8);
+    if(!bitset)
+        return NULL;
+    bitset->word_count    = size ? MU_CEIL(size, sizeof(uint64_t) * 8) : 0;
     bitset->word_capacity = bitset->word_count;
 
-    bitset->array = (uint64_t*)MU_CALLOC(bitset->word_count, sizeof(uint64_t));
+    if(bitset->word_count > 0)
+    {
+        bitset->array = (uint64_t*)MU_CALLOC(bitset->word_count, sizeof(uint64_t));
+        if(!bitset->array)
+        {
+            MU_FREE(bitset);
+            return NULL;
+        }
+    }
+    else
+    {
+        bitset->array = NULL;
+    }
     return bitset;
 }
 
 
 void mu_bitset_free(mu_bitset* bitset)
 {
+    if(!bitset)
+        return;
     MU_FREE(bitset->array);
     MU_FREE(bitset);
 }
 
 void mu_bitset_clear(mu_bitset* bitset)
 {
+    if(!bitset || !bitset->array || bitset->word_count == 0)
+        return;
     MU_MEMSET(bitset->array, 0, sizeof(uint64_t) * bitset->word_count);
 }
 
 void mu_bitset_fill(mu_bitset* bitset)
 {
+    if(!bitset || !bitset->array || bitset->word_count == 0)
+        return;
     MU_MEMSET(bitset->array, 0xff, sizeof(uint64_t) * bitset->word_count);
 }
 
@@ -276,7 +295,11 @@ These functions intentionally stay minimal and avoid redundant checks.
 
 mu_bitset* mu_bitset_copy(const mu_bitset* src)
 {
-    mu_bitset* copy     = (mu_bitset*)MU_MALLOC(sizeof *copy);
+    if(!src)
+        return NULL;
+    mu_bitset* copy = (mu_bitset*)MU_MALLOC(sizeof *copy);
+    if(!copy)
+        return NULL;
     copy->word_count    = src->word_count;
     copy->word_capacity = src->word_count;
 
@@ -287,6 +310,11 @@ mu_bitset* mu_bitset_copy(const mu_bitset* src)
     }
 
     copy->array = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * src->word_count);
+    if(!copy->array)
+    {
+        MU_FREE(copy);
+        return NULL;
+    }
     MU_MEMCPY(copy->array, src->array, sizeof(uint64_t) * src->word_count);
     return copy;
 }
@@ -294,19 +322,20 @@ mu_bitset* mu_bitset_copy(const mu_bitset* src)
 
 static bool mu_bitset_resize_impl(mu_bitset* bs, size_t new_word_count, bool padwithzeroes)
 {
-
-
-    if(new_word_count > SIZE_MAX / 64)
+    if(!bs || new_word_count > SIZE_MAX / 64)
         return false;
 
     if(new_word_count > bs->word_capacity)
     {
-
         uint64_t* newarray;
         size_t    new_word_cap = (UINT64_C(0xFFFFFFFFFFFFFFFF) >> mu_leading_zeroes_u64(new_word_count)) + 1;
-        newarray               = (uint64_t*)MU_REALLOC(bs->array, sizeof(uint64_t) * new_word_cap);
-        bs->word_capacity      = new_word_cap;
-        bs->array              = newarray;
+        if(new_word_cap > SIZE_MAX / sizeof(uint64_t))
+            new_word_cap = new_word_count;
+        newarray = (uint64_t*)MU_REALLOC(bs->array, sizeof(uint64_t) * new_word_cap);
+        if(!newarray)
+            return false;
+        bs->word_capacity = new_word_cap;
+        bs->array         = newarray;
     }
 
 
@@ -337,8 +366,8 @@ void mu_bitset_set(mu_bitset* bs, size_t bit_index)
     size_t word_index = bit_index / 64;
     size_t bit_offset = bit_index % 64;
 
-    if(word_index >= bs->word_count)
-        mu_bitset_resize_impl(bs, word_index + 1, true);
+    if(word_index >= bs->word_count && !mu_bitset_resize_impl(bs, word_index + 1, true))
+        return;
 
     bs->array[word_index] |= (UINT64_C(1) << bit_offset);
 }
@@ -972,6 +1001,15 @@ bool mu_bitset_trim(mu_bitset* bs)
     }
     if(bs->word_capacity == newsize)
         return true;
+
+    if(newsize == 0)
+    {
+        MU_FREE(bs->array);
+        bs->array         = NULL;
+        bs->word_capacity = 0;
+        bs->word_count    = 0;
+        return true;
+    }
 
     uint64_t* newarray;
     if((newarray = (uint64_t*)MU_REALLOC(bs->array, sizeof(uint64_t) * newsize)) == NULL)

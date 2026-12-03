@@ -428,6 +428,42 @@ MU_INLINE void mu_streamvbyte__build_lut_row(uint8_t code, uint8_t shuf[16], uin
     *out_step = off;
 }
 
+#if defined(__SSSE3__)
+#define MU_SVB__LEN(c, k) ((((c) >> ((k) * 2)) & 3) + 1)
+#define MU_SVB__OFF1(c)   (MU_SVB__LEN((c), 0))
+#define MU_SVB__OFF2(c)   (MU_SVB__OFF1(c) + MU_SVB__LEN((c), 1))
+#define MU_SVB__OFF3(c)   (MU_SVB__OFF2(c) + MU_SVB__LEN((c), 2))
+#define MU_SVB__SHUF_ROW(c) { \
+    0, \
+    (uint8_t)(MU_SVB__LEN((c), 0) > 1 ? 1 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 0) > 2 ? 2 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 0) > 3 ? 3 : 0x80), \
+    (uint8_t)(MU_SVB__OFF1(c)), \
+    (uint8_t)(MU_SVB__LEN((c), 1) > 1 ? MU_SVB__OFF1(c) + 1 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 1) > 2 ? MU_SVB__OFF1(c) + 2 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 1) > 3 ? MU_SVB__OFF1(c) + 3 : 0x80), \
+    (uint8_t)(MU_SVB__OFF2(c)), \
+    (uint8_t)(MU_SVB__LEN((c), 2) > 1 ? MU_SVB__OFF2(c) + 1 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 2) > 2 ? MU_SVB__OFF2(c) + 2 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 2) > 3 ? MU_SVB__OFF2(c) + 3 : 0x80), \
+    (uint8_t)(MU_SVB__OFF3(c)), \
+    (uint8_t)(MU_SVB__LEN((c), 3) > 1 ? MU_SVB__OFF3(c) + 1 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 3) > 2 ? MU_SVB__OFF3(c) + 2 : 0x80), \
+    (uint8_t)(MU_SVB__LEN((c), 3) > 3 ? MU_SVB__OFF3(c) + 3 : 0x80) \
+}
+#define MU_SVB__STEP_ROW(c) (uint8_t)(MU_SVB__OFF3(c) + MU_SVB__LEN((c), 3))
+#define MU_SVB__R16(fn, b) \
+    fn((b)+0), fn((b)+1), fn((b)+2), fn((b)+3), \
+    fn((b)+4), fn((b)+5), fn((b)+6), fn((b)+7), \
+    fn((b)+8), fn((b)+9), fn((b)+10), fn((b)+11), \
+    fn((b)+12), fn((b)+13), fn((b)+14), fn((b)+15)
+#define MU_SVB__R256(fn) \
+    MU_SVB__R16(fn, 0),   MU_SVB__R16(fn, 16),  MU_SVB__R16(fn, 32),  MU_SVB__R16(fn, 48), \
+    MU_SVB__R16(fn, 64),  MU_SVB__R16(fn, 80),  MU_SVB__R16(fn, 96),  MU_SVB__R16(fn, 112), \
+    MU_SVB__R16(fn, 128), MU_SVB__R16(fn, 144), MU_SVB__R16(fn, 160), MU_SVB__R16(fn, 176), \
+    MU_SVB__R16(fn, 192), MU_SVB__R16(fn, 208), MU_SVB__R16(fn, 224), MU_SVB__R16(fn, 240)
+#endif
+
 /* Decodes `count` uint32_t values from `in` into `out`. Returns compressed bytes consumed. */
 MU_INLINE size_t mu_streamvbyte_decode_u32(const uint8_t* MU_RESTRICT in, uint32_t count, uint32_t* MU_RESTRICT out)
 {
@@ -441,18 +477,12 @@ MU_INLINE size_t mu_streamvbyte_decode_u32(const uint8_t* MU_RESTRICT in, uint32
     uint32_t       i        = 0u;
 
 #if defined(__SSSE3__)
-    /* Lazily initialize 256-entry 16B shuffle LUT (4 KB fits comfortably in L1d): */
-    static uint8_t  s_shuf[256][16];
-    static uint8_t  s_step[256];
-    static uint32_t s_ready = 0u;
-    if (MU_UNLIKELY(!s_ready))
-    {
-        for (uint32_t c = 0u; c < 256u; ++c)
-            mu_streamvbyte__build_lut_row((uint8_t)c, s_shuf[c], &s_step[c]);
-        s_ready = 1u;
-    }
+    /* Immutable .rodata LUT: race-free across threads without runtime init. */
+    static const uint8_t s_shuf[256][16] = { MU_SVB__R256(MU_SVB__SHUF_ROW) };
+    static const uint8_t s_step[256]     = { MU_SVB__R256(MU_SVB__STEP_ROW) };
 
-    for (; i + 4u <= count; i += 4u)
+    /* Only run 16B SIMD loads while >= 16 items remain (>= 16 compressed bytes guaranteed). */
+    for (; i + 16u <= count; i += 4u)
     {
         uint8_t c    = *ctrl++;
         __m128i raw  = _mm_loadu_si128((const __m128i*)data);
@@ -461,7 +491,8 @@ MU_INLINE size_t mu_streamvbyte_decode_u32(const uint8_t* MU_RESTRICT in, uint32
         _mm_storeu_si128((__m128i*)(out + i), vals);
         data += s_step[c];
     }
-#else
+#endif
+
     for (; i + 4u <= count; i += 4u)
     {
         uint8_t c = *ctrl++;
@@ -474,7 +505,6 @@ MU_INLINE size_t mu_streamvbyte_decode_u32(const uint8_t* MU_RESTRICT in, uint32
             out[i + sub] = v;
         }
     }
-#endif
 
     if (i < count)
     {

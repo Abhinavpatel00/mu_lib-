@@ -680,6 +680,8 @@ MU_INLINE bool mu_dense_map_remove(mu_dense_map* m, uint64_t key)
                                 return true;
                             }
                         }
+                        if (MU_UNLIKELY(mu_ht__group_match_empty(mg) != 0u))
+                            break;
                         mstep += MU_HT_GROUP_WIDTH;
                         mpos   = (mpos + mstep) & mask;
                     }
