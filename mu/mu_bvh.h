@@ -68,7 +68,7 @@ MU_INLINE void mu_bvh_init(mu_bvh *b)
 MU_INLINE void mu_bvh_destroy(mu_bvh *b)
 {
     if (!b) return;
-    MU_FREE(b->nodes);
+    MU_CACHE_ALIGNED_FREE(b->nodes);
     MU_FREE(b->indices);
     memset(b,0,sizeof *b);
 }
@@ -174,8 +174,8 @@ MU_INLINE uint32_t mu_bvh__build_range(mu_bvh *b,uint32_t first,uint32_t count,
         return node_index;
     }
 
-    /* 12-bin SAH: build-time work is paid once; traversal sees compact nodes. */
-    for(axis=0;axis<3;++axis)
+    /* 12-bin SAH: skip completely at depth >= 24 where balanced cut overrides it. */
+    if(depth<24u)for(axis=0;axis<3;++axis)
     {
         float extent=cmax[axis]-cmin[axis],inv;
         uint32_t bin_count[MU_BVH_SAH_BINS];
@@ -269,7 +269,7 @@ MU_INLINE int mu_bvh_build(mu_bvh *b,const mu_aabb *bounds,uint32_t count,
     if(!mu_bvh__count_fits(b->node_capacity,sizeof *b->nodes) ||
        !mu_bvh__count_fits(count,sizeof *b->indices))
     { mu_bvh_destroy(b);return 0; }
-    b->nodes=(mu_bvh_node *)MU_MALLOC((size_t)b->node_capacity*sizeof *b->nodes);
+    b->nodes=(mu_bvh_node *)MU_CACHE_ALIGNED_MALLOC((size_t)b->node_capacity*sizeof *b->nodes);
     b->indices=(uint32_t *)MU_MALLOC((size_t)count*sizeof *b->indices);
     if(!b->nodes||!b->indices){mu_bvh_destroy(b);return 0;}
     for(i=0;i<count;++i)b->indices[i]=i;
@@ -340,41 +340,53 @@ MU_INLINE uint32_t mu_bvh_query_aabb(const mu_bvh *b,const mu_aabb *query,
  * t=0). The ray direction need not be normalized; returned t is its parameter. */
 MU_INLINE mu_bvh_hit mu_bvh_query_ray(const mu_bvh *b,const mu_ray *ray)
 {
-    mu_bvh_hit hit;uint32_t stack[MU_BVH_STACK_CAP],top=0,k,parallel=0;
-    float inv_dir[3];
+    mu_bvh_hit hit;
+    uint32_t stack_idx[MU_BVH_STACK_CAP],top=0,k,parallel=0;
+    float stack_t[MU_BVH_STACK_CAP],inv_dir[3],root_t;
     hit.hit=false;hit.primitive=0u;hit.t=FLT_MAX;
     if(!b||!b->node_count||!ray)return hit;
     for(k=0;k<3u;++k)
     {
-        if(ray->dir[k]==0.0f){parallel|=1u<<k;inv_dir[k]=0.0f;}
-        else inv_dir[k]=1.0f/ray->dir[k];
+        float d=ray->dir[k],inv;
+        if(!isfinite(ray->origin[k])||!isfinite(d))return hit;
+        if(d==0.0f){parallel|=1u<<k;inv_dir[k]=0.0f;continue;}
+        inv=1.0f/d;
+        if(!isfinite(inv)){parallel|=1u<<k;inv_dir[k]=0.0f;}
+        else inv_dir[k]=inv;
     }
-    stack[top++]=0u;
+    if(!mu_bvh__ray_near(ray,inv_dir,parallel,&b->nodes[0].bounds,&root_t))return hit;
+    stack_idx[top]=0u;stack_t[top]=root_t;++top;
     while(top)
     {
-        uint32_t ni=stack[--top];const mu_bvh_node *n=&b->nodes[ni];float tn;
-        if(!mu_bvh__ray_near(ray,inv_dir,parallel,&n->bounds,&tn)||tn>hit.t)continue;
+        uint32_t ni;float nt;const mu_bvh_node *n;
+        --top;ni=stack_idx[top];nt=stack_t[top];
+        if(nt>hit.t)continue;
+        n=&b->nodes[ni];
         if(n->a&MU_BVH_LEAF_BIT)
         {
             uint32_t first=n->a&~MU_BVH_LEAF_BIT,i;
             for(i=0;i<n->b;++i)
             {
-                uint32_t id=b->indices[first+i];
+                uint32_t id=b->indices[first+i];float tn;
                 if(mu_bvh__ray_near(ray,inv_dir,parallel,&b->bounds[id],&tn)&&tn<hit.t)
                 {hit.hit=true;hit.primitive=id;hit.t=tn;}
             }
         }
         else
         {
-            float tl,tr;
-            int hl=mu_bvh__ray_near(ray,inv_dir,parallel,&b->nodes[n->a].bounds,&tl);
-            int hr=mu_bvh__ray_near(ray,inv_dir,parallel,&b->nodes[n->b].bounds,&tr);
-            if(top+2u>MU_BVH_STACK_CAP)break;
+            float tl=0.0f,tr=0.0f;
+            int hl=mu_bvh__ray_near(ray,inv_dir,parallel,&b->nodes[n->a].bounds,&tl)&&(tl<=hit.t);
+            int hr=mu_bvh__ray_near(ray,inv_dir,parallel,&b->nodes[n->b].bounds,&tr)&&(tr<=hit.t);
             if(hl&&hr)
-            { if(tl<tr){stack[top++]=n->b;stack[top++]=n->a;}
-              else {stack[top++]=n->a;stack[top++]=n->b;} }
-            else if(hl)stack[top++]=n->a;
-            else if(hr)stack[top++]=n->b;
+            {
+                if(top+2u>MU_BVH_STACK_CAP)break;
+                if(tl<tr){stack_idx[top]=n->b;stack_t[top++]=tr;stack_idx[top]=n->a;stack_t[top++]=tl;}
+                else {stack_idx[top]=n->a;stack_t[top++]=tl;stack_idx[top]=n->b;stack_t[top++]=tr;}
+            }
+            else if(hl)
+            { if(top+1u>MU_BVH_STACK_CAP)break; stack_idx[top]=n->a;stack_t[top++]=tl; }
+            else if(hr)
+            { if(top+1u>MU_BVH_STACK_CAP)break; stack_idx[top]=n->b;stack_t[top++]=tr; }
         }
     }
     return hit;

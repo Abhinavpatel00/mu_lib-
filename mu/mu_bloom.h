@@ -128,6 +128,17 @@ MU_INLINE bool mu_bloom_init_static(mu_bloom* bs, uint64_t* words, uint32_t word
         return false;
     }
 
+    if (!words || word_count == 0u || (word_count & (word_count - 1u)) != 0u ||
+        word_count > (1u << 26))
+    {
+        bs->words      = NULL;
+        bs->word_count = 0;
+        bs->mask       = 0;
+        bs->hash_count = 0;
+        bs->owned      = 0;
+        return false;
+    }
+
     bs->words      = words;
     bs->word_count = word_count;
     bs->hash_count = hash_count;
@@ -427,18 +438,20 @@ MU_INLINE bool mu_bloom_simd256_init(mu_bloom_simd256* bf, uint32_t expected_key
     while (nblks < (uint32_t)min_blks)
         nblks <<= 1;
 
-    size_t bytes = (size_t)nblks * sizeof(mu_bloom_block256) + 32u;
-    void*  raw   = MU_MALLOC(bytes);
-    if (!raw)
+    size_t bytes = (size_t)nblks * sizeof(mu_bloom_block256);
+    if (bytes / sizeof(mu_bloom_block256) != (size_t)nblks)
         return false;
 
-    uintptr_t aligned = ((uintptr_t)raw + 31u) & ~(uintptr_t)31u;
-    bf->blocks        = (mu_bloom_block256*)aligned;
-    bf->raw_alloc     = raw;
-    bf->block_count   = nblks;
-    bf->block_mask    = nblks - 1u;
-    bf->owned         = 1u;
-    MU_MEMSET(bf->blocks, 0, (size_t)nblks * sizeof(mu_bloom_block256));
+    void* aligned = MU_CACHE_ALIGNED_MALLOC(bytes);
+    if (!aligned)
+        return false;
+
+    bf->blocks      = (mu_bloom_block256*)aligned;
+    bf->raw_alloc   = aligned;
+    bf->block_count = nblks;
+    bf->block_mask  = nblks - 1u;
+    bf->owned       = 1u;
+    MU_MEMSET(bf->blocks, 0, bytes);
     return true;
 }
 
@@ -466,7 +479,7 @@ MU_INLINE void mu_bloom_simd256_destroy(mu_bloom_simd256* bf)
     if (!bf)
         return;
     if (bf->owned)
-        MU_FREE(bf->raw_alloc);
+        MU_CACHE_ALIGNED_FREE(bf->raw_alloc);
     MU_MEMSET(bf, 0, sizeof(*bf));
 }
 

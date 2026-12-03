@@ -123,7 +123,7 @@ static int check_windows(const mu_wfc *wf, const uint8_t *patterns, uint32_t til
                 {
                     const uint32_t t = mu_wfc_cell_tile(wf, x + i, y + j);
 
-                    win[j * n + i] = patterns[(size_t)t * n * n];   /* pixel = pattern[0][0] */
+                    win[j * n + i] = (t < tiles) ? patterns[(size_t)t * n * n] : 0xffu;   /* pixel = pattern[0][0] */
                 }
 
             for (a = 0; a < tiles; ++a)

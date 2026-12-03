@@ -332,6 +332,7 @@ static void test_director(void)
     }
     check_b("director fired events", fired > 3);
     check_b("director fired threats", threats >= 1);
+    (void)reliefs;
     check_b("tension bounded after run", d.tension >= 0.0f && d.tension <= 1.0f);
 
     /* determinism: same seed and feed => same fire count */

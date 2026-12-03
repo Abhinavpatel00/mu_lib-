@@ -50,16 +50,12 @@ MU_INLINE void mu_sparse_voxel_grid3_destroy(mu_sparse_voxel_grid3 *g)
 
 MU_INLINE int32_t mu_sparse_voxel_grid3__floor_div8(int32_t x)
 {
-    int32_t q=x/8;
-    return (x<0 && x%8)?q-1:q;
+    return (x >= 0) ? (x >> 3) : (-1 - ((-1 - x) >> 3));
 }
 
 MU_INLINE uint32_t mu_sparse_voxel_grid3__local(int32_t x,int32_t y,int32_t z)
 {
-    uint32_t lx=(uint32_t)(x-mu_sparse_voxel_grid3__floor_div8(x)*8);
-    uint32_t ly=(uint32_t)(y-mu_sparse_voxel_grid3__floor_div8(y)*8);
-    uint32_t lz=(uint32_t)(z-mu_sparse_voxel_grid3__floor_div8(z)*8);
-    return lx+8u*(ly+8u*lz);
+    return ((uint32_t)x & 7u) | (((uint32_t)y & 7u) << 3) | (((uint32_t)z & 7u) << 6);
 }
 
 MU_INLINE int mu_sparse_voxel_grid3__count_fits(uint64_t n,size_t element_size)

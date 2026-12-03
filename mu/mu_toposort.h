@@ -45,8 +45,16 @@ MU_INLINE bool mu_toposort_init(mu_toposort* ts, uint32_t node_count)
     if (node_count == 0)
         return true;
 
-    ts->degree = (uint32_t*)MU_MALLOC((size_t)node_count * sizeof(uint32_t));
-    ts->queue  = (uint32_t*)MU_MALLOC((size_t)node_count * sizeof(uint32_t));
+    size_t sz = (size_t)node_count * sizeof(uint32_t);
+    if (sz / sizeof(uint32_t) != (size_t)node_count)
+    {
+        ts->count = 0;
+        ts->owned = 0;
+        return false;
+    }
+
+    ts->degree = (uint32_t*)MU_MALLOC(sz);
+    ts->queue  = (uint32_t*)MU_MALLOC(sz);
     if (!ts->degree || !ts->queue)
     {
         MU_FREE(ts->degree);

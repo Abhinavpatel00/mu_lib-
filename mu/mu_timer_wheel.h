@@ -92,7 +92,14 @@ MU_INLINE bool mu_timer_wheel_init(mu_timer_wheel* tw, uint32_t max_timers, uint
     if (max_timers == 0u)
         max_timers = 64u;
 
-    mu_timer_node* buf = (mu_timer_node*)MU_MALLOC((size_t)max_timers * sizeof(mu_timer_node));
+    size_t bytes = (size_t)max_timers * sizeof(mu_timer_node);
+    if (bytes / sizeof(mu_timer_node) != (size_t)max_timers)
+    {
+        MU_MEMSET(tw, 0, sizeof(*tw));
+        return false;
+    }
+
+    mu_timer_node* buf = (mu_timer_node*)MU_CACHE_ALIGNED_MALLOC(bytes);
     if (!buf)
     {
         MU_MEMSET(tw, 0, sizeof(*tw));
@@ -108,7 +115,7 @@ MU_INLINE void mu_timer_wheel_destroy(mu_timer_wheel* tw)
     if (!tw)
         return;
     if (tw->owned)
-        MU_FREE(tw->nodes);
+        MU_CACHE_ALIGNED_FREE(tw->nodes);
     MU_MEMSET(tw, 0, sizeof(*tw));
 }
 
@@ -267,31 +274,25 @@ MU_INLINE uint32_t mu_timer_wheel_step(mu_timer_wheel* tw, mu_timer_cb cb, void*
         }
     }
 
-    uint32_t head = tw->buckets[s0];
-    if (head == MU_TW_INVALID)
-        return 0u;
-
-    tw->buckets[s0]    = MU_TW_INVALID;
-    tw->slot_mask[0]  &= ~(UINT64_C(1) << s0);
-
     uint32_t fired = 0u;
-    while (head != MU_TW_INVALID)
+    while (tw->buckets[s0] != MU_TW_INVALID)
     {
-        uint32_t       id = head;
+        uint32_t       id = tw->buckets[s0];
         mu_timer_node* nd = &tw->nodes[id];
-        head              = nd->next;
+
+        /* Unlink each node cleanly before firing so cancelling co-scheduled
+         * siblings inside `cb` never sees stale `prev` links or UAFs. */
+        mu_timer_wheel__unlink(tw, id);
 
         if (MU_UNLIKELY(nd->expire_tick > t))
         {
-            /* Clamped ultra-long timer not yet due — re-link! */
+            /* Not due yet — move to its proper bucket (guaranteed != s0). */
             mu_timer_wheel__link(tw, id, nd->expire_tick);
             continue;
         }
 
         uint64_t udata = nd->user_data;
         nd->active     = 0u;
-        nd->bucket_idx = 0xFFFFu;
-        nd->prev       = MU_TW_INVALID;
         nd->next       = tw->free_head;
         tw->free_head  = id;
         --tw->active_count;

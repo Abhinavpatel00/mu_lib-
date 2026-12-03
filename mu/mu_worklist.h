@@ -59,15 +59,20 @@ MU_INLINE bool mu_worklist_init(mu_worklist* w, uint32_t capacity)
     if (!w || capacity == 0)
         return false;
 
+    size_t ent_bytes = (size_t)capacity * sizeof(uint32_t);
+    uint32_t words   = capacity / 64u + ((capacity % 64u) != 0u);
+    if (ent_bytes / sizeof(uint32_t) != (size_t)capacity)
+        return false;
+
     w->entries     = NULL;
     w->present     = NULL;
     w->capacity    = capacity;
     w->count       = 0;
     w->start       = 0;
-    w->words       = capacity / 64u + ((capacity % 64u) != 0u);
+    w->words       = words;
     w->owns_memory = 1;
 
-    w->entries = (uint32_t*)MU_MALLOC((size_t)capacity * sizeof(uint32_t));
+    w->entries = (uint32_t*)MU_MALLOC(ent_bytes);
     w->present = (uint64_t*)MU_CALLOC((size_t)w->words, sizeof(uint64_t));
 
     if (!w->entries || !w->present)

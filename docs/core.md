@@ -33,7 +33,8 @@ allocator (`mu_mmgr.h`), or a debug heap without touching library code.
 
 | Macro | MSVC | GCC/Clang | Fallback |
 |---|---|---|---|
-| `MU_INLINE` | `__forceinline` | `inline __attribute__((always_inline))` | `inline` |
+| `MU_INLINE` | `static inline` (portability) | `static inline` | `static inline` |
+| `MU_FORCE_INLINE` | `__forceinline` | `inline __attribute__((always_inline))` | `inline` |
 | `MU_NOINLINE` | `__declspec(noinline)` | `__attribute__((noinline))` | — |
 | `MU_RESTRICT` | `__restrict` | `restrict` (`__restrict__` in C++) | — |
 | `MU_ALIGN(N)` | `__declspec(align(N))` | `__attribute__((aligned(N)))` | — |
@@ -57,7 +58,7 @@ MU_ALIGN_UP(x, a) MU_ALIGN_DOWN(x, a)
 MU_HAS_FLAG / MU_SET_FLAG / MU_CLEAR_FLAG
 MU_SWAP(TYPE, a, b)
 MU_OFFSET_OF(type, member)   MU_CONTAINER_OF(ptr, type, member)
-MU_ASSERT(x)                 /* debug-break on failure                   */
+MU_ASSERT(x)                 /* assert(x) (compiled out under NDEBUG)  */
 MU_PANIC()                   /* debug-break then forced crash            */
 ```
 
@@ -72,7 +73,7 @@ so debuggers stop with `SIGTRAP` and can continue normally. Prefer the
 ### Bit intrinsics (all `MU_INLINE`, branchless where possible)
 
 ```c
-int      mu_trailing_zeroes_u64(uint64_t x);  /* CTZ; x==0 -> 64 */
+uint32_t mu_trailing_zeroes_u64(uint64_t x);  /* CTZ; x==0 -> 64 */
 uint32_t mu_leading_zeroes_u64(uint64_t x);   /* CLZ; x==0 -> 64 */
 uint32_t mu_popcount_u64(uint64_t x);         /* POPCNT          */
 ```
@@ -85,8 +86,7 @@ uint32_t mu_popcount_u64(uint64_t x);         /* POPCNT          */
 > Compile with `-march=native -O3` and GCC/Clang will emit real `TZCNT`/`LZCNT`
 > instead of the older `BSF`/`BSR` encodings.
 
-Also provides legacy uppercase `KB(x) / MB(x) / GB(x)` and a `PAD(name, size)`
-struct-padding macro.
+*(Byte unit macros are prefixed: `MU_KB(x) / MU_MB(x) / MU_GB(x)`.)*
 
 ---
 

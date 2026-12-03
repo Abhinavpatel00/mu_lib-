@@ -31,7 +31,7 @@ MU_INLINE int mu_svo3__count_fits(uint64_t n,size_t es)
 MU_INLINE void mu_svo3_init(mu_svo3 *s){if(s)memset(s,0,sizeof *s);}
 MU_INLINE void mu_svo3_destroy(mu_svo3 *s){if(s){MU_FREE(s->nodes);MU_FREE(s->brick_bits);memset(s,0,sizeof *s);}}
 MU_INLINE uint32_t mu_svo3__pop8(uint8_t m)
-{ m=(uint8_t)(m-((m>>1)&0x55u));m=(uint8_t)((m&0x33u)+((m>>2)&0x33u));return (uint32_t)((m+(m>>4))&0x0Fu); }
+{ return mu_popcount_u32((uint32_t)m); }
 MU_INLINE uint32_t mu_svo3__rank(uint8_t mask,uint32_t oct)
 { uint8_t below=(uint8_t)(mask&((1u<<oct)-1u));return mu_svo3__pop8(below); }
 MU_INLINE uint32_t mu_svo3__prefix_count(const uint32_t *keys,uint32_t n,uint32_t depth)

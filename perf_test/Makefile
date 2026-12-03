@@ -113,7 +113,11 @@ test_dod_phase3_5: test_dod_phase3_5.c ../mu.h ../mu.c ../mu/mu_particles.h ../m
                    ../mu/mu_bplus_tree.h ../mu/mu_stable_vec.h ../mu/mu_handle_pool.h \
                    ../mu/mu_columnar.h ../mu/mu_mmap_store.h ../mu/mu_parallel_scan.h \
                    ../mu/mu_mpmc_queue.h ../mu/mu_compress.h ../mu/mu_dbvh.h \
-                   ../mu/mu_perfect_hash.h ../mu/mu_intern.h ../mu/mu_id_alloc.h ../mu/mu_profile.h
+                   ../mu/mu_perfect_hash.h ../mu/mu_intern.h ../mu/mu_id_alloc.h ../mu/mu_profile.h \
+                   ../mu/mu_timer_wheel.h ../mu/mu_string.h ../mu/mu_bitserial.h ../mu/mu_chunked_array.c \
+                   ../mu/mu_csr.h ../mu/mu_spatial_hash.h ../mu/mu_sparse_bitset.h ../mu/mu_dag.h \
+                   ../mu/mu_bvh.h ../mu/mu_loose_octree.h ../mu/mu_four_heap.h ../mu/mu_vdb_tree.h \
+                   ../mu/mu_voxel_dag.h ../mu/mu_range_remap.h ../mu/mu_eytzinger.h ../mu/mu_bloom.h ../mu/mu_xor_filter.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_dod_phase3_5.c ../mu.c -lm -lpthread
 
 dod-test: test_dod_phase3_5

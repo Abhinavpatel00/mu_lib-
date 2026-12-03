@@ -7,9 +7,23 @@
  * including this header to redirect allocation, assertions, etc.
  */
 
+/* Legacy lowercase override names: map user-defined mu_* to MU_* before
+ * mu_macros.h defaults them, and keep alias macros when only MU_* is set. */
+#if defined(mu_malloc) && !defined(MU_MALLOC)
+#  define MU_MALLOC mu_malloc
+#endif
+#if defined(mu_calloc) && !defined(MU_CALLOC)
+#  define MU_CALLOC mu_calloc
+#endif
+#if defined(mu_realloc) && !defined(MU_REALLOC)
+#  define MU_REALLOC mu_realloc
+#endif
+#if defined(mu_free) && !defined(MU_FREE)
+#  define MU_FREE mu_free
+#endif
+
 #include "mu/mu_macros.h"
 
-/* Legacy lowercase override names, kept as aliases of the unified macros. */
 #ifndef mu_malloc
 #  define mu_malloc MU_MALLOC
 #endif

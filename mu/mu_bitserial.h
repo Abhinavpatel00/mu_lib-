@@ -44,8 +44,8 @@ MU_INLINE void mu_bit_writer_init(mu_bit_writer* w, void* buffer, uint64_t capac
     MU_ASSERT(w);
     w->data          = (uint8_t*)buffer;
     w->bit_pos       = 0;
-    w->capacity_bits = capacity_bytes * 8ull;
-    if (buffer && capacity_bytes > 0)
+    w->capacity_bits = (capacity_bytes > (UINT64_MAX >> 3)) ? UINT64_MAX : (capacity_bytes << 3);
+    if (buffer && capacity_bytes > 0 && capacity_bytes <= (uint64_t)SIZE_MAX)
         MU_MEMSET(buffer, 0, (size_t)capacity_bytes);
 }
 
@@ -54,7 +54,7 @@ MU_INLINE void mu_bit_reader_init(mu_bit_reader* r, const void* buffer, uint64_t
     MU_ASSERT(r);
     r->data          = (const uint8_t*)buffer;
     r->bit_pos       = 0;
-    r->capacity_bits = capacity_bytes * 8ull;
+    r->capacity_bits = (capacity_bytes > (UINT64_MAX >> 3)) ? UINT64_MAX : (capacity_bytes << 3);
 }
 
 MU_INLINE uint64_t mu_bit_writer_bits_used(const mu_bit_writer* w)
@@ -65,17 +65,20 @@ MU_INLINE uint64_t mu_bit_writer_bits_used(const mu_bit_writer* w)
 /* Whole bytes that are complete — the size you hand to send(). */
 MU_INLINE uint32_t mu_bit_writer_bytes_used(const mu_bit_writer* w)
 {
-    return (uint32_t)((w->bit_pos + 7ull) >> 3);
+    uint64_t bytes = (w->bit_pos >> 3) + (((w->bit_pos & 7ull) != 0ull) ? 1ull : 0ull);
+    return (bytes > UINT32_MAX) ? UINT32_MAX : (uint32_t)bytes;
 }
 
 MU_INLINE void mu_bit_writer_align_byte(mu_bit_writer* w)
 {
-    w->bit_pos = (w->bit_pos + 7ull) & ~7ull;
+    if ((w->bit_pos & 7ull) != 0ull && w->bit_pos <= UINT64_MAX - 7ull)
+        w->bit_pos = (w->bit_pos + 7ull) & ~7ull;
 }
 
 MU_INLINE void mu_bit_reader_align_byte(mu_bit_reader* r)
 {
-    r->bit_pos = (r->bit_pos + 7ull) & ~7ull;
+    if ((r->bit_pos & 7ull) != 0ull && r->bit_pos <= UINT64_MAX - 7ull)
+        r->bit_pos = (r->bit_pos + 7ull) & ~7ull;
 }
 
 /* ------------------------------------------------------------------ *
@@ -90,7 +93,7 @@ MU_INLINE bool mu_bit_write_bits(mu_bit_writer* w, uint64_t value, uint32_t bits
         return true;
     if (bits > 64u || !w->data)
         return false;
-    if (w->bit_pos + bits > w->capacity_bits)
+    if (w->bit_pos > w->capacity_bits || (uint64_t)bits > (w->capacity_bits - w->bit_pos))
         return false;
 
     uint64_t v = (bits == 64u) ? value : (value & (((uint64_t)1 << bits) - 1ull));
@@ -101,7 +104,7 @@ MU_INLINE bool mu_bit_write_bits(mu_bit_writer* w, uint64_t value, uint32_t bits
     {
         while (bits >= 8u)
         {
-            w->data[p >> 3] = (uint8_t)v;
+            w->data[(size_t)(p >> 3)] = (uint8_t)v;
             v >>= 8;
             p += 8;
             bits -= 8u;
@@ -115,8 +118,8 @@ MU_INLINE bool mu_bit_write_bits(mu_bit_writer* w, uint64_t value, uint32_t bits
 
     while (bits > 0u)
     {
-        uint32_t byte      = (uint32_t)(p >> 3);
-        uint32_t offset    = (uint32_t)(p & 7ull);
+        size_t   byte   = (size_t)(p >> 3);
+        uint32_t offset = (uint32_t)(p & 7ull);
         uint32_t take      = 8u - offset;
         if (take > bits)
             take = bits;
@@ -164,15 +167,12 @@ MU_INLINE bool mu_bit_write_delta(mu_bit_writer* w, uint32_t prev, uint32_t valu
     if (bits == 0u || bits > 64u)
         return false;
 
-    uint64_t delta;
-    if (value >= prev)
-        delta = (uint64_t)(value - prev);
-    else
-        delta = ((uint64_t)1 << (bits - 1u)) + (uint64_t)(prev - value);
+    uint64_t bias = UINT64_C(1) << (bits - 1u);
+    uint64_t diff = (value >= prev) ? (uint64_t)(value - prev) : (uint64_t)(prev - value);
+    if (diff >= bias)
+        return false; /* must fit strictly below bias in both directions */
 
-    if (bits < 64u && delta >= ((uint64_t)1 << bits))
-        return false; /* does not fit: caller under-estimated the range */
-
+    uint64_t delta = (value >= prev) ? diff : (bias + diff);
     return mu_bit_write_bits(w, delta, bits);
 }
 
@@ -190,7 +190,7 @@ MU_INLINE bool mu_bit_read_bits(mu_bit_reader* r, uint32_t bits, uint64_t* out)
     }
     if (bits > 64u || !r->data)
         return false;
-    if (r->bit_pos + bits > r->capacity_bits)
+    if (r->bit_pos > r->capacity_bits || (uint64_t)bits > (r->capacity_bits - r->bit_pos))
         return false;
 
     uint64_t result = 0;
@@ -202,7 +202,7 @@ MU_INLINE bool mu_bit_read_bits(mu_bit_reader* r, uint32_t bits, uint64_t* out)
     {
         while (bits >= 8u)
         {
-            result |= (uint64_t)r->data[p >> 3] << got;
+            result |= (uint64_t)r->data[(size_t)(p >> 3)] << got;
             got += 8u;
             p += 8;
             bits -= 8u;
@@ -217,7 +217,7 @@ MU_INLINE bool mu_bit_read_bits(mu_bit_reader* r, uint32_t bits, uint64_t* out)
 
     while (bits > 0u)
     {
-        uint32_t byte   = (uint32_t)(p >> 3);
+        size_t   byte   = (size_t)(p >> 3);
         uint32_t offset = (uint32_t)(p & 7ull);
         uint32_t take   = 8u - offset;
         if (take > bits)

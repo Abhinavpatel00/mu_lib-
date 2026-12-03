@@ -91,7 +91,7 @@ MU_INLINE void mu_xor8_destroy(mu_xor8_filter* f)
     if (!f)
         return;
     if (f->owned)
-        MU_FREE(f->fingerprints);
+        MU_CACHE_ALIGNED_FREE(f->fingerprints);
     MU_MEMSET(f, 0, sizeof(*f));
 }
 
@@ -104,22 +104,39 @@ MU_INLINE bool mu_xor8_build(mu_xor8_filter* f, const uint64_t* keys, uint32_t n
         return true;
     MU_ASSERT(keys != NULL);
 
-    uint64_t cap64 = (32ull + (123ull * (uint64_t)n) / 100ull);
-    uint32_t blen  = (uint32_t)(cap64 / 3ull);
-    if (blen == 0u)
-        blen = 1u;
-    uint32_t array_len = blen * 3u;
+    if (n > 0x55555555u)
+        return false;
 
-    uint8_t*  fp       = (uint8_t*)MU_CALLOC(array_len, sizeof(uint8_t));
-    uint64_t* t2hash   = (uint64_t*)MU_MALLOC((size_t)array_len * sizeof(uint64_t));
-    uint32_t* t2count  = (uint32_t*)MU_MALLOC((size_t)array_len * sizeof(uint32_t));
-    uint32_t* alone    = (uint32_t*)MU_MALLOC((size_t)array_len * sizeof(uint32_t));
-    uint64_t* rev_h    = (uint64_t*)MU_MALLOC((size_t)n * sizeof(uint64_t));
-    uint8_t*  rev_part = (uint8_t*)MU_MALLOC((size_t)n * sizeof(uint8_t));
+    uint64_t cap64 = (32ull + (123ull * (uint64_t)n) / 100ull);
+    uint64_t blen64 = cap64 / 3ull;
+    if (blen64 == 0ull)
+        blen64 = 1ull;
+    uint64_t array_len64 = blen64 * 3ull;
+    if (array_len64 > UINT32_MAX)
+        return false;
+    uint32_t blen      = (uint32_t)blen64;
+    uint32_t array_len = (uint32_t)array_len64;
+
+    size_t al_sz   = (size_t)array_len;
+    size_t n_sz    = (size_t)n;
+    size_t t2h_b   = al_sz * sizeof(uint64_t);
+    size_t t2c_b   = al_sz * sizeof(uint32_t);
+    size_t rev_h_b = n_sz * sizeof(uint64_t);
+    if ((t2h_b / sizeof(uint64_t) != al_sz) ||
+        (t2c_b / sizeof(uint32_t) != al_sz) ||
+        (rev_h_b / sizeof(uint64_t) != n_sz))
+        return false;
+
+    uint8_t*  fp       = (uint8_t*)MU_CACHE_ALIGNED_MALLOC(al_sz);
+    uint64_t* t2hash   = (uint64_t*)MU_MALLOC(t2h_b);
+    uint32_t* t2count  = (uint32_t*)MU_MALLOC(t2c_b);
+    uint32_t* alone    = (uint32_t*)MU_MALLOC(t2c_b);
+    uint64_t* rev_h    = (uint64_t*)MU_MALLOC(rev_h_b);
+    uint8_t*  rev_part = (uint8_t*)MU_MALLOC(n_sz);
 
     if (!fp || !t2hash || !t2count || !alone || !rev_h || !rev_part)
     {
-        MU_FREE(fp);
+        MU_CACHE_ALIGNED_FREE(fp);
         MU_FREE(t2hash);
         MU_FREE(t2count);
         MU_FREE(alone);
@@ -127,6 +144,7 @@ MU_INLINE bool mu_xor8_build(mu_xor8_filter* f, const uint64_t* keys, uint32_t n
         MU_FREE(rev_part);
         return false;
     }
+    MU_MEMSET(fp, 0, al_sz);
 
     uint64_t rng  = UINT64_C(0x726b2b9d438b9d4d);
     bool     done = false;

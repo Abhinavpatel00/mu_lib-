@@ -279,9 +279,6 @@ MU_INLINE bool mu_sparse_bitset_next_set(const mu_sparse_bitset* s, uint32_t* fr
     mu_rb_node* rb;
     MU_ASSERT(s != NULL && from != NULL);
 
-    if (*from == UINT32_MAX)
-        return false;
-
     offset = *from & MU_SPARSE_BITSET_OFFSET_MASK;
     rb = mu_rb_tree_search_sloppy((mu_rb_tree*)&s->tree, &offset,
                                   mu_sparse_bitset__search_compare);
@@ -305,10 +302,10 @@ MU_INLINE bool mu_sparse_bitset_next_set(const mu_sparse_bitset* s, uint32_t* fr
 }
 
 #define mu_sparse_bitset_foreach(s, bit)                                                \
-    for (uint32_t bit, _mu_from = 0;                                                    \
-         _mu_from != UINT32_MAX && mu_sparse_bitset_next_set((s), &_mu_from) &&         \
+    for (uint32_t bit = 0u, _mu_from = 0u, _mu_done = 0u;                               \
+         !_mu_done && mu_sparse_bitset_next_set((s), &_mu_from) &&                      \
          ((bit = _mu_from), true);                                                      \
-         _mu_from = (bit == UINT32_MAX) ? UINT32_MAX : bit + 1u)
+         (_mu_from == UINT32_MAX) ? (void)(_mu_done = 1u) : (void)(++_mu_from))
 
 MU_END_EXTERN_C
 
