@@ -3,40 +3,28 @@
 /*
     mu_task_scheduler.h
     ---------------------------------------------------------------------------
-    Standalone C99 single-header task scheduler.
+    Standalone C99 single-header work-stealing task scheduler.
 
-    Inspired by The Forge TaskScheduler concepts:
-    - Task groups / wait counters
-    - Priority queues
-    - Dependency-aware task submission
-    - Worker thread pool backend
-
-    Backend:
-    - Uses mu_thread_system.h for worker execution.
-
-    VISUAL MODEL
-
-      submit(task)
-          |
-          +--> pending list (if dependency not zero)
-          |          |
-          |          +-- promoted to ready when dependency hits zero
-          |
-          +--> ready queues: HIGH -> NORMAL -> LOW
-                                  |
-                                  v
-                        dispatched to thread pool
-                                  |
-                                  v
-                         task completes -> counter--
+    Architecture (Data-Oriented / Lock-Free):
+    - Fixed 64B cache-line-aligned slot pool with ABA-tagged lock-free stack
+      (0 heap allocations on submit/complete).
+    - Bounded lock-free Vyukov MPMC priority injector rings (HIGH/NORMAL/LOW)
+      for external submissions & dependency fan-outs.
+    - Per-worker 64B-padded Chase-Lev work-stealing deques (owner LIFO pop,
+      thief FIFO steal) running on persistent mu_thread_system workers.
+    - Intrusive O(1) waiter lists inside mu_sched_counter (zero global pending
+      list scan on dependency resolution).
+    - Zero-alloc stack-based parallel_for with coarse range decomposition and
+      worker assist on nested waits.
 
     Group/counter rule:
     - Counter increments when task is submitted with completion_counter.
     - Counter decrements when that task finishes.
     - Waiting on counter/group == waiting for all associated tasks.
-
     ---------------------------------------------------------------------------
 */
+
+#include "mu_macros.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,7 +38,19 @@
 extern "C" {
 #endif
 
-#include "mu_macros.h"
+#ifndef MU_SCHED_SLOT_CAPACITY
+#  define MU_SCHED_SLOT_CAPACITY 4096u
+#endif
+#ifndef MU_SCHED_DEQUE_CAPACITY
+#  define MU_SCHED_DEQUE_CAPACITY 512u
+#endif
+
+#define MU_SCHED_NIL 0xFFFFFFFFu
+
+MU_STATIC_ASSERT(MU_IS_POW2(MU_SCHED_SLOT_CAPACITY),
+                 "MU_SCHED_SLOT_CAPACITY must be a power of two");
+MU_STATIC_ASSERT(MU_IS_POW2(MU_SCHED_DEQUE_CAPACITY),
+                 "MU_SCHED_DEQUE_CAPACITY must be a power of two");
 
 /* ------------------------------------------------------------------------- */
 /* Wait counter / task group                                                  */
@@ -59,13 +59,17 @@ extern "C" {
 typedef struct mu_task_scheduler mu_task_scheduler;
 
 MU_INLINE bool mu_sched_assist(mu_task_scheduler* s);
+MU_INLINE bool mu_sched_wait_idle_timeout(mu_task_scheduler* s, uint32_t timeout_ms);
+MU_INLINE void mu_sched_wait_idle(mu_task_scheduler* s);
 
 typedef struct mu_sched_counter {
     mu_ts_atomic32_t value;
-    mu_ts_mutex mutex;
-    mu_ts_cond condition_zero;
-    mu_ts_atomic64_t owner;   /* scheduler this counter was first used with */
-    bool initialized;
+    mu_ts_mutex      mutex;
+    mu_ts_cond       condition_zero;
+    mu_ts_atomic64_t owner;     /* scheduler this counter was first used with */
+    uint32_t         wait_head; /* intrusive list of dependent slot indices   */
+    uint32_t         wait_tail;
+    bool             initialized;
 } mu_sched_counter;
 
 typedef mu_sched_counter mu_sched_group;
@@ -74,6 +78,8 @@ MU_INLINE bool mu_sched_counter_init(mu_sched_counter* c, uint32_t initial)
 {
     if (!c) return false;
     memset(c, 0, sizeof(*c));
+    c->wait_head = MU_SCHED_NIL;
+    c->wait_tail = MU_SCHED_NIL;
 
     if (!mu_ts_mutex_init(&c->mutex)) return false;
     if (!mu_ts_cond_init(&c->condition_zero)) {
@@ -91,6 +97,8 @@ MU_INLINE void mu_sched_counter_exit(mu_sched_counter* c)
     if (!c || !c->initialized) return;
     mu_ts_cond_exit(&c->condition_zero);
     mu_ts_mutex_exit(&c->mutex);
+    c->wait_head   = MU_SCHED_NIL;
+    c->wait_tail   = MU_SCHED_NIL;
     c->initialized = false;
 }
 
@@ -106,10 +114,6 @@ MU_INLINE void mu_sched_counter_add(mu_sched_counter* c, uint32_t delta)
     (void)mu_ts_atomic32_add_relaxed(&c->value, (int32_t)delta);
 }
 
-/*
-    Defined after the scheduler: publishing zero also promotes dependents, and
-    that needs the scheduler's own lock and ready queues.
-*/
 MU_INLINE void mu_sched_counter_sub(mu_sched_counter* c, uint32_t delta);
 MU_INLINE bool mu_sched__counter_sub_impl(mu_sched_counter* c, uint32_t delta, bool promote_dependents);
 
@@ -124,8 +128,7 @@ MU_INLINE void mu_sched__counter_bind(mu_sched_counter* c, mu_task_scheduler* s)
 
     uint64_t want = (uint64_t)(uintptr_t)s;
     uint64_t prev = mu_ts_atomic64_cas_relaxed(&c->owner, 0, want);
-
-    /* One counter belongs to one scheduler; waits from other workers can't assist it. */
+    (void)prev;
     MU_ASSERT(prev == 0 || prev == want);
 }
 
@@ -135,7 +138,6 @@ MU_INLINE mu_task_scheduler* mu_sched__counter_owner(mu_sched_counter* c)
     return (mu_task_scheduler*)(uintptr_t)mu_ts_atomic64_load_acquire(&c->owner);
 }
 
-/* Defined after the scheduler: workers assist instead of parking a thread. */
 MU_INLINE bool mu_sched_counter_wait_timeout(mu_sched_counter* c, uint32_t timeout_ms);
 
 MU_INLINE void mu_sched_counter_wait(mu_sched_counter* c)
@@ -151,43 +153,32 @@ MU_INLINE bool mu_sched_group_wait_timeout(mu_sched_group* g, uint32_t ms) { ret
 MU_INLINE uint32_t mu_sched_group_count(mu_sched_group* g) { return mu_sched_counter_get(g); }
 
 /* ------------------------------------------------------------------------- */
-/* Task scheduler                                                             */
+/* Task scheduler types                                                       */
 /* ------------------------------------------------------------------------- */
 
 typedef enum mu_sched_priority {
-    MU_SCHED_PRIORITY_HIGH = 0,
+    MU_SCHED_PRIORITY_HIGH   = 0,
     MU_SCHED_PRIORITY_NORMAL = 1,
-    MU_SCHED_PRIORITY_LOW = 2,
-    MU_SCHED_PRIORITY_COUNT = 3
+    MU_SCHED_PRIORITY_LOW    = 2,
+    MU_SCHED_PRIORITY_COUNT  = 3
 } mu_sched_priority;
 
 typedef void (*mu_sched_task_fn)(void* user, uint32_t worker_index);
 
 typedef struct mu_sched_task_desc {
-    mu_sched_task_fn fn;
-    void* user;
+    mu_sched_task_fn  fn;
+    void*             user;
     mu_sched_priority priority;
-
-    /* Optional: task can run only when this counter reaches zero. */
     mu_sched_counter* depends_on;
-
-    /* Optional: incremented on submit and decremented on completion. */
     mu_sched_counter* completion_counter;
 } mu_sched_task_desc;
 
 typedef struct mu_sched_init_desc {
-    uint64_t worker_count;
+    uint64_t    worker_count;
     const char* thread_name;
-    bool set_affinity_mask;
-    uint64_t affinity_mask[16];
-
-    /*
-       Dispatch limit controls max number of tasks concurrently handed to
-       mu_thread_system.
-
-       0 => default = max(1, worker_count * 2)
-    */
-    uint64_t dispatch_limit;
+    bool        set_affinity_mask;
+    uint64_t    affinity_mask[16];
+    uint64_t    dispatch_limit;
 } mu_sched_init_desc;
 
 static const mu_sched_init_desc MU_SCHED_INIT_DESC_DEFAULT = {
@@ -198,343 +189,450 @@ static const mu_sched_init_desc MU_SCHED_INIT_DESC_DEFAULT = {
     0,
 };
 
-/*
-    Slots, not nodes.
-
-    A task used to be a MU_MALLOC'd node that the worker running it freed: one
-    allocation on the submit path and one free on the completion path, both
-    under the lock, both on the critical path (B2: 10,000 tasks, 10,000
-    mallocs, 9,890 frees). The access pattern is not "allocate one, free one" --
-    it is "allocate N, free all N, repeat" -- so the allocator is replaced by
-    an index into a fixed table, and the task graph becomes a chain of uint32_t.
-
-    Capacity is peak concurrency, not tasks per frame: a completed task returns
-    its slot immediately, so a frame of 100,000 short tasks needs only as many
-    slots as can be in flight at once. Exhaustion is a returned false from
-    mu_sched_submit, the same shape as mu_deferred_free's push on overflow.
-
-    Note what is NOT here: a "recycle at drain" pass. B2 falsified the
-    assumption behind it -- inflight_count reaching zero does not mean every
-    node was freed, because the completion path decremented inflight before it
-    released the node. A free list makes the question go away: a slot is free
-    exactly when it is on the list.
-*/
-#ifndef MU_SCHED_SLOT_CAPACITY
-#  define MU_SCHED_SLOT_CAPACITY 4096u
-#endif
-
-#define MU_SCHED_NIL 0xFFFFFFFFu
-
-MU_STATIC_ASSERT(MU_IS_POW2(MU_SCHED_SLOT_CAPACITY),
-                 "MU_SCHED_SLOT_CAPACITY must be a power of two");
-
-typedef struct mu_sched_slot {
+typedef struct MU_ALIGN(MU_CACHE_LINE_SIZE) mu_sched_slot {
     mu_sched_task_desc desc;
-    mu_task_scheduler* scheduler;   /* same for every slot, set once at init */
-    uint32_t           next;        /* free-list link, or ready/pending link */
+    mu_task_scheduler* scheduler;
+    mu_atomic32_t      freelist_next; /* lock-free tagged freelist link */
+    uint32_t           wait_next;     /* protected by dep->mutex        */
 #if !defined(NDEBUG)
-    uint32_t           generation;  /* debug: catches a stale index           */
+    uint32_t           generation;
 #endif
 } mu_sched_slot;
 
+/* Chase-Lev lock-free work-stealing deque (owner bottom LIFO, thief top FIFO). */
+typedef struct MU_ALIGN(MU_CACHE_LINE_SIZE) mu_sched_deque {
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic64_t top;
+    uint8_t _pad_top[MU_CACHE_LINE_SIZE - sizeof(mu_atomic64_t)];
+
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic64_t bottom;
+    uint8_t _pad_bot[MU_CACHE_LINE_SIZE - sizeof(mu_atomic64_t)];
+
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic32_t ring[MU_SCHED_DEQUE_CAPACITY];
+} mu_sched_deque;
+
+typedef struct MU_ALIGN(MU_CACHE_LINE_SIZE) mu_sched_worker {
+    mu_sched_deque     deque;
+    mu_task_scheduler* sched;
+    uint32_t           worker_index;
+    uint32_t           steal_cursor;
+} mu_sched_worker;
+
+/* Vyukov bounded lock-free MPMC ring cell & queue. */
+typedef struct mu_sched_mpmc_cell {
+    mu_atomic64_t seq;
+    uint32_t      slot_idx;
+    uint32_t      _pad;
+} mu_sched_mpmc_cell;
+
+typedef struct MU_ALIGN(MU_CACHE_LINE_SIZE) mu_sched_mpmc {
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic64_t enqueue_pos;
+    uint8_t _pad_enq[MU_CACHE_LINE_SIZE - sizeof(mu_atomic64_t)];
+
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic64_t dequeue_pos;
+    uint8_t _pad_deq[MU_CACHE_LINE_SIZE - sizeof(mu_atomic64_t)];
+
+    mu_sched_mpmc_cell* cells;
+} mu_sched_mpmc;
+
 typedef struct mu_sched_pool {
-    mu_sched_slot* slots;       /* MU_CALLOC(MU_SCHED_SLOT_CAPACITY)            */
-    uint32_t       free_head;   /* MU_SCHED_NIL when exhausted                 */
-    uint32_t       live;        /* handed out, not yet returned                */
-    uint32_t       peak;        /* high-water mark, for the capacity argument  */
+    mu_sched_slot* slots;
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic64_t free_head; /* (tag << 32) | idx */
+    uint8_t _pad_free[MU_CACHE_LINE_SIZE - sizeof(mu_atomic64_t)];
 } mu_sched_pool;
 
 struct mu_task_scheduler {
-    mu_ts_handle thread_system;
+    mu_ts_handle     thread_system;
+    uint64_t         worker_count;
+    uint64_t         dispatch_limit;
 
-    mu_ts_mutex mutex;
-    mu_ts_cond condition_idle;
+    mu_sched_pool    pool;
+    mu_sched_mpmc    injector[MU_SCHED_PRIORITY_COUNT];
+    mu_sched_worker* workers;
 
-    uint32_t ready_head[MU_SCHED_PRIORITY_COUNT];
-    uint32_t ready_tail[MU_SCHED_PRIORITY_COUNT];
-    uint32_t pending_head;
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic64_t inflight_count;
+    mu_atomic32_t    idle_waiters;
+    mu_ts_mutex      idle_mutex;
+    mu_ts_cond       idle_cond;
 
-    mu_sched_pool pool;
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic32_t worker_sleepers;
+    mu_atomic32_t    shutting_down;
+    mu_ts_mutex      wake_mutex;
+    mu_ts_cond       wake_cond;
 
-    uint64_t inflight_count;  /* pending + ready + active */
-    uint64_t active_count;    /* submitted to thread system, not completed */
-    uint64_t dispatch_limit;
-    uint64_t worker_count;
+    MU_ALIGN(MU_CACHE_LINE_SIZE) mu_atomic32_t pfor_waiters;
+    mu_ts_mutex      pfor_mutex;
+    mu_ts_cond       pfor_cond;
 };
 
-/* Caller holds s->mutex (the free list is shared state). */
-MU_INLINE uint32_t mu_sched__slot_alloc(mu_task_scheduler* s)
-{
-    mu_sched_pool* p = &s->pool;
-
-    uint32_t i = p->free_head;
-    if (i == MU_SCHED_NIL)
-        return MU_SCHED_NIL;
-
-    p->free_head = p->slots[i].next;
-    p->live += 1;
-    if (p->live > p->peak)
-        p->peak = p->live;
-
-#if !defined(NDEBUG)
-    {
-        /* [M2]: a recycled slot must look wrong, not look like somebody's
-           live task data. Keep the generation so a stale index is obvious. */
-        uint32_t generation = p->slots[i].generation + 1u;
-        memset(&p->slots[i].desc, 0xCD, sizeof(p->slots[i].desc));
-        p->slots[i].generation = generation;
-    }
-#endif
-
-    p->slots[i].next = MU_SCHED_NIL;
-    return i;
-}
-
-MU_INLINE void mu_sched__slot_free(mu_task_scheduler* s, uint32_t i)
-{
-    mu_sched_pool* p = &s->pool;
-
-    MU_ASSERT(i < MU_SCHED_SLOT_CAPACITY);
-    MU_ASSERT(p->live > 0);
-
-    p->slots[i].next = p->free_head;
-    p->free_head      = i;
-    p->live          -= 1;
-}
-
-MU_INLINE bool mu_sched_wait_idle_timeout(mu_task_scheduler* s, uint32_t timeout_ms);
-MU_INLINE void mu_sched_wait_idle(mu_task_scheduler* s);
+/* ------------------------------------------------------------------------- */
+/* Internal helpers                                                          */
+/* ------------------------------------------------------------------------- */
 
 MU_INLINE mu_sched_priority mu_sched__clamp_priority(mu_sched_priority p)
 {
-    if ((int)p < 0 || (int)p >= (int)MU_SCHED_PRIORITY_COUNT) return MU_SCHED_PRIORITY_NORMAL;
+    if ((int)p < 0 || (int)p >= (int)MU_SCHED_PRIORITY_COUNT)
+        return MU_SCHED_PRIORITY_NORMAL;
     return p;
 }
 
-MU_INLINE mu_sched_slot* mu_sched__slot(mu_task_scheduler* s, uint32_t i)
+MU_INLINE uint64_t mu_sched__pack_tag(uint32_t tag, uint32_t idx)
 {
-    MU_ASSERT(i < MU_SCHED_SLOT_CAPACITY);
-    return &s->pool.slots[i];
+    return ((uint64_t)tag << 32) | (uint64_t)idx;
 }
 
-MU_INLINE void mu_sched__ready_push(mu_task_scheduler* s, uint32_t i)
+MU_INLINE uint32_t mu_sched__slot_alloc(mu_task_scheduler* s)
 {
-    mu_sched_priority p = mu_sched__clamp_priority(mu_sched__slot(s, i)->desc.priority);
-    mu_sched__slot(s, i)->next = MU_SCHED_NIL;
+    mu_sched_pool* p = &s->pool;
+    uint64_t old_val = mu_atomic64_load_acquire(&p->free_head);
 
-    if (s->ready_head[p] == MU_SCHED_NIL) {
-        s->ready_head[p] = i;
-        s->ready_tail[p] = i;
-    } else {
-        mu_sched__slot(s, s->ready_tail[p])->next = i;
-        s->ready_tail[p] = i;
+    for (;;) {
+        uint32_t idx = (uint32_t)(old_val & 0xFFFFFFFFu);
+        if (idx == MU_SCHED_NIL)
+            return MU_SCHED_NIL;
+
+        uint32_t tag  = (uint32_t)(old_val >> 32);
+        uint32_t next = mu_atomic32_load_relaxed(&p->slots[idx].freelist_next);
+        uint64_t desired = mu_sched__pack_tag(tag + 1u, next);
+
+        if (mu_atomic64_compare_exchange(&p->free_head, &old_val, desired)) {
+#if !defined(NDEBUG)
+            uint32_t generation = p->slots[idx].generation + 1u;
+            memset(&p->slots[idx].desc, 0xCD, sizeof(p->slots[idx].desc));
+            p->slots[idx].generation = generation;
+#endif
+            p->slots[idx].wait_next = MU_SCHED_NIL;
+            return idx;
+        }
     }
 }
 
-MU_INLINE uint32_t mu_sched__ready_pop(mu_task_scheduler* s)
+MU_INLINE void mu_sched__slot_free(mu_task_scheduler* s, uint32_t idx)
+{
+    mu_sched_pool* p = &s->pool;
+    MU_ASSERT(idx < MU_SCHED_SLOT_CAPACITY);
+
+    uint64_t old_val = mu_atomic64_load_relaxed(&p->free_head);
+    for (;;) {
+        uint32_t head = (uint32_t)(old_val & 0xFFFFFFFFu);
+        uint32_t tag  = (uint32_t)(old_val >> 32);
+
+        mu_atomic32_store_relaxed(&p->slots[idx].freelist_next, head);
+        uint64_t desired = mu_sched__pack_tag(tag + 1u, idx);
+        if (mu_atomic64_compare_exchange(&p->free_head, &old_val, desired))
+            return;
+    }
+}
+
+/* Chase-Lev deque push/pop (owner worker only) & steal (any thread). */
+MU_INLINE bool mu_sched__deque_push(mu_sched_deque* d, uint32_t slot_idx)
+{
+    int64_t b = (int64_t)mu_atomic64_load_relaxed(&d->bottom);
+    int64_t t = (int64_t)mu_atomic64_load_acquire(&d->top);
+    if (b - t >= (int64_t)MU_SCHED_DEQUE_CAPACITY)
+        return false;
+
+    mu_atomic32_store_relaxed(&d->ring[(uint64_t)b & (MU_SCHED_DEQUE_CAPACITY - 1u)], slot_idx);
+    mu_atomic64_store_release(&d->bottom, (uint64_t)(b + 1));
+    return true;
+}
+
+MU_INLINE bool mu_sched__deque_pop(mu_sched_deque* d, uint32_t* out_slot)
+{
+    int64_t b = (int64_t)mu_atomic64_load_relaxed(&d->bottom) - 1;
+    mu_atomic64_store_relaxed(&d->bottom, (uint64_t)b);
+    mu_atomic_fence_seq_cst();
+
+    int64_t t = (int64_t)mu_atomic64_load_relaxed(&d->top);
+    if (t <= b) {
+        uint32_t item = mu_atomic32_load_relaxed(
+            &d->ring[(uint64_t)b & (MU_SCHED_DEQUE_CAPACITY - 1u)]);
+        if (t == b) {
+            uint64_t expected = (uint64_t)t;
+            bool won = mu_atomic64_compare_exchange(&d->top, &expected, (uint64_t)(t + 1));
+            mu_atomic64_store_relaxed(&d->bottom, (uint64_t)(b + 1));
+            if (!won)
+                return false;
+        }
+        *out_slot = item;
+        return true;
+    } else {
+        mu_atomic64_store_relaxed(&d->bottom, (uint64_t)(b + 1));
+        return false;
+    }
+}
+
+MU_INLINE bool mu_sched__deque_steal(mu_sched_deque* d, uint32_t* out_slot)
+{
+    for (;;) {
+        uint64_t t_u = mu_atomic64_load_acquire(&d->top);
+        mu_atomic_fence_seq_cst();
+        uint64_t b_u = mu_atomic64_load_acquire(&d->bottom);
+        int64_t  t   = (int64_t)t_u;
+        int64_t  b   = (int64_t)b_u;
+        if (t >= b)
+            return false;
+
+        uint32_t item = mu_atomic32_load_relaxed(
+            &d->ring[t_u & (MU_SCHED_DEQUE_CAPACITY - 1u)]);
+        uint64_t expected = t_u;
+        if (mu_atomic64_compare_exchange(&d->top, &expected, t_u + 1u)) {
+            *out_slot = item;
+            return true;
+        }
+        mu_cpu_relax();
+    }
+}
+
+/* Vyukov lock-free bounded MPMC enqueue/dequeue. */
+MU_INLINE bool mu_sched__mpmc_init(mu_sched_mpmc* q)
+{
+    q->cells = (mu_sched_mpmc_cell*)MU_CACHE_ALIGNED_MALLOC(
+        (size_t)MU_SCHED_SLOT_CAPACITY * sizeof(mu_sched_mpmc_cell));
+    if (!q->cells)
+        return false;
+
+    for (uint32_t i = 0; i < MU_SCHED_SLOT_CAPACITY; ++i) {
+        mu_atomic64_init(&q->cells[i].seq, (uint64_t)i);
+        q->cells[i].slot_idx = 0;
+        q->cells[i]._pad     = 0;
+    }
+    mu_atomic64_init(&q->enqueue_pos, 0u);
+    mu_atomic64_init(&q->dequeue_pos, 0u);
+    return true;
+}
+
+MU_INLINE void mu_sched__mpmc_destroy(mu_sched_mpmc* q)
+{
+    if (q->cells) {
+        MU_CACHE_ALIGNED_FREE(q->cells);
+        q->cells = NULL;
+    }
+}
+
+MU_INLINE void mu_sched__mpmc_push(mu_sched_mpmc* q, uint32_t slot_idx)
+{
+    const uint64_t mask = (uint64_t)(MU_SCHED_SLOT_CAPACITY - 1u);
+    uint64_t pos = mu_atomic64_load_relaxed(&q->enqueue_pos);
+
+    for (;;) {
+        mu_sched_mpmc_cell* c   = &q->cells[pos & mask];
+        uint64_t            seq = mu_atomic64_load_acquire(&c->seq);
+        int64_t             dif = (int64_t)seq - (int64_t)pos;
+        if (dif == 0) {
+            if (mu_atomic64_compare_exchange(&q->enqueue_pos, &pos, pos + 1u)) {
+                c->slot_idx = slot_idx;
+                mu_atomic64_store_release(&c->seq, pos + 1u);
+                return;
+            }
+        } else if (dif < 0) {
+            /* Producer holds an allocated slot so queue cannot stay permanently full. */
+            mu_cpu_relax();
+            pos = mu_atomic64_load_relaxed(&q->enqueue_pos);
+        } else {
+            pos = mu_atomic64_load_relaxed(&q->enqueue_pos);
+        }
+    }
+}
+
+MU_INLINE bool mu_sched__mpmc_pop(mu_sched_mpmc* q, uint32_t* out_slot)
+{
+    const uint64_t mask = (uint64_t)(MU_SCHED_SLOT_CAPACITY - 1u);
+    uint64_t pos = mu_atomic64_load_relaxed(&q->dequeue_pos);
+
+    for (;;) {
+        mu_sched_mpmc_cell* c   = &q->cells[pos & mask];
+        uint64_t            seq = mu_atomic64_load_acquire(&c->seq);
+        int64_t             dif = (int64_t)seq - (int64_t)(pos + 1u);
+        if (dif == 0) {
+            if (mu_atomic64_compare_exchange(&q->dequeue_pos, &pos, pos + 1u)) {
+                *out_slot = c->slot_idx;
+                mu_atomic64_store_release(&c->seq, pos + (uint64_t)MU_SCHED_SLOT_CAPACITY);
+                return true;
+            }
+        } else if (dif < 0) {
+            return false;
+        } else {
+            pos = mu_atomic64_load_relaxed(&q->dequeue_pos);
+        }
+    }
+}
+
+MU_INLINE bool mu_sched__has_work(const mu_task_scheduler* s)
 {
     for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p) {
-        uint32_t i = s->ready_head[p];
-        if (i == MU_SCHED_NIL) continue;
-
-        s->ready_head[p] = mu_sched__slot(s, i)->next;
-        if (s->ready_head[p] == MU_SCHED_NIL) s->ready_tail[p] = MU_SCHED_NIL;
-        mu_sched__slot(s, i)->next = MU_SCHED_NIL;
-        return i;
+        if (mu_atomic64_load_acquire(&s->injector[p].enqueue_pos) !=
+            mu_atomic64_load_acquire(&s->injector[p].dequeue_pos))
+            return true;
     }
-    return MU_SCHED_NIL;
+    for (uint64_t w = 0; w < s->worker_count; ++w) {
+        int64_t t = (int64_t)mu_atomic64_load_acquire(&s->workers[w].deque.top);
+        int64_t b = (int64_t)mu_atomic64_load_acquire(&s->workers[w].deque.bottom);
+        if (b > t)
+            return true;
+    }
+    return false;
 }
 
-MU_INLINE void mu_sched__pending_push(mu_task_scheduler* s, uint32_t i)
+MU_INLINE void mu_sched__wake_workers(mu_task_scheduler* s, uint32_t count)
 {
-    mu_sched__slot(s, i)->next = s->pending_head;
-    s->pending_head = i;
-}
-
-MU_INLINE void mu_sched__append_submit_list(mu_task_scheduler* s, uint32_t* head, uint32_t* tail, uint32_t i)
-{
-    mu_sched__slot(s, i)->next = MU_SCHED_NIL;
-
-    if (*head == MU_SCHED_NIL) {
-        *head = i;
-        *tail = i;
-    } else {
-        mu_sched__slot(s, *tail)->next = i;
-        *tail = i;
+    mu_atomic_fence_seq_cst();
+    if (MU_UNLIKELY(mu_atomic32_load_acquire(&s->worker_sleepers) > 0u)) {
+        mu_ts_mutex_lock(&s->wake_mutex);
+        if (count > 1u)
+            mu_ts_cond_wake_all(&s->wake_cond);
+        else
+            mu_ts_cond_wake_one(&s->wake_cond);
+        mu_ts_mutex_unlock(&s->wake_mutex);
     }
 }
 
-MU_INLINE void mu_sched__promote_pending_locked(mu_task_scheduler* s)
+MU_INLINE bool mu_sched__pop_work(mu_task_scheduler* s, uint32_t self_idx, uint32_t* out_slot)
 {
-    uint32_t prev = MU_SCHED_NIL;
-    uint32_t it = s->pending_head;
+    /* 1. High-priority external work preempts normal local queues. */
+    if (mu_sched__mpmc_pop(&s->injector[MU_SCHED_PRIORITY_HIGH], out_slot))
+        return true;
 
-    while (it != MU_SCHED_NIL) {
-        uint32_t next = mu_sched__slot(s, it)->next;
+    /* 2. Owner's own LIFO deque keeps parent/child data cache-hot. */
+    if (self_idx < (uint32_t)s->worker_count) {
+        if (mu_sched__deque_pop(&s->workers[self_idx].deque, out_slot))
+            return true;
+    }
 
-        mu_sched_counter* dep = mu_sched__slot(s, it)->desc.depends_on;
-        bool ready = (dep == NULL) || mu_sched_counter_is_zero(dep);
+    /* 3. Normal & Low global injectors. */
+    if (mu_sched__mpmc_pop(&s->injector[MU_SCHED_PRIORITY_NORMAL], out_slot))
+        return true;
+    if (mu_sched__mpmc_pop(&s->injector[MU_SCHED_PRIORITY_LOW], out_slot))
+        return true;
 
-        if (ready) {
-            if (prev != MU_SCHED_NIL) mu_sched__slot(s, prev)->next = next;
-            else s->pending_head = next;
-
-            mu_sched__slot(s, it)->next = MU_SCHED_NIL;
-            mu_sched__ready_push(s, it);
-        } else {
-            prev = it;
+    /* 4. Steal FIFO from sibling workers. */
+    uint32_t wc = (uint32_t)s->worker_count;
+    if (wc > 1u || (wc == 1u && self_idx >= wc)) {
+        uint32_t start = (self_idx < wc)
+                         ? (++s->workers[self_idx].steal_cursor % wc)
+                         : 0u;
+        for (uint32_t k = 0; k < wc; ++k) {
+            uint32_t victim = (start + k) % wc;
+            if (victim == self_idx)
+                continue;
+            if (mu_sched__deque_steal(&s->workers[victim].deque, out_slot))
+                return true;
         }
+    }
 
+    return false;
+}
+
+MU_INLINE void mu_sched__run_slot(mu_task_scheduler* s, uint32_t idx, uint32_t worker_index)
+{
+    mu_sched_slot*    slot = &s->pool.slots[idx];
+    mu_sched_task_fn  fn   = slot->desc.fn;
+    void*             user = slot->desc.user;
+    mu_sched_counter* cc   = slot->desc.completion_counter;
+
+    if (fn)
+        fn(user, worker_index);
+
+    /* Free the slot BEFORE decrementing counters/inflight so inflight == 0
+       means every slot has already returned to the free pool. */
+    mu_sched__slot_free(s, idx);
+
+    if (cc)
+        (void)mu_sched__counter_sub_impl(cc, 1u, true);
+
+    uint64_t prev_inf = mu_atomic64_fetch_add(&s->inflight_count, (uint64_t)-1);
+    if (MU_UNLIKELY(prev_inf == 1u)) {
+        mu_atomic_fence_seq_cst();
+        if (MU_UNLIKELY(mu_atomic32_load_acquire(&s->idle_waiters) > 0u)) {
+            mu_ts_mutex_lock(&s->idle_mutex);
+            mu_ts_cond_wake_all(&s->idle_cond);
+            mu_ts_mutex_unlock(&s->idle_mutex);
+        }
+    }
+}
+
+MU_INLINE void mu_sched__enqueue_single(mu_task_scheduler* s,
+                                        uint32_t idx,
+                                        mu_sched_priority prio,
+                                        bool allow_wake)
+{
+    if (MU_UNLIKELY(s->worker_count == 0)) {
+        mu_sched__mpmc_push(&s->injector[prio], idx);
+        return;
+    }
+
+    uint64_t wid = mu_ts__worker_id(s->thread_system);
+    if (wid != 0 && prio != MU_SCHED_PRIORITY_HIGH) {
+        mu_sched_worker* w = &s->workers[wid - 1u];
+        if (mu_sched__deque_push(&w->deque, idx)) {
+            int64_t depth = (int64_t)mu_atomic64_load_relaxed(&w->deque.bottom) -
+                            (int64_t)mu_atomic64_load_relaxed(&w->deque.top);
+            /* Only wake siblings when this worker already holds more than one local item,
+               keeping serial dependency chains zero-syscall on a single worker. */
+            if (allow_wake && depth > 1)
+                mu_sched__wake_workers(s, 1u);
+            return;
+        }
+    }
+
+    mu_sched__mpmc_push(&s->injector[prio], idx);
+    if (allow_wake)
+        mu_sched__wake_workers(s, 1u);
+}
+
+MU_INLINE void mu_sched__dummy_drain(mu_task_scheduler* s)
+{
+    for (;;) {
+        uint32_t idx = MU_SCHED_NIL;
+        if (!mu_sched__mpmc_pop(&s->injector[MU_SCHED_PRIORITY_HIGH], &idx) &&
+            !mu_sched__mpmc_pop(&s->injector[MU_SCHED_PRIORITY_NORMAL], &idx) &&
+            !mu_sched__mpmc_pop(&s->injector[MU_SCHED_PRIORITY_LOW], &idx))
+            break;
+        mu_sched__run_slot(s, idx, UINT32_MAX);
+    }
+}
+
+MU_INLINE void mu_sched__enqueue_list(mu_task_scheduler* s, uint32_t head)
+{
+    if (head == MU_SCHED_NIL)
+        return;
+
+    if (MU_UNLIKELY(s->worker_count == 0)) {
+        uint32_t it = head;
+        while (it != MU_SCHED_NIL) {
+            uint32_t next = s->pool.slots[it].wait_next;
+            s->pool.slots[it].wait_next = MU_SCHED_NIL;
+            mu_sched__mpmc_push(&s->injector[s->pool.slots[it].desc.priority], it);
+            it = next;
+        }
+        mu_sched__dummy_drain(s);
+        return;
+    }
+
+    uint64_t wid = mu_ts__worker_id(s->thread_system);
+    uint32_t next_of_head = s->pool.slots[head].wait_next;
+
+    /* Fast serial handoff: single dependent woken inside a worker stays local. */
+    if (wid != 0 && next_of_head == MU_SCHED_NIL) {
+        mu_sched__enqueue_single(s, head, s->pool.slots[head].desc.priority, true);
+        return;
+    }
+
+    uint32_t count = 0u;
+    uint32_t it = head;
+    while (it != MU_SCHED_NIL) {
+        uint32_t next = s->pool.slots[it].wait_next;
+        s->pool.slots[it].wait_next = MU_SCHED_NIL;
+        mu_sched__mpmc_push(&s->injector[s->pool.slots[it].desc.priority], it);
+        ++count;
         it = next;
     }
+    mu_sched__wake_workers(s, count);
 }
 
-MU_INLINE void mu_sched__collect_dispatch_locked(mu_task_scheduler* s, uint32_t* submit_head, uint32_t* submit_tail)
-{
-    while (s->active_count < s->dispatch_limit) {
-        uint32_t i = mu_sched__ready_pop(s);
-        if (i == MU_SCHED_NIL) break;
+/* ------------------------------------------------------------------------- */
+/* Counter completion (O(1) per dependent waiter promotion)                   */
+/* ------------------------------------------------------------------------- */
 
-        s->active_count += 1;
-        mu_sched__append_submit_list(s, submit_head, submit_tail, i);
-    }
-}
-
-MU_INLINE void mu_sched__task_thunk(void* user, uint64_t thread_id);
-
-/*
-    Hand a ready chain to the thread system. Caller holds no lock.
-
-    `next` is read *before* the slot is queued: once it is queued another
-    worker may run it and return the slot to the free list, at which point
-    some other submit may write `next` again. Reading it first is the whole
-    correctness argument for reusing the field as a chain link and as a
-    free-list link.
-*/
-MU_INLINE void mu_sched__dispatch_flush(mu_task_scheduler* s, uint32_t head)
-{
-    while (head != MU_SCHED_NIL) {
-        mu_sched_slot* slot = mu_sched__slot(s, head);
-        uint32_t next = slot->next;
-
-        slot->next = MU_SCHED_NIL;
-        mu_ts_add_task(s->thread_system, mu_sched__task_thunk, slot);
-
-        head = next;
-    }
-}
-
-MU_INLINE void mu_sched__task_thunk(void* user, uint64_t thread_id)
-{
-    mu_sched_slot* slot = (mu_sched_slot*)user;
-    mu_task_scheduler* s = slot->scheduler;
-    uint32_t idx = (uint32_t)(slot - s->pool.slots);
-
-    uint32_t worker_index = (thread_id == UINT64_MAX) ? UINT32_MAX : (uint32_t)(thread_id - 1);
-    slot->desc.fn(slot->desc.user, worker_index);
-
-    /*
-        Publish the decrement without promoting: the promotion pass runs a few
-        lines below, under the lock this task has to take anyway. Letting the
-        counter promote from in here too would take the scheduler lock twice
-        per completion, doubling the wait behind a submitter that is scanning
-        the pending list.
-    */
-    bool released = false;
-    if (slot->desc.completion_counter) {
-        released = mu_sched__counter_sub_impl(slot->desc.completion_counter, 1, false);
-    }
-
-    uint32_t submit_head = MU_SCHED_NIL;
-    uint32_t submit_tail = MU_SCHED_NIL;
-
-    mu_ts_mutex_lock(&s->mutex);
-
-    MU_ASSERT(s->active_count > 0);
-    MU_ASSERT(s->inflight_count > 0);
-
-    s->active_count -= 1;
-
-    /*
-        Only a zero-crossing can make a pending task runnable, so a completion
-        that merely decrements costs no scan. That is the difference between
-        one pending-list walk per zero-crossing and one per task -- the O(P^2)
-        shape measured as B5/B5W.
-    */
-    if (released) {
-        mu_sched__promote_pending_locked(s);
-    }
-    mu_sched__collect_dispatch_locked(s, &submit_head, &submit_tail);
-
-    /*
-        Release the slot *before* decrementing inflight, so "inflight == 0"
-        means "no live slot" and not just "no reachable task". B2 is what
-        showed the difference: the old code published drain while still
-        holding the node it was about to free.
-    */
-    mu_sched__slot_free(s, idx);
-    s->inflight_count -= 1;
-
-    if (s->inflight_count == 0) {
-        mu_ts_cond_wake_all(&s->condition_idle);
-    }
-
-    mu_ts_mutex_unlock(&s->mutex);
-
-    mu_sched__dispatch_flush(s, submit_head);
-}
-
-/*
-    Called with the counter's mutex held, right after zero is published, so the
-    counter itself is still only touched inside its own lock (that is what lets
-    a waiter observe zero, take the mutex once as a fence, and destroy it).
-
-    Promotion happens here because zero is the event that makes dependents
-    runnable, and it can be produced by threads that never run a task: an IO
-    callback, a streaming thread, the frame's main thread. Leaving promotion to
-    "the next task that happens to finish" stranded those tasks until unrelated
-    work arrived -- and mu_sched_wait_idle() does not promote either, so
-    wait_idle/exit slept forever on work that was already runnable (H18, B6).
-
-    The collected nodes are returned rather than enqueued here: mu_ts_add_task
-    may run work inline on a worker (H5 backpressure path), and that work may
-    decrement this very counter again.
-*/
-MU_INLINE uint32_t mu_sched__counter_publish_zero_locked(mu_sched_counter* c,
-                                                        mu_task_scheduler** owner_out)
-{
-    *owner_out = NULL;
-
-    mu_task_scheduler* s = mu_sched__counter_owner(c);
-    if (!s) return MU_SCHED_NIL; /* standalone counter: nothing to promote */
-
-    uint32_t head = MU_SCHED_NIL;
-    uint32_t tail = MU_SCHED_NIL;
-
-    mu_ts_mutex_lock(&s->mutex);
-    mu_sched__promote_pending_locked(s);
-    mu_sched__collect_dispatch_locked(s, &head, &tail);
-    mu_ts_mutex_unlock(&s->mutex);
-
-    *owner_out = s;
-    return head;
-}
-
-/*
-    The whole decrementing path.
-
-    Zero must be published while holding the counter's mutex. That makes the
-    wake-up the last use of the counter: a waiter that observes zero can lock
-    and unlock once as a fence and then safely destroy it (what makes
-    stack-local groups and parallel-for counters valid).
-
-    promote_dependents is false where the caller already holds -- or is about
-    to take -- the scheduler lock for a promotion pass of its own, and where the
-    scheduler is being torn down and moving nodes out of the pending list would
-    invalidate the caller's iteration.
-
-    Returns true when this call published zero.
-*/
 MU_INLINE bool mu_sched__counter_sub_impl(mu_sched_counter* c, uint32_t delta, bool promote_dependents)
 {
     if (!c || !c->initialized || delta == 0) return false;
@@ -546,31 +644,25 @@ MU_INLINE bool mu_sched__counter_sub_impl(mu_sched_counter* c, uint32_t delta, b
 
         if (now == 0) {
             mu_ts_mutex_lock(&c->mutex);
-            if (mu_ts_atomic32_load_relaxed(&c->value) != old) {
+            if (mu_ts_atomic32_cas_relaxed(&c->value, old, 0u) != old) {
                 mu_ts_mutex_unlock(&c->mutex);
                 continue;
             }
 
-            mu_ts_atomic32_store_relaxed(&c->value, 0);
-            mu_ts_cond_wake_all(&c->condition_zero);
-
-            if (!promote_dependents) {
-                mu_ts_mutex_unlock(&c->mutex);
-                return true;
+            uint32_t wake_head = MU_SCHED_NIL;
+            mu_task_scheduler* owner = NULL;
+            if (promote_dependents) {
+                wake_head    = c->wait_head;
+                c->wait_head = MU_SCHED_NIL;
+                c->wait_tail = MU_SCHED_NIL;
+                owner        = mu_sched__counter_owner(c);
             }
 
-            mu_task_scheduler* owner = NULL;
-            uint32_t head = mu_sched__counter_publish_zero_locked(c, &owner);
-
+            mu_ts_cond_wake_all(&c->condition_zero);
             mu_ts_mutex_unlock(&c->mutex);
 
-            /*
-                Enqueue after dropping the counter lock: mu_ts_add_task can run
-                work inline on a worker (H5 backpressure), and that work may
-                decrement this very counter again.
-            */
-            if (head != MU_SCHED_NIL)
-                mu_sched__dispatch_flush(owner, head);
+            if (wake_head != MU_SCHED_NIL && owner)
+                mu_sched__enqueue_list(owner, wake_head);
 
             return true;
         }
@@ -585,64 +677,147 @@ MU_INLINE void mu_sched_counter_sub(mu_sched_counter* c, uint32_t delta)
     (void)mu_sched__counter_sub_impl(c, delta, true);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Worker loop & Assist                                                      */
+/* ------------------------------------------------------------------------- */
+
+MU_INLINE bool mu_sched__step_worker(mu_task_scheduler* s, uint32_t self_idx, uint32_t exec_worker_id)
+{
+    uint32_t idx;
+    if (!mu_sched__pop_work(s, self_idx, &idx))
+        return false;
+    mu_sched__run_slot(s, idx, exec_worker_id);
+    return true;
+}
+
+MU_INLINE void mu_sched__worker_loop(void* user, uint64_t thread_id)
+{
+    mu_task_scheduler* s  = (mu_task_scheduler*)user;
+    uint32_t           wi = (thread_id != 0 && thread_id <= s->worker_count)
+                          ? (uint32_t)(thread_id - 1u)
+                          : 0u;
+
+    for (;;) {
+        if (mu_sched__step_worker(s, wi, wi))
+            continue;
+
+        if (mu_atomic32_load_acquire(&s->shutting_down) != 0u)
+            break;
+
+        bool found = false;
+        for (uint32_t spin = 0; spin < 64u; ++spin) {
+            mu_cpu_relax();
+            if (mu_sched__step_worker(s, wi, wi)) {
+                found = true;
+                break;
+            }
+            if (mu_atomic32_load_acquire(&s->shutting_down) != 0u)
+                return;
+        }
+        if (found)
+            continue;
+
+        mu_ts_mutex_lock(&s->wake_mutex);
+        (void)mu_atomic32_fetch_add(&s->worker_sleepers, 1u);
+        mu_atomic_fence_seq_cst();
+
+        if (mu_atomic32_load_acquire(&s->shutting_down) != 0u) {
+            (void)mu_atomic32_fetch_add(&s->worker_sleepers, (uint32_t)-1);
+            mu_ts_mutex_unlock(&s->wake_mutex);
+            break;
+        }
+
+        if (mu_sched__has_work(s)) {
+            (void)mu_atomic32_fetch_add(&s->worker_sleepers, (uint32_t)-1);
+            mu_ts_mutex_unlock(&s->wake_mutex);
+            continue;
+        }
+
+        (void)mu_ts_cond_wait(&s->wake_cond, &s->wake_mutex, UINT32_MAX);
+        (void)mu_atomic32_fetch_add(&s->worker_sleepers, (uint32_t)-1);
+        mu_ts_mutex_unlock(&s->wake_mutex);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Lifecycle & Submission                                                    */
+/* ------------------------------------------------------------------------- */
+
 MU_INLINE bool mu_sched_init(mu_task_scheduler** out_sched, const mu_sched_init_desc* in_desc)
 {
     if (!out_sched) return false;
     *out_sched = NULL;
 
-    mu_sched_init_desc local_desc = MU_SCHED_INIT_DESC_DEFAULT;
-    const mu_sched_init_desc* desc = in_desc ? in_desc : &local_desc;
+    mu_sched_init_desc        local_desc = MU_SCHED_INIT_DESC_DEFAULT;
+    const mu_sched_init_desc* desc       = in_desc ? in_desc : &local_desc;
 
-    mu_task_scheduler* s = (mu_task_scheduler*)MU_MALLOC(sizeof(mu_task_scheduler));
+    mu_task_scheduler* s = (mu_task_scheduler*)MU_CACHE_ALIGNED_MALLOC(sizeof(mu_task_scheduler));
     if (!s) return false;
     memset(s, 0, sizeof(*s));
 
-    for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p) {
-        s->ready_head[p] = MU_SCHED_NIL;
-        s->ready_tail[p] = MU_SCHED_NIL;
-    }
-    s->pending_head = MU_SCHED_NIL;
-
-    /*
-        One allocation for the whole task table, at init, never again. The
-        free list is threaded through `next`; every slot already knows its
-        scheduler, so the completion path never has to look it up.
-    */
-    s->pool.slots = (mu_sched_slot*)MU_CALLOC(MU_SCHED_SLOT_CAPACITY, sizeof(mu_sched_slot));
+    s->pool.slots = (mu_sched_slot*)MU_CACHE_ALIGNED_MALLOC(
+        (size_t)MU_SCHED_SLOT_CAPACITY * sizeof(mu_sched_slot));
     if (!s->pool.slots) {
-        MU_FREE(s);
+        MU_CACHE_ALIGNED_FREE(s);
         return false;
     }
+    memset(s->pool.slots, 0, (size_t)MU_SCHED_SLOT_CAPACITY * sizeof(mu_sched_slot));
 
     for (uint32_t i = 0; i < MU_SCHED_SLOT_CAPACITY; ++i) {
         s->pool.slots[i].scheduler = s;
-        s->pool.slots[i].next = (i + 1u < MU_SCHED_SLOT_CAPACITY) ? (i + 1u) : MU_SCHED_NIL;
+        mu_atomic32_init(&s->pool.slots[i].freelist_next,
+                         (i + 1u < MU_SCHED_SLOT_CAPACITY) ? (i + 1u) : MU_SCHED_NIL);
+        s->pool.slots[i].wait_next = MU_SCHED_NIL;
     }
-    s->pool.free_head = 0;
+    mu_atomic64_init(&s->pool.free_head, mu_sched__pack_tag(0u, 0u));
 
-    bool mutex_ok = mu_ts_mutex_init(&s->mutex);
-    bool idle_ok = false;
-    if (mutex_ok) idle_ok = mu_ts_cond_init(&s->condition_idle);
+    bool inj_ok = true;
+    for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p) {
+        if (!mu_sched__mpmc_init(&s->injector[p])) {
+            inj_ok = false;
+            break;
+        }
+    }
 
-    if (!mutex_ok || !idle_ok) {
-        if (idle_ok) mu_ts_cond_exit(&s->condition_idle);
-        if (mutex_ok) mu_ts_mutex_exit(&s->mutex);
-        MU_FREE(s->pool.slots);
-        MU_FREE(s);
+    bool sync_ok = inj_ok &&
+                   mu_ts_mutex_init(&s->idle_mutex) &&
+                   mu_ts_cond_init(&s->idle_cond) &&
+                   mu_ts_mutex_init(&s->wake_mutex) &&
+                   mu_ts_cond_init(&s->wake_cond) &&
+                   mu_ts_mutex_init(&s->pfor_mutex) &&
+                   mu_ts_cond_init(&s->pfor_cond);
+
+    if (!sync_ok) {
+        mu_ts_cond_exit(&s->pfor_cond);
+        mu_ts_mutex_exit(&s->pfor_mutex);
+        mu_ts_cond_exit(&s->wake_cond);
+        mu_ts_mutex_exit(&s->wake_mutex);
+        mu_ts_cond_exit(&s->idle_cond);
+        mu_ts_mutex_exit(&s->idle_mutex);
+        for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p)
+            mu_sched__mpmc_destroy(&s->injector[p]);
+        MU_CACHE_ALIGNED_FREE(s->pool.slots);
+        MU_CACHE_ALIGNED_FREE(s);
         return false;
     }
 
     mu_ts_init_desc ts_desc = MU_TS_INIT_DESC_DEFAULT;
-    ts_desc.thread_count = desc->worker_count;
-    ts_desc.thread_name = desc->thread_name ? desc->thread_name : "mu_sched";
+    ts_desc.thread_count      = desc->worker_count;
+    ts_desc.thread_name       = desc->thread_name ? desc->thread_name : "mu_sched";
     ts_desc.set_affinity_mask = desc->set_affinity_mask;
     memcpy(ts_desc.affinity_mask, desc->affinity_mask, sizeof(ts_desc.affinity_mask));
 
     if (!mu_ts_init(&s->thread_system, &ts_desc)) {
-        mu_ts_cond_exit(&s->condition_idle);
-        mu_ts_mutex_exit(&s->mutex);
-        MU_FREE(s->pool.slots);
-        MU_FREE(s);
+        mu_ts_cond_exit(&s->pfor_cond);
+        mu_ts_mutex_exit(&s->pfor_mutex);
+        mu_ts_cond_exit(&s->wake_cond);
+        mu_ts_mutex_exit(&s->wake_mutex);
+        mu_ts_cond_exit(&s->idle_cond);
+        mu_ts_mutex_exit(&s->idle_mutex);
+        for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p)
+            mu_sched__mpmc_destroy(&s->injector[p]);
+        MU_CACHE_ALIGNED_FREE(s->pool.slots);
+        MU_CACHE_ALIGNED_FREE(s);
         return false;
     }
 
@@ -652,11 +827,42 @@ MU_INLINE bool mu_sched_init(mu_task_scheduler** out_sched, const mu_sched_init_
         s->worker_count = info.thread_count;
     }
 
-    if (desc->dispatch_limit != 0) s->dispatch_limit = desc->dispatch_limit;
+    if (desc->dispatch_limit != 0)
+        s->dispatch_limit = desc->dispatch_limit;
     else {
-        uint64_t wc = s->worker_count;
-        if (wc == 0) wc = 1;
-        s->dispatch_limit = wc * 2;
+        uint64_t wc = s->worker_count ? s->worker_count : 1u;
+        s->dispatch_limit = wc * 2u;
+    }
+
+    if (s->worker_count > 0) {
+        s->workers = (mu_sched_worker*)MU_CACHE_ALIGNED_MALLOC(
+            (size_t)s->worker_count * sizeof(mu_sched_worker));
+        if (!s->workers) {
+            mu_ts_exit(&s->thread_system, &MU_TS_EXIT_DESC_DEFAULT);
+            mu_ts_cond_exit(&s->pfor_cond);
+            mu_ts_mutex_exit(&s->pfor_mutex);
+            mu_ts_cond_exit(&s->wake_cond);
+            mu_ts_mutex_exit(&s->wake_mutex);
+            mu_ts_cond_exit(&s->idle_cond);
+            mu_ts_mutex_exit(&s->idle_mutex);
+            for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p)
+                mu_sched__mpmc_destroy(&s->injector[p]);
+            MU_CACHE_ALIGNED_FREE(s->pool.slots);
+            MU_CACHE_ALIGNED_FREE(s);
+            return false;
+        }
+        memset(s->workers, 0, (size_t)s->worker_count * sizeof(mu_sched_worker));
+
+        for (uint64_t w = 0; w < s->worker_count; ++w) {
+            s->workers[w].sched        = s;
+            s->workers[w].worker_index = (uint32_t)w;
+            s->workers[w].steal_cursor = (uint32_t)w;
+            mu_atomic64_init(&s->workers[w].deque.top, 0u);
+            mu_atomic64_init(&s->workers[w].deque.bottom, 0u);
+        }
+        for (uint64_t w = 0; w < s->worker_count; ++w) {
+            mu_ts_add_task(s->thread_system, mu_sched__worker_loop, s);
+        }
     }
 
     *out_sched = s;
@@ -669,121 +875,104 @@ MU_INLINE void mu_sched_exit(mu_task_scheduler** sched)
     mu_task_scheduler* s = *sched;
     *sched = NULL;
 
-    /* Ordered shutdown: finish all scheduler work first. */
     mu_sched_wait_idle(s);
-    mu_ts_wait_idle(s->thread_system);
 
+    mu_ts_mutex_lock(&s->wake_mutex);
+    mu_atomic32_store_release(&s->shutting_down, 1u);
+    mu_ts_cond_wake_all(&s->wake_cond);
+    mu_ts_mutex_unlock(&s->wake_mutex);
+
+    mu_ts_wait_idle(s->thread_system);
     mu_ts_exit(&s->thread_system, &MU_TS_EXIT_DESC_DEFAULT);
 
-    /* Free any leftover slots if user exited while abandoning externally. */
-    for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p) {
-        uint32_t it = s->ready_head[p];
-        while (it != MU_SCHED_NIL) {
-            uint32_t next = mu_sched__slot(s, it)->next;
-            /* Quiet: a promotion here would move slots out of the list this
-               loop is walking. */
-            if (mu_sched__slot(s, it)->desc.completion_counter)
-                mu_sched__counter_sub_impl(mu_sched__slot(s, it)->desc.completion_counter, 1, false);
-            it = next;
-        }
-        s->ready_head[p] = MU_SCHED_NIL;
-        s->ready_tail[p] = MU_SCHED_NIL;
-    }
+    if (s->workers)
+        MU_CACHE_ALIGNED_FREE(s->workers);
 
-    {
-        uint32_t it = s->pending_head;
-        while (it != MU_SCHED_NIL) {
-            uint32_t next = mu_sched__slot(s, it)->next;
-            if (mu_sched__slot(s, it)->desc.completion_counter)
-                mu_sched__counter_sub_impl(mu_sched__slot(s, it)->desc.completion_counter, 1, false);
-            it = next;
-        }
-        s->pending_head = MU_SCHED_NIL;
-    }
+    mu_ts_cond_exit(&s->pfor_cond);
+    mu_ts_mutex_exit(&s->pfor_mutex);
+    mu_ts_cond_exit(&s->wake_cond);
+    mu_ts_mutex_exit(&s->wake_mutex);
+    mu_ts_cond_exit(&s->idle_cond);
+    mu_ts_mutex_exit(&s->idle_mutex);
 
-    mu_ts_cond_exit(&s->condition_idle);
-    mu_ts_mutex_exit(&s->mutex);
-    MU_FREE(s->pool.slots);
-    MU_FREE(s);
+    for (int p = 0; p < (int)MU_SCHED_PRIORITY_COUNT; ++p)
+        mu_sched__mpmc_destroy(&s->injector[p]);
+
+    MU_CACHE_ALIGNED_FREE(s->pool.slots);
+    MU_CACHE_ALIGNED_FREE(s);
 }
 
 MU_INLINE bool mu_sched_submit(mu_task_scheduler* s, const mu_sched_task_desc* desc)
 {
     if (!s || !desc || !desc->fn) return false;
 
-    uint32_t submit_head = MU_SCHED_NIL;
-    uint32_t submit_tail = MU_SCHED_NIL;
-
-    mu_ts_mutex_lock(&s->mutex);
-
     uint32_t idx = mu_sched__slot_alloc(s);
-    if (idx == MU_SCHED_NIL) {
-        mu_ts_mutex_unlock(&s->mutex);
-        return false;      /* table exhausted: backpressure, not a crash */
-    }
+    if (idx == MU_SCHED_NIL)
+        return false;
 
-    mu_sched_slot* slot = mu_sched__slot(s, idx);
-    slot->desc = *desc;
+    mu_sched_slot* slot = &s->pool.slots[idx];
+    slot->desc          = *desc;
     slot->desc.priority = mu_sched__clamp_priority(slot->desc.priority);
 
     if (slot->desc.completion_counter) {
-        mu_sched_counter_add(slot->desc.completion_counter, 1);
+        mu_sched_counter_add(slot->desc.completion_counter, 1u);
         mu_sched__counter_bind(slot->desc.completion_counter, s);
     }
 
-    /* Remember who owns the dependency so worker waits can assist this scheduler. */
-    if (slot->desc.depends_on) {
+    if (slot->desc.depends_on)
         mu_sched__counter_bind(slot->desc.depends_on, s);
+
+    (void)mu_atomic64_fetch_add(&s->inflight_count, 1u);
+
+    if (slot->desc.depends_on) {
+        mu_sched_counter* dep = slot->desc.depends_on;
+        if (mu_ts_atomic32_load_acquire(&dep->value) != 0u) {
+            mu_ts_mutex_lock(&dep->mutex);
+            if (mu_ts_atomic32_load_relaxed(&dep->value) != 0u) {
+                slot->wait_next = MU_SCHED_NIL;
+                if (dep->wait_head == MU_SCHED_NIL) {
+                    dep->wait_head = idx;
+                    dep->wait_tail = idx;
+                } else {
+                    s->pool.slots[dep->wait_tail].wait_next = idx;
+                    dep->wait_tail = idx;
+                }
+                mu_ts_mutex_unlock(&dep->mutex);
+                return true;
+            }
+            mu_ts_mutex_unlock(&dep->mutex);
+        }
     }
 
-    s->inflight_count += 1;
-
-    if (slot->desc.depends_on && !mu_sched_counter_is_zero(slot->desc.depends_on)) {
-        mu_sched__pending_push(s, idx);
-    } else {
-        mu_sched__ready_push(s, idx);
-    }
-
-    /*
-        No promotion pass here. A new task cannot make an older pending task
-        runnable -- only a counter reaching zero can -- and the counter does
-        that itself now (H18). That single line was the O(P) half of H2: every
-        submit walked the whole pending list, so building a P-task graph cost
-        P^2/2 comparisons under the scheduler mutex (B5W: 42 ms of submit for
-        4,000 tasks).
-    */
-    mu_sched__collect_dispatch_locked(s, &submit_head, &submit_tail);
-
-    mu_ts_mutex_unlock(&s->mutex);
-
-    mu_sched__dispatch_flush(s, submit_head);
+    mu_sched__enqueue_single(s, idx, slot->desc.priority, true);
+    if (MU_UNLIKELY(s->worker_count == 0))
+        mu_sched__dummy_drain(s);
 
     return true;
 }
 
 MU_INLINE bool mu_sched_submit_tasks(mu_task_scheduler* s,
-                                           mu_sched_task_fn fn,
-                                           uint64_t count,
-                                           uint64_t user_size,
-                                           void* user_array,
-                                           mu_sched_priority priority,
-                                           mu_sched_counter* depends_on,
-                                           mu_sched_counter* completion_counter)
+                                     mu_sched_task_fn   fn,
+                                     uint64_t           count,
+                                     uint64_t           user_size,
+                                     void*              user_array,
+                                     mu_sched_priority  priority,
+                                     mu_sched_counter*  depends_on,
+                                     mu_sched_counter*  completion_counter)
 {
     if (!s || !fn || count == 0) return false;
 
     uint8_t* users = (uint8_t*)user_array;
     for (uint64_t i = 0; i < count; ++i) {
         mu_sched_task_desc d;
-        d.fn = fn;
-        d.user = users ? (void*)(users + i * user_size) : NULL;
-        d.priority = priority;
-        d.depends_on = depends_on;
+        d.fn                 = fn;
+        d.user               = users ? (void*)(users + i * user_size) : NULL;
+        d.priority           = priority;
+        d.depends_on         = depends_on;
         d.completion_counter = completion_counter;
 
-        if (!mu_sched_submit(s, &d)) {
+        if (!mu_sched_submit(s, &d))
             return false;
-        }
     }
 
     return true;
@@ -793,30 +982,13 @@ MU_INLINE bool mu_sched_assist(mu_task_scheduler* s)
 {
     if (!s) return false;
 
-    uint32_t submit_head = MU_SCHED_NIL;
-    uint32_t submit_tail = MU_SCHED_NIL;
+    uint64_t wid      = mu_ts__worker_id(s->thread_system);
+    uint32_t self_idx = (wid != 0) ? (uint32_t)(wid - 1u) : UINT32_MAX;
+    uint32_t exec_id  = (wid != 0) ? (uint32_t)(wid - 1u) : UINT32_MAX;
 
-    mu_ts_mutex_lock(&s->mutex);
-    mu_sched__promote_pending_locked(s);
-    mu_sched__collect_dispatch_locked(s, &submit_head, &submit_tail);
-    mu_ts_mutex_unlock(&s->mutex);
-
-    mu_sched__dispatch_flush(s, submit_head);
-
-    return mu_ts_assist(s->thread_system);
+    return mu_sched__step_worker(s, self_idx, exec_id);
 }
 
-/*
-    Wait for a counter to reach zero.
-
-    On a scheduler worker this cannot block: the pending work it is waiting on
-    may be queued behind this very task. Instead it drains ready tasks for the
-    owning scheduler until the counter reaches zero, then returns. Only when
-    nothing is runnable locally (work produced by another thread) does it nap
-    on the counter for a short slice.
-
-    On non-worker threads the original condvar wait is used unchanged.
-*/
 MU_INLINE bool mu_sched_counter_wait_timeout(mu_sched_counter* c, uint32_t timeout_ms)
 {
     if (!c || !c->initialized) return true;
@@ -835,20 +1007,14 @@ MU_INLINE bool mu_sched_counter_wait_timeout(mu_sched_counter* c, uint32_t timeo
                     mu_ts__now_ms() - start >= (uint64_t)timeout_ms)
                     return false;
 
-                /* No local work: sleep briefly so an external producer can finish. */
                 mu_ts_mutex_lock(&c->mutex);
                 if (mu_ts_atomic32_load_relaxed(&c->value) != 0)
-                    (void)mu_ts_cond_wait(&c->condition_zero, &c->mutex, 2);
+                    (void)mu_ts_cond_wait(&c->condition_zero, &c->mutex, 2u);
                 mu_ts_mutex_unlock(&c->mutex);
             }
 
-            /*
-                Fence against the last decrementer: it publishes zero under the
-                mutex, so taking the mutex here guarantees it is done touching
-                the counter and the caller may destroy it.
-            */
             mu_ts_mutex_lock(&c->mutex);
-            bool zero = mu_ts_atomic32_load_relaxed(&c->value) == 0;
+            bool zero = mu_ts_atomic32_load_relaxed(&c->value) == 0u;
             mu_ts_mutex_unlock(&c->mutex);
 
             if (zero) return true;
@@ -857,8 +1023,8 @@ MU_INLINE bool mu_sched_counter_wait_timeout(mu_sched_counter* c, uint32_t timeo
 
     mu_ts_mutex_lock(&c->mutex);
 
-    uint32_t elapsed = 0;
-    const uint32_t slice_ms = 5;
+    uint32_t       elapsed  = 0u;
+    const uint32_t slice_ms = 5u;
 
     while (mu_ts_atomic32_load_relaxed(&c->value) != 0) {
         if (timeout_ms == 0) {
@@ -893,48 +1059,45 @@ MU_INLINE bool mu_sched_wait_idle_timeout(mu_task_scheduler* s, uint32_t timeout
 {
     if (!s) return true;
 
-    /*
-        On a worker, inflight_count includes the calling task itself, so an
-        idle wait could never complete. timeout_ms == 0 remains a valid query
-        and returns false.
-    */
     if (timeout_ms != 0 && mu_ts_is_worker_thread(s->thread_system)) {
         MU_ASSERT(!"mu_sched_wait_idle: a worker cannot wait for itself; use mu_sched_assist");
         return false;
     }
 
-    mu_ts_mutex_lock(&s->mutex);
+    if (mu_atomic64_load_acquire(&s->inflight_count) == 0u)
+        return true;
 
-    uint32_t elapsed = 0;
-    const uint32_t slice_ms = 5;
+    if (timeout_ms == 0)
+        return false;
 
-    while (s->inflight_count != 0) {
-        if (timeout_ms == 0) {
-            mu_ts_mutex_unlock(&s->mutex);
-            return false;
+    uint64_t start = mu_ts__now_ms();
+
+    mu_ts_mutex_lock(&s->idle_mutex);
+
+    while (mu_atomic64_load_acquire(&s->inflight_count) != 0u) {
+        uint32_t wait_ms = UINT32_MAX;
+        if (timeout_ms != UINT32_MAX) {
+            uint64_t elapsed = mu_ts__now_ms() - start;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                mu_ts_mutex_unlock(&s->idle_mutex);
+                return false;
+            }
+            uint64_t rem = (uint64_t)timeout_ms - elapsed;
+            wait_ms = (rem > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)rem;
         }
 
-        if (timeout_ms == UINT32_MAX) {
-            (void)mu_ts_cond_wait(&s->condition_idle, &s->mutex, UINT32_MAX);
-            continue;
+        (void)mu_atomic32_fetch_add(&s->idle_waiters, 1u);
+        mu_atomic_fence_seq_cst();
+        if (mu_atomic64_load_acquire(&s->inflight_count) == 0u) {
+            (void)mu_atomic32_fetch_add(&s->idle_waiters, (uint32_t)-1);
+            break;
         }
 
-        uint32_t wait_ms = (timeout_ms - elapsed < slice_ms) ? (timeout_ms - elapsed) : slice_ms;
-        if (wait_ms == 0) {
-            mu_ts_mutex_unlock(&s->mutex);
-            return false;
-        }
-
-        (void)mu_ts_cond_wait(&s->condition_idle, &s->mutex, wait_ms);
-        elapsed += wait_ms;
-
-        if (elapsed >= timeout_ms && s->inflight_count != 0) {
-            mu_ts_mutex_unlock(&s->mutex);
-            return false;
-        }
+        (void)mu_ts_cond_wait(&s->idle_cond, &s->idle_mutex, wait_ms);
+        (void)mu_atomic32_fetch_add(&s->idle_waiters, (uint32_t)-1);
     }
 
-    mu_ts_mutex_unlock(&s->mutex);
+    mu_ts_mutex_unlock(&s->idle_mutex);
     return true;
 }
 
@@ -950,91 +1113,180 @@ MU_INLINE uint64_t mu_sched_worker_count(mu_task_scheduler* s)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Parallel-for helper                                                       */
+/* Zero-alloc Stack Parallel-For                                             */
 /* ------------------------------------------------------------------------- */
 
 typedef void (*mu_sched_parallel_for_fn)(uint32_t begin, uint32_t end, uint32_t worker_index, void* user);
 
-typedef struct mu_sched_parallel_for_context {
+#define MU_SCHED_PFOR_MAX_SLICES 64u
+
+struct mu_sched_pfor_state;
+
+typedef struct mu_sched_pfor_slice {
+    struct mu_sched_pfor_state* state;
+    uint32_t                    lo;
+    uint32_t                    hi;
+} mu_sched_pfor_slice;
+
+typedef struct mu_sched_pfor_state {
     mu_sched_parallel_for_fn fn;
-    void* user;
-    uint32_t begin;
-    uint32_t end;
-    uint32_t grain;
-    mu_ts_atomic32_t next;
-} mu_sched_parallel_for_context;
+    void*                    user;
+    mu_task_scheduler*       sched;
+    uint32_t                 grain;
+    mu_atomic32_t            active_tasks;
+    mu_sched_pfor_slice      slices[MU_SCHED_PFOR_MAX_SLICES];
+} mu_sched_pfor_state;
 
-MU_INLINE void mu_sched__parallel_for_worker(void* user, uint32_t worker_index)
+MU_INLINE void mu_sched__pfor_worker(void* user, uint32_t worker_index)
 {
-    mu_sched_parallel_for_context* ctx = (mu_sched_parallel_for_context*)user;
+    mu_sched_pfor_slice* sl    = (mu_sched_pfor_slice*)user;
+    mu_sched_pfor_state* st    = sl->state;
+    mu_task_scheduler*   sched = st->sched;
+    uint32_t             lo    = sl->lo;
+    uint32_t             hi    = sl->hi;
+    uint32_t             grain = st->grain;
 
-    for (;;) {
-        uint32_t start = mu_ts_atomic32_add_relaxed(&ctx->next, (int32_t)ctx->grain);
-        if (start >= ctx->end) break;
+    while (lo < hi) {
+        uint32_t rem  = hi - lo;
+        uint32_t step = (rem < grain) ? rem : grain;
+        st->fn(lo, lo + step, worker_index, st->user);
+        lo += step;
+    }
 
-        uint32_t stop = start + ctx->grain;
-        if (stop > ctx->end) stop = ctx->end;
-
-        ctx->fn(start, stop, worker_index, ctx->user);
+    /* Notice: after decrementing active_tasks, caller may return and pop
+       `st` from its stack immediately, so never touch `st` after fetch_add. */
+    uint32_t prev = mu_atomic32_fetch_add(&st->active_tasks, (uint32_t)-1);
+    if (prev == 1u) {
+        mu_atomic_fence_seq_cst();
+        if (MU_UNLIKELY(mu_atomic32_load_acquire(&sched->pfor_waiters) > 0u)) {
+            mu_ts_mutex_lock(&sched->pfor_mutex);
+            mu_ts_cond_wake_all(&sched->pfor_cond);
+            mu_ts_mutex_unlock(&sched->pfor_mutex);
+        }
     }
 }
 
-MU_INLINE bool mu_sched_parallel_for(mu_task_scheduler* s,
-                                           uint32_t begin,
-                                           uint32_t end,
-                                           uint32_t grain,
-                                           mu_sched_priority priority,
-                                           mu_sched_parallel_for_fn fn,
-                                           void* user)
+MU_INLINE bool mu_sched_parallel_for(mu_task_scheduler*       s,
+                                     uint32_t                 begin,
+                                     uint32_t                 end,
+                                     uint32_t                 grain,
+                                     mu_sched_priority        priority,
+                                     mu_sched_parallel_for_fn fn,
+                                     void*                    user)
 {
     if (!s || !fn) return false;
     if (begin >= end) return true;
-    if (grain == 0) grain = 1;
+    if (grain == 0) grain = 1u;
 
-    uint32_t total = end - begin;
-    uint32_t chunks = (total + grain - 1) / grain;
+    uint32_t total  = end - begin;
+    uint32_t chunks = (total - 1u) / grain + 1u;
 
-    uint64_t workers = mu_sched_worker_count(s);
-    if (workers == 0) workers = 1;
-
-    uint32_t launch = (uint32_t)((chunks < workers) ? chunks : workers);
-    if (launch == 0) launch = 1;
-
-    mu_sched_parallel_for_context* ctx = (mu_sched_parallel_for_context*)MU_MALLOC(sizeof(mu_sched_parallel_for_context));
-    if (!ctx) return false;
-
-    ctx->fn = fn;
-    ctx->user = user;
-    ctx->begin = begin;
-    ctx->end = end;
-    ctx->grain = grain;
-    mu_ts_atomic32_store_relaxed(&ctx->next, begin);
-
-    mu_sched_counter done;
-    if (!mu_sched_counter_init(&done, 0)) {
-        MU_FREE(ctx);
-        return false;
+    if (s->worker_count == 0) {
+        uint32_t pos = begin;
+        while (pos < end) {
+            uint32_t rem  = end - pos;
+            uint32_t step = (rem < grain) ? rem : grain;
+            fn(pos, pos + step, UINT32_MAX, user);
+            pos += step;
+        }
+        return true;
     }
+
+    uint64_t workers = s->worker_count;
+    uint64_t target  = (workers == 1u) ? 1u : (workers * 4u);
+    if (target > MU_SCHED_PFOR_MAX_SLICES)
+        target = MU_SCHED_PFOR_MAX_SLICES;
+    uint32_t launch = (chunks < (uint32_t)target) ? chunks : (uint32_t)target;
+    if (launch == 0u) launch = 1u;
+
+    mu_sched_pfor_state state;
+    state.fn    = fn;
+    state.user  = user;
+    state.sched = s;
+    state.grain = grain;
+    mu_atomic32_init(&state.active_tasks, launch);
+
+    uint32_t          base_chunks = chunks / launch;
+    uint32_t          rem_chunks  = chunks % launch;
+    uint32_t          cursor      = begin;
+    mu_sched_priority p           = mu_sched__clamp_priority(priority);
+    uint32_t          submitted   = 0u;
 
     for (uint32_t i = 0; i < launch; ++i) {
-        mu_sched_task_desc d;
-        d.fn = mu_sched__parallel_for_worker;
-        d.user = ctx;
-        d.priority = priority;
-        d.depends_on = NULL;
-        d.completion_counter = &done;
+        uint32_t n_chunks = base_chunks + (i < rem_chunks ? 1u : 0u);
+        uint64_t span64   = (uint64_t)n_chunks * (uint64_t)grain;
+        uint32_t rem      = end - cursor;
+        uint32_t slice_end = (span64 >= (uint64_t)rem) ? end : (cursor + (uint32_t)span64);
 
-        if (!mu_sched_submit(s, &d)) {
-            mu_sched_counter_wait(&done);
-            mu_sched_counter_exit(&done);
-            MU_FREE(ctx);
-            return false;
+        state.slices[i].state = &state;
+        state.slices[i].lo    = cursor;
+        state.slices[i].hi    = slice_end;
+        cursor                = slice_end;
+
+        uint32_t idx = mu_sched__slot_alloc(s);
+        if (idx == MU_SCHED_NIL) {
+            /* Pool temporarily exhausted: run remaining [sl->lo, end) locally
+               and drop unsubmitted active count. */
+            uint32_t unsubmitted = launch - submitted;
+            uint32_t prev = mu_atomic32_fetch_add(&state.active_tasks, (uint32_t)(0u - unsubmitted));
+            (void)prev;
+
+            uint32_t pos = state.slices[i].lo;
+            while (pos < end) {
+                uint32_t r2   = end - pos;
+                uint32_t step = (r2 < grain) ? r2 : grain;
+                fn(pos, pos + step, UINT32_MAX, user);
+                pos += step;
+            }
+            break;
         }
+
+        mu_sched_slot* slot = &s->pool.slots[idx];
+        slot->desc.fn                 = mu_sched__pfor_worker;
+        slot->desc.user               = &state.slices[i];
+        slot->desc.priority           = p;
+        slot->desc.depends_on         = NULL;
+        slot->desc.completion_counter = NULL;
+        (void)mu_atomic64_fetch_add(&s->inflight_count, 1u);
+
+        mu_sched__mpmc_push(&s->injector[p], idx);
+        ++submitted;
     }
 
-    mu_sched_counter_wait(&done);
-    mu_sched_counter_exit(&done);
-    MU_FREE(ctx);
+    if (submitted > 0u)
+        mu_sched__wake_workers(s, submitted);
+
+    uint64_t wid = mu_ts__worker_id(s->thread_system);
+    if (wid != 0) {
+        uint32_t wi = (uint32_t)(wid - 1u);
+        while (mu_atomic32_load_acquire(&state.active_tasks) != 0u) {
+            if (!mu_sched__step_worker(s, wi, wi))
+                mu_cpu_relax();
+        }
+        return true;
+    }
+
+    /* External caller: brief adaptive spin, then condvar wait (0 heap allocs). */
+    for (uint32_t spin = 0; spin < 64u; ++spin) {
+        if (mu_atomic32_load_acquire(&state.active_tasks) == 0u)
+            return true;
+        mu_cpu_relax();
+    }
+
+    if (mu_atomic32_load_acquire(&state.active_tasks) != 0u) {
+        mu_ts_mutex_lock(&s->pfor_mutex);
+        while (mu_atomic32_load_acquire(&state.active_tasks) != 0u) {
+            (void)mu_atomic32_fetch_add(&s->pfor_waiters, 1u);
+            mu_atomic_fence_seq_cst();
+            if (mu_atomic32_load_acquire(&state.active_tasks) == 0u) {
+                (void)mu_atomic32_fetch_add(&s->pfor_waiters, (uint32_t)-1);
+                break;
+            }
+            (void)mu_ts_cond_wait(&s->pfor_cond, &s->pfor_mutex, UINT32_MAX);
+            (void)mu_atomic32_fetch_add(&s->pfor_waiters, (uint32_t)-1);
+        }
+        mu_ts_mutex_unlock(&s->pfor_mutex);
+    }
 
     return true;
 }
@@ -1042,5 +1294,3 @@ MU_INLINE bool mu_sched_parallel_for(mu_task_scheduler* s,
 #ifdef __cplusplus
 }
 #endif
-
-

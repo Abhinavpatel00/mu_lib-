@@ -25,7 +25,7 @@ MU_BEGIN_EXTERN_C
  * --------------------------------------------------------------------------- */
 
 #ifndef MU_CACHELINE
-#define MU_CACHELINE 64u
+#define MU_CACHELINE MU_CACHE_LINE_SIZE
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -51,7 +51,7 @@ MU_BEGIN_EXTERN_C
 #  define MU_SPSC_STORE_REL(p, v) (*(volatile uint32_t*)(p) = (v))
 #endif
 
-typedef struct mu_spsc
+typedef struct MU_ALIGN(MU_CACHELINE) mu_spsc
 {
     uint8_t*  buffer;
     uint32_t  elem_size;
@@ -62,10 +62,12 @@ typedef struct mu_spsc
     /* Producer-owned cache line: `head` + producer-private `tail_shadow`.     */
     MU_ALIGN(MU_CACHELINE) uint32_t head;
     uint32_t                        tail_shadow;
+    uint8_t                         _pad_prod[MU_CACHELINE - 2u * sizeof(uint32_t)];
 
     /* Consumer-owned cache line: `tail` + consumer-private `head_shadow`.     */
     MU_ALIGN(MU_CACHELINE) uint32_t tail;
     uint32_t                        head_shadow;
+    uint8_t                         _pad_cons[MU_CACHELINE - 2u * sizeof(uint32_t)];
 } mu_spsc;
 
 MU_INLINE bool mu_spsc_init(mu_spsc* q, uint32_t elem_size, uint32_t capacity)
@@ -86,9 +88,12 @@ MU_INLINE bool mu_spsc_init(mu_spsc* q, uint32_t elem_size, uint32_t capacity)
         cap <<= 1;
     }
 
+    if ((size_t)cap > SIZE_MAX / (size_t)elem_size)
+        return false;
+
     q->capacity = cap;
     q->mask     = cap - 1u;
-    q->buffer   = (uint8_t*)MU_MALLOC((size_t)cap * elem_size);
+    q->buffer   = (uint8_t*)MU_CACHE_ALIGNED_MALLOC((size_t)cap * elem_size);
     if (!q->buffer)
     {
         q->capacity = 0;
@@ -120,7 +125,7 @@ MU_INLINE void mu_spsc_destroy(mu_spsc* q)
     if (!q)
         return;
     if (q->owned)
-        MU_FREE(q->buffer);
+        MU_CACHE_ALIGNED_FREE(q->buffer);
     MU_MEMSET(q, 0, sizeof(*q));
 }
 

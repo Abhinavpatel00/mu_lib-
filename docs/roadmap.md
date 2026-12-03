@@ -27,7 +27,7 @@ is measured against *that* tree, not against a general idea of a game engine.
 | **particles** | **`mu/mu_particles.h` — shipped** (in `mu.h`) | — | **shipped** |
 | **tilemap** | **`mu/mu_grid.h` — shipped** (chunked tile container in `mu.h`); `mu_roguelike.h` grids | autotiling, chunk streaming | **partial (core shipped)** |
 | **behaviour** | **`mu/ai/mu_behavior.h`, `mu_utility.h`, `mu_steering.h`, `mu_goap.h`, `mu_htn.h`, `mu_blackboard.h` — shipped** ([ai.md](ai.md)) | — | **shipped** |
-| **profiling** | `mu_perf.h`, `mu_profile.h`, `mu_stats.h`, `mu_bench.h` | per-thread lock-free ring scopes + `rdtsc` (`mu_profile.c` currently single-thread global array) | **partial (single-thread shipped)** |
+| **profiling** | `mu_perf.h`, `mu_profile.h`, `mu_stats.h`, `mu_bench.h` | `mu_profile.c` now ships wait-free per-thread TLS hash scopes merged on query; lock-free timeline trace ring + `rdtsc` frame export remaining | **partial (per-thread TLS shipped)** |
 | **entities / hierarchy** | `mu_ecs.h` (generations, pools, transform store with parent/child) | true archetype SoA chunks, paged sparse indirection, parallel hierarchy | **partial (core shipped)** |
 | **paths / grids / FOV** | `mu_roguelike.h`: A*, Dijkstra, FOV, schedulers, WFC in `mu_wfc.h` | already good | fine |
 | **randomness** | `mu_pcg.h`, `mu_rand.h`, `mu_hash_table.h` | deterministic, seedable, jumpable | fine |

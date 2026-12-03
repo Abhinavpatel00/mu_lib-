@@ -118,10 +118,8 @@ bool mu_ts_is_worker_thread(mu_ts_handle h);
 ```
 
 Each worker publishes its OS thread id into the system when it starts, and
-the check compares the caller against those ids. There is no compiler TLS,
-so the answer is still correct when the same header is included from several
-translation units; the cost is O(worker count), which is fine because it is
-only used on wait paths.
+uses a compiler TLS fast-path (`O(1)` when in the same TU) backed by a linear
+scan of the published OS thread ids so multi-TU callers still resolve accurately.
 
 - `mu_ts_wait_idle()` / `mu_ts_wait_idle_timeout(h, ms > 0)` from a worker is
   a contract violation: the worker's *own* running task counts as pending, so
@@ -135,8 +133,9 @@ only used on wait paths.
 
 ## mu/mu_task_scheduler.h — jobs with priorities and dependencies
 
-Built on `mu_thread_system.h`. Adds a ready/pending task graph with
-priorities, completion counters, and group waits.
+Built on `mu_thread_system.h`. Uses a lock-free ABA-tagged slot pool, priority
+Vyukov MPMC injector rings, per-worker 64B-padded Chase-Lev work-stealing
+deques, and intrusive O(1) waiter lists per `mu_sched_counter`.
 
 ### Priorities
 
@@ -262,10 +261,10 @@ loop until value == 0:
 lock/unlock the counter mutex (fence against the last decrementer)
 ```
 
-`mu_sched_parallel_for` gets this for free: its `done` counter is submitted
-as a `completion_counter`, so calling it from a task is safe. Assisted tasks
-are run by the waiting worker and receive that worker's id, so
-`worker_index` is never `UINT32_MAX` merely because of assisting.
+`mu_sched_parallel_for` uses stack-local active state (zero heap allocations)
+with worker-local `assist` on nested waits. Assisted tasks are run by the
+waiting worker and receive that worker's id, so `worker_index` is never
+`UINT32_MAX` merely because of assisting.
 
 ```c
 static void chunk_fn(uint32_t begin, uint32_t end, uint32_t worker_index, void* user)

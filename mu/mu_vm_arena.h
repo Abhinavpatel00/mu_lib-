@@ -171,4 +171,24 @@ MU_INLINE size_t mu_vm_arena_committed(const mu_vm_arena* a)
     return a ? a->region.committed : 0;
 }
 
+MU_INLINE bool mu_vm_arena_enable_hugepages(mu_vm_arena* a)
+{
+    return a ? mu_vm_advise_hugepage(&a->region) : false;
+}
+
+MU_INLINE bool mu_vm_arena_prefetch(mu_vm_arena* a, size_t offset, size_t bytes)
+{
+    return a ? mu_vm_advise_willneed(&a->region, offset, bytes) : false;
+}
+
+MU_INLINE bool mu_vm_arena_advise_sequential(mu_vm_arena* a)
+{
+    return a ? mu_vm_advise_sequential(&a->region, 0u, 0u) : false;
+}
+
+MU_INLINE bool mu_vm_arena_advise_random(mu_vm_arena* a)
+{
+    return a ? mu_vm_advise_random(&a->region, 0u, 0u) : false;
+}
+
 #endif /* MU_VM_ARENA_H */
