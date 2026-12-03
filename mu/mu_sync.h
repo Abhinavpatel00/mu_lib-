@@ -44,22 +44,19 @@ MU_INLINE void mu_spinlock_init(mu_spinlock* lk)
 MU_INLINE void mu_spinlock_lock(mu_spinlock* lk)
 {
     MU_ASSERT(lk != NULL);
-    uint32_t spins = 0u;
     for(;;)
     {
         uint32_t expected = 0u;
         if(mu_atomic32_compare_exchange(&lk->locked, &expected, 1u))
             return; /* acquired */
-        expected = 0u;
-        /* pause backoff, then yield periodically */
-        if(++spins > 64u)
+        /* Test-and-test-and-set: spin on shared read line without RFO traffic. */
+        uint32_t spins = 1u;
+        while(mu_atomic32_load_relaxed(&lk->locked) != 0u)
         {
-            mu_cpu_relax();
-            spins = 0u;
-        }
-        else
-        {
-            mu_cpu_relax();
+            for(uint32_t k = 0u; k < spins; ++k)
+                mu_cpu_relax();
+            if(spins < 64u)
+                spins <<= 1;
         }
     }
 }
@@ -72,8 +69,11 @@ MU_INLINE void mu_spinlock_unlock(mu_spinlock* lk)
 
 /* ------------------------------------------------------------------
  * Reader-writer lock (writer-preferred once a writer is waiting).
- * state: low16 = reader count, high16 = writers waiting.
+ * state: bits 0..15 = reader count, bits 16..30 = writers waiting,
+ *        bit 31 = writer active.
  * ------------------------------------------------------------------ */
+
+#define MU_RWLOCK_WRITER_ACTIVE UINT32_C(0x80000000)
 
 typedef struct mu_rwlock
 {
@@ -94,7 +94,7 @@ MU_INLINE void mu_rwlock_rdlock(mu_rwlock* rw)
     {
         uint32_t s = mu_atomic32_load_acquire(&rw->state);
         uint32_t readers = s & 0xFFFFu;
-        uint32_t writers = s >> 16;
+        uint32_t writers = s >> 16; /* includes both waiting and active writer bit */
         if(writers > 0u || readers == 0xFFFFu)
         {
             mu_cpu_relax();
@@ -114,15 +114,17 @@ MU_INLINE void mu_rwlock_rdunlock(mu_rwlock* rw)
 MU_INLINE void mu_rwlock_wrlock(mu_rwlock* rw)
 {
     MU_ASSERT(rw != NULL);
-    /* announce writer intent (increment writers waiting) */
+    /* announce writer waiting in bits 16..30 */
     mu_atomic32_fetch_add(&rw->state, 1u << 16);
     for(;;)
     {
         uint32_t s = mu_atomic32_load_acquire(&rw->state);
-        uint32_t readers = s & 0xFFFFu;
-        uint32_t writers = s >> 16;
-        if(readers == 0u && writers == 1u)
-            return; /* acquired: no readers, we're the only waiter */
+        if((s & (MU_RWLOCK_WRITER_ACTIVE | 0xFFFFu)) == 0u)
+        {
+            uint32_t next = (s - (1u << 16)) | MU_RWLOCK_WRITER_ACTIVE;
+            if(mu_atomic32_compare_exchange(&rw->state, &s, next))
+                return;
+        }
         mu_cpu_relax();
     }
 }
@@ -130,7 +132,14 @@ MU_INLINE void mu_rwlock_wrlock(mu_rwlock* rw)
 MU_INLINE void mu_rwlock_wrunlock(mu_rwlock* rw)
 {
     MU_ASSERT(rw != NULL);
-    mu_atomic32_fetch_add(&rw->state, (uint32_t)(-(int32_t)(1u << 16)));
+    for(;;)
+    {
+        uint32_t s = mu_atomic32_load_relaxed(&rw->state);
+        MU_ASSERT((s & MU_RWLOCK_WRITER_ACTIVE) != 0u);
+        uint32_t next = s & ~MU_RWLOCK_WRITER_ACTIVE;
+        if(mu_atomic32_compare_exchange(&rw->state, &s, next))
+            return;
+    }
 }
 
 /* ------------------------------------------------------------------
@@ -149,27 +158,31 @@ MU_INLINE void mu_seqlock_init(mu_seqlock* sq)
     mu_atomic32_init(&sq->seq, 0u);
 }
 
-/* Writer: wait until seq is even, then mark odd (write in progress).
- * Returns the seq value to write under; call mu_seqlock_write_end when done. */
+/* Writer: serialize on seq becoming odd via CAS so concurrent writers never
+ * clobber each other, and acquire/release barrier prevents payload writes
+ * from hoisting above the odd transition on weakly ordered CPUs. */
 MU_INLINE uint32_t mu_seqlock_write_begin(mu_seqlock* sq)
 {
     MU_ASSERT(sq != NULL);
-    uint32_t s = mu_atomic32_load_acquire(&sq->seq);
-    while(s & 1u)
+    for(;;)
     {
-        mu_cpu_relax();
-        s = mu_atomic32_load_acquire(&sq->seq);
+        uint32_t s = mu_atomic32_load_acquire(&sq->seq);
+        if(s & 1u)
+        {
+            mu_cpu_relax();
+            continue;
+        }
+        if(mu_atomic32_compare_exchange(&sq->seq, &s, s + 1u))
+            return s;
     }
-    mu_atomic32_store_release(&sq->seq, s + 1u);
-    return s;
 }
 
 MU_INLINE void mu_seqlock_write_end(mu_seqlock* sq)
 {
     MU_ASSERT(sq != NULL);
-    /* increment to even: releases lock and bumps version */
-    mu_atomic32_store_release(&sq->seq,
-                              mu_atomic32_load_acquire(&sq->seq) + 1u);
+    uint32_t cur = mu_atomic32_load_relaxed(&sq->seq);
+    /* increment to even: release-store publishes payload writes first */
+    mu_atomic32_store_release(&sq->seq, cur + 1u);
 }
 
 /* Reader: snapshot seq at start; caller retries until mu_seqlock_read_retry
@@ -183,8 +196,13 @@ MU_INLINE uint32_t mu_seqlock_read_begin(const mu_seqlock* sq)
 MU_INLINE bool mu_seqlock_read_retry(const mu_seqlock* sq, uint32_t start)
 {
     MU_ASSERT(sq != NULL);
-    uint32_t end = mu_atomic32_load_acquire(&sq->seq);
-    return (start != end) || (start & 1u);
+    if(start & 1u)
+        return true;
+    /* Hardware LoadLoad acquire fence prevents earlier payload reads from
+       reordering below the closing sequence load on ARM64 / POWER. */
+    mu_atomic_fence_acquire();
+    uint32_t end = mu_atomic32_load_relaxed(&sq->seq);
+    return start != end;
 }
 
 MU_END_EXTERN_C

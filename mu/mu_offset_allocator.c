@@ -303,8 +303,8 @@ void oa_destroy(OA_Allocator* allocator)
     if(!allocator)
         return;
 
-    free(allocator->nodes);
-    free(allocator->free_nodes);
+    MU_FREE(allocator->nodes);
+    MU_FREE(allocator->free_nodes);
     allocator->nodes = NULL;
     allocator->free_nodes = NULL;
     allocator->size = 0;
@@ -321,7 +321,6 @@ void oa_reset(OA_Allocator* allocator)
 
     allocator->free_storage = 0;
     allocator->used_bins_top = 0;
-    allocator->free_offset = allocator->max_allocs - 1u;
 
     for(oa_uint32 i = 0; i < OA_NUM_TOP_BINS; i++)
         allocator->used_bins[i] = 0;
@@ -329,11 +328,32 @@ void oa_reset(OA_Allocator* allocator)
     for(oa_uint32 i = 0; i < OA_NUM_LEAF_BINS; i++)
         allocator->bin_indices[i] = OA_NODE_UNUSED;
 
-    free(allocator->nodes);
-    free(allocator->free_nodes);
+    MU_FREE(allocator->nodes);
+    MU_FREE(allocator->free_nodes);
+    allocator->nodes = NULL;
+    allocator->free_nodes = NULL;
+    allocator->free_offset = 0;
 
-    allocator->nodes = (OA_Node*)malloc(sizeof(OA_Node) * allocator->max_allocs);
-    allocator->free_nodes = (OA_NodeIndex*)malloc(sizeof(OA_NodeIndex) * allocator->max_allocs);
+    if(allocator->max_allocs == 0u)
+        return;
+
+#if SIZE_MAX <= UINT32_MAX
+    if((size_t)allocator->max_allocs > SIZE_MAX / sizeof(OA_Node))
+        return;
+#endif
+
+    allocator->nodes = (OA_Node*)MU_MALLOC(sizeof(OA_Node) * (size_t)allocator->max_allocs);
+    allocator->free_nodes = (OA_NodeIndex*)MU_MALLOC(sizeof(OA_NodeIndex) * (size_t)allocator->max_allocs);
+    if(!allocator->nodes || !allocator->free_nodes)
+    {
+        MU_FREE(allocator->nodes);
+        MU_FREE(allocator->free_nodes);
+        allocator->nodes = NULL;
+        allocator->free_nodes = NULL;
+        return;
+    }
+
+    allocator->free_offset = allocator->max_allocs - 1u;
 
     for(oa_uint32 i = 0; i < allocator->max_allocs; i++)
         allocator->free_nodes[i] = (OA_NodeIndex)(allocator->max_allocs - i - 1u);
@@ -469,7 +489,7 @@ OA_Allocation oa_allocate_aligned(OA_Allocator* allocator, oa_uint32 size, oa_ui
 
                 OA_ALIGN_STEP();
 
-                if(aligned + size <= nodeEnd)
+                if(aligned >= nodeStart && aligned <= nodeEnd && size <= nodeEnd - aligned)
                 {
                     oa_uint32 lead = aligned - nodeStart;
                     oa_uint32 trail = nodeEnd - (aligned + size);

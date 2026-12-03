@@ -11,23 +11,51 @@ MU_INLINE uint32_t* mu_bulk_storage_slot_next_ptr(mu_bulk_storage* storage, uint
 
 static bool mu_bulk_storage_grow(mu_bulk_storage* storage, uint32_t min_capacity)
 {
-    uint32_t new_capacity = storage->slot_capacity ? storage->slot_capacity * 2u : 64u;
+    uint32_t new_capacity = 64u;
+    if(storage->slot_capacity)
+    {
+        if(storage->slot_capacity > UINT32_MAX / 2u)
+            new_capacity = min_capacity;
+        else
+            new_capacity = storage->slot_capacity * 2u;
+    }
     while(new_capacity < min_capacity)
+    {
+        if(new_capacity > UINT32_MAX / 2u)
+        {
+            new_capacity = min_capacity;
+            break;
+        }
         new_capacity *= 2u;
+    }
 
-    uint8_t*  new_slots       = (uint8_t*)MU_REALLOC(storage->slots, storage->slot_size * (size_t)new_capacity);
-    uint32_t* new_generations = (uint32_t*)MU_REALLOC(storage->generations, sizeof(uint32_t) * (size_t)new_capacity);
-    uint8_t*  new_live        = (uint8_t*)MU_REALLOC(storage->live, sizeof(uint8_t) * (size_t)new_capacity);
-
-    if(!new_slots || !new_generations || !new_live)
+    if(storage->slot_size > SIZE_MAX / (size_t)new_capacity)
     {
         return false;
     }
+#if SIZE_MAX <= UINT32_MAX
+    if((size_t)new_capacity > SIZE_MAX / sizeof(uint32_t))
+        return false;
+#endif
+
+    /* Commit each successful realloc immediately so a failure on the 2nd or 3rd
+       allocation never leaks a reallocated block or leaves a freed pointer. */
+    uint8_t* new_slots = (uint8_t*)MU_REALLOC(storage->slots, storage->slot_size * (size_t)new_capacity);
+    if(!new_slots)
+        return false;
+    storage->slots = new_slots;
+
+    uint32_t* new_generations = (uint32_t*)MU_REALLOC(storage->generations, sizeof(uint32_t) * (size_t)new_capacity);
+    if(!new_generations)
+        return false;
+    storage->generations = new_generations;
+
+    uint8_t* new_live = (uint8_t*)MU_REALLOC(storage->live, sizeof(uint8_t) * (size_t)new_capacity);
+    if(!new_live)
+        return false;
+    storage->live = new_live;
 
     uint32_t old_capacity  = storage->slot_capacity;
-    storage->slots         = new_slots;
-    storage->generations   = new_generations;
-    storage->live          = new_live;
     storage->slot_capacity = new_capacity;
 
     MU_MEMSET(storage->slots + storage->slot_size * (size_t)old_capacity, 0, storage->slot_size * (size_t)(new_capacity - old_capacity));
@@ -39,6 +67,8 @@ static bool mu_bulk_storage_grow(mu_bulk_storage* storage, uint32_t min_capacity
 
 bool mu_bulk_storage_init(mu_bulk_storage* storage, size_t slot_size, uint32_t initial_slot_capacity)
 {
+    if(!storage)
+        return false;
     MU_MEMSET(storage, 0, sizeof(*storage));
     if(slot_size < sizeof(uint32_t))
         return false;
@@ -47,7 +77,10 @@ bool mu_bulk_storage_init(mu_bulk_storage* storage, size_t slot_size, uint32_t i
 
     uint32_t cap = initial_slot_capacity < 2u ? 2u : initial_slot_capacity;
     if(!mu_bulk_storage_grow(storage, cap))
+    {
+        mu_bulk_storage_deinit(storage);
         return false;
+    }
 
     storage->next_unused                  = 1u;
     *mu_bulk_storage_free_header(storage) = 0u;

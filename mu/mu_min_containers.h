@@ -43,21 +43,29 @@ MU_INLINE size_t mu_array_next_capacity(size_t current, size_t min_capacity)
 {
     size_t cap = (current == 0) ? 8u : current;
     while (cap < min_capacity)
+    {
+        if (cap > SIZE_MAX / 2u)
+            return min_capacity;
         cap *= 2u;
+    }
     return cap;
 }
 
 MU_INLINE void *mu_array_grow(void *a, size_t elem_size, size_t min_capacity)
 {
     size_t new_capacity = mu_array_next_capacity(mu_array_capacity(a), min_capacity);
+    if (elem_size > (SIZE_MAX - sizeof(mu_array_header)) / (new_capacity ? new_capacity : 1u))
+        return a;
     size_t new_size = sizeof(mu_array_header) + new_capacity * elem_size;
 
     if (a)
     {
         mu_array_header *h = mu_array_header_(a);
-        h = (mu_array_header *)MU_REALLOC(h, new_size);
-        h->capacity = new_capacity;
-        return (void *)(h + 1);
+        mu_array_header *next = (mu_array_header *)MU_REALLOC(h, new_size);
+        if (!next)
+            return a;
+        next->capacity = new_capacity;
+        return (void *)(next + 1);
     }
 
     mu_array_header *h = (mu_array_header *)MU_MALLOC(new_size);
@@ -78,7 +86,12 @@ MU_INLINE void *mu_array_reserve(void *a, size_t elem_size, size_t min_capacity)
 MU_INLINE void *mu_array_resize(void *a, size_t elem_size, size_t new_size)
 {
     if (new_size > mu_array_capacity(a))
-        a = mu_array_grow(a, elem_size, new_size);
+    {
+        void *grown = mu_array_grow(a, elem_size, new_size);
+        if (!grown || mu_array_capacity(grown) < new_size)
+            return grown;
+        a = grown;
+    }
     if (a)
         mu_array_header_(a)->size = new_size;
     return a;
@@ -95,8 +108,10 @@ MU_INLINE void mu_array_free(void *a)
     do                                                                                      \
     {                                                                                       \
         size_t mu__n = mu_array_size(a) + 1u;                                               \
-        (a) = MU_MIN_ARRAY_CAST(a, mu_array_resize((a), sizeof(*(a)), mu__n));                                    \
-        (a)[mu__n - 1u] = (v);                                                              \
+        if (mu__n == 0u) break;                                                             \
+        (a) = MU_MIN_ARRAY_CAST(a, mu_array_resize((a), sizeof(*(a)), mu__n));              \
+        if ((a) && mu_array_size(a) == mu__n)                                               \
+            (a)[mu__n - 1u] = (v);                                                          \
     } while (0)
 #define mu_array_pop(a)                                                                     \
     do                                                                                      \
@@ -362,28 +377,45 @@ MU_INLINE void mu_hash64_static_clear(mu_hash64_static *h)
 
 MU_INLINE bool mu_hash64_static_set(mu_hash64_static *h, uint64_t key, uint64_t value)
 {
-    if (key == MU_HASH_EMPTY || key == MU_HASH_TOMBSTONE)
+    if (!h || !h->keys || !h->values || h->capacity == 0u ||
+        key == MU_HASH_EMPTY || key == MU_HASH_TOMBSTONE)
         return false;
-    size_t idx = (size_t)(mu_hash64_mix(key) % h->capacity);
-    while (h->keys[idx] != MU_HASH_EMPTY && h->keys[idx] != key)
-        idx = (idx + 1u) % h->capacity;
-    h->keys[idx] = key;
-    h->values[idx] = value;
-    return true;
+    bool pow2 = (h->capacity & (h->capacity - 1u)) == 0u;
+    size_t idx = pow2 ? ((size_t)mu_hash64_mix(key) & (h->capacity - 1u))
+                      : ((size_t)(mu_hash64_mix(key) % h->capacity));
+    for (size_t step = 0; step < h->capacity; ++step)
+    {
+        if (h->keys[idx] == MU_HASH_EMPTY || h->keys[idx] == key)
+        {
+            h->keys[idx] = key;
+            h->values[idx] = value;
+            return true;
+        }
+        idx = pow2 ? ((idx + 1u) & (h->capacity - 1u)) : ((idx + 1u) % h->capacity);
+    }
+    return false;
 }
 
 MU_INLINE bool mu_hash64_static_get(const mu_hash64_static *h, uint64_t key, uint64_t *out_value)
 {
-    if (key == MU_HASH_EMPTY || key == MU_HASH_TOMBSTONE)
+    if (!h || !h->keys || !h->values || h->capacity == 0u ||
+        key == MU_HASH_EMPTY || key == MU_HASH_TOMBSTONE)
         return false;
-    size_t idx = (size_t)(mu_hash64_mix(key) % h->capacity);
-    while (h->keys[idx] != MU_HASH_EMPTY && h->keys[idx] != key)
-        idx = (idx + 1u) % h->capacity;
-    if (h->keys[idx] == key)
+    bool pow2 = (h->capacity & (h->capacity - 1u)) == 0u;
+    size_t idx = pow2 ? ((size_t)mu_hash64_mix(key) & (h->capacity - 1u))
+                      : ((size_t)(mu_hash64_mix(key) % h->capacity));
+    for (size_t step = 0; step < h->capacity; ++step)
     {
-        if (out_value)
-            *out_value = h->values[idx];
-        return true;
+        uint64_t k = h->keys[idx];
+        if (k == MU_HASH_EMPTY)
+            return false;
+        if (k == key)
+        {
+            if (out_value)
+                *out_value = h->values[idx];
+            return true;
+        }
+        idx = pow2 ? ((idx + 1u) & (h->capacity - 1u)) : ((idx + 1u) % h->capacity);
     }
     return false;
 }

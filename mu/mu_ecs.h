@@ -50,12 +50,12 @@ typedef struct mu_ecs_world mu_ecs_world;
    Entity IDs
    =============================
 
-Bit layout (little endian):
+Bit layout (little endian, 2 unused top bits):
 
-|31                9|8         0|
-+-------------------+-----------+
-|   generation (8)  | index (22)|
-+-------------------+-----------+
+|31 30|29         22|21            0|
++-----+-------------+---------------+
+| 00  |   gen (8)   |   index (22)  |
++-----+-------------+---------------+
 */
 
 typedef struct mu_ecs_entity {
@@ -113,48 +113,78 @@ MU_INLINE void mu_ecs_entity_manager_free(mu_ecs_entity_manager* em) {
     MU_MEMSET(em, 0, sizeof(*em));
 }
 
-MU_INLINE void mu_ecs_entity_manager_reserve(mu_ecs_entity_manager* em, uint32_t cap) {
-    if (cap <= em->generation_capacity) {
-        return;
+MU_INLINE uint32_t mu_ecs__grow_pow2_u32(uint32_t cur, uint32_t start, uint32_t min_cap) {
+    uint32_t cap = cur ? cur : start;
+    while (cap < min_cap) {
+        if (cap > UINT32_MAX / 2u) {
+            return 0u;
+        }
+        cap *= 2u;
     }
-    uint32_t new_cap = em->generation_capacity ? em->generation_capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
-    }
-    em->generation = (uint8_t*)MU_REALLOC(em->generation, new_cap * sizeof(uint8_t));
-    MU_MEMSET(em->generation + em->generation_capacity, 0,
-                  (new_cap - em->generation_capacity) * sizeof(uint8_t));
-    em->generation_capacity = new_cap;
+    return cap;
 }
 
-MU_INLINE void mu_ecs_entity_manager_free_queue_reserve(mu_ecs_entity_manager* em, uint32_t cap) {
+MU_INLINE bool mu_ecs_entity_manager_reserve(mu_ecs_entity_manager* em, uint32_t cap) {
+    if (cap <= em->generation_capacity) {
+        return true;
+    }
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(em->generation_capacity, 64u, cap);
+    if (!new_cap) {
+        new_cap = cap;
+    }
+    uint8_t* next = (uint8_t*)MU_REALLOC(em->generation, (size_t)new_cap * sizeof(uint8_t));
+    if (!next) {
+        return false;
+    }
+    em->generation = next;
+    MU_MEMSET(em->generation + em->generation_capacity, 0,
+              (size_t)(new_cap - em->generation_capacity) * sizeof(uint8_t));
+    em->generation_capacity = new_cap;
+    return true;
+}
+
+MU_INLINE bool mu_ecs_entity_manager_free_queue_reserve(mu_ecs_entity_manager* em, uint32_t cap) {
     if (cap <= em->free_capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = em->free_capacity ? em->free_capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(em->free_capacity, 64u, cap);
+    if (!new_cap) {
+        return false;
     }
-    uint32_t* new_q = (uint32_t*)MU_MALLOC(new_cap * sizeof(uint32_t));
-    for (uint32_t i = 0; i < em->free_count; ++i) {
-        uint32_t idx = (em->free_head + i) % em->free_capacity;
-        new_q[i] = em->free_queue[idx];
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(uint32_t)) {
+        return false;
+    }
+#endif
+    uint32_t* new_q = (uint32_t*)MU_MALLOC((size_t)new_cap * sizeof(uint32_t));
+    if (!new_q) {
+        return false;
+    }
+    if (em->free_queue && em->free_capacity) {
+        uint32_t mask = em->free_capacity - 1u;
+        for (uint32_t i = 0; i < em->free_count; ++i) {
+            uint32_t idx = (em->free_head + i) & mask;
+            new_q[i] = em->free_queue[idx];
+        }
     }
     MU_FREE(em->free_queue);
     em->free_queue = new_q;
     em->free_head = 0;
     em->free_tail = em->free_count;
     em->free_capacity = new_cap;
+    return true;
 }
 
 MU_INLINE mu_ecs_entity mu_ecs_entity_create(mu_ecs_entity_manager* em) {
     uint32_t idx;
-    if (em->free_count > em->min_free) {
+    if (em->free_count > em->min_free && em->free_capacity > 0u) {
         idx = em->free_queue[em->free_head];
-        em->free_head = (em->free_head + 1u) % em->free_capacity;
+        em->free_head = (em->free_head + 1u) & (em->free_capacity - 1u);
         --em->free_count;
     } else {
-        mu_ecs_entity_manager_reserve(em, em->generation_count + 1u);
+        if (!mu_ecs_entity_manager_reserve(em, em->generation_count + 1u)) {
+            return (mu_ecs_entity){UINT32_MAX};
+        }
         idx = em->generation_count++;
         MU_ASSERT(idx < (1u << MU_ECS_ENTITY_INDEX_BITS));
     }
@@ -176,15 +206,17 @@ MU_INLINE int mu_ecs_entity_alive(const mu_ecs_entity_manager* em, mu_ecs_entity
 }
 
 MU_INLINE void mu_ecs_entity_destroy(mu_ecs_entity_manager* em, mu_ecs_entity e) {
-    uint32_t idx = mu_ecs_entity_index(e);
-    if (idx >= em->generation_count) {
+    if (!mu_ecs_entity_alive(em, e)) {
         return;
     }
+    uint32_t idx = mu_ecs_entity_index(e);
     ++em->generation[idx];
 
-    mu_ecs_entity_manager_free_queue_reserve(em, em->free_count + 1u);
+    if (!mu_ecs_entity_manager_free_queue_reserve(em, em->free_count + 1u)) {
+        return;
+    }
     em->free_queue[em->free_tail] = idx;
-    em->free_tail = (em->free_tail + 1u) % em->free_capacity;
+    em->free_tail = (em->free_tail + 1u) & (em->free_capacity - 1u);
     ++em->free_count;
 }
 
@@ -226,32 +258,53 @@ MU_INLINE void mu_ecs_pool_free(mu_ecs_pool* p) {
     MU_MEMSET(p, 0, sizeof(*p));
 }
 
-MU_INLINE void mu_ecs_pool_reserve(mu_ecs_pool* p, uint32_t cap) {
+MU_INLINE bool mu_ecs_pool_reserve(mu_ecs_pool* p, uint32_t cap) {
     if (cap <= p->capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = p->capacity ? p->capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(p->capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(mu_ecs_entity) ||
+        (p->elem_size && (size_t)new_cap > SIZE_MAX / (size_t)p->elem_size)) {
+        return false;
     }
-    p->entities = (mu_ecs_entity*)MU_REALLOC(p->entities, new_cap * sizeof(mu_ecs_entity));
-    p->data = (uint8_t*)MU_REALLOC(p->data, new_cap * (size_t)p->elem_size);
+#endif
+    mu_ecs_entity* next_entities = (mu_ecs_entity*)MU_REALLOC(p->entities, (size_t)new_cap * sizeof(mu_ecs_entity));
+    if (!next_entities) {
+        return false;
+    }
+    p->entities = next_entities;
+    uint8_t* next_data = (uint8_t*)MU_REALLOC(p->data, (size_t)new_cap * (size_t)p->elem_size);
+    if (!next_data) {
+        return false;
+    }
+    p->data = next_data;
     p->capacity = new_cap;
+    return true;
 }
 
-MU_INLINE void mu_ecs_pool_sparse_reserve(mu_ecs_pool* p, uint32_t cap) {
+MU_INLINE bool mu_ecs_pool_sparse_reserve(mu_ecs_pool* p, uint32_t cap) {
     if (cap <= p->sparse_capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = p->sparse_capacity ? p->sparse_capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(p->sparse_capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(uint32_t)) {
+        return false;
     }
-    p->sparse = (uint32_t*)MU_REALLOC(p->sparse, new_cap * sizeof(uint32_t));
+#endif
+    uint32_t* next_sparse = (uint32_t*)MU_REALLOC(p->sparse, (size_t)new_cap * sizeof(uint32_t));
+    if (!next_sparse) {
+        return false;
+    }
+    p->sparse = next_sparse;
     for (uint32_t i = p->sparse_capacity; i < new_cap; ++i) {
         p->sparse[i] = UINT32_MAX;
     }
     p->sparse_capacity = new_cap;
+    return true;
 }
 
 MU_INLINE int mu_ecs_pool_has(const mu_ecs_pool* p, mu_ecs_entity e) {
@@ -276,14 +329,18 @@ MU_INLINE void* mu_ecs_pool_get(const mu_ecs_pool* p, mu_ecs_entity e) {
 
 MU_INLINE void* mu_ecs_pool_add(mu_ecs_pool* p, mu_ecs_entity e) {
     uint32_t idx = mu_ecs_entity_index(e);
-    mu_ecs_pool_sparse_reserve(p, idx + 1u);
+    if (!mu_ecs_pool_sparse_reserve(p, idx + 1u)) {
+        return NULL;
+    }
 
     uint32_t dense = p->sparse[idx];
     if (dense != UINT32_MAX && dense < p->size && p->entities[dense].id == e.id) {
         return p->data + (size_t)dense * p->elem_size;
     }
 
-    mu_ecs_pool_reserve(p, p->size + 1u);
+    if (!mu_ecs_pool_reserve(p, p->size + 1u)) {
+        return NULL;
+    }
     dense = p->size++;
 
     p->entities[dense] = e;
@@ -373,61 +430,75 @@ MU_INLINE void mu_ecs_transform_free(mu_ecs_transform_store* t) {
     MU_MEMSET(t, 0, sizeof(*t));
 }
 
-MU_INLINE void mu_ecs_transform_sparse_reserve(mu_ecs_transform_store* t, uint32_t cap) {
+MU_INLINE bool mu_ecs_transform_sparse_reserve(mu_ecs_transform_store* t, uint32_t cap) {
     if (cap <= t->sparse_capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = t->sparse_capacity ? t->sparse_capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(t->sparse_capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(uint32_t)) {
+        return false;
     }
-    t->sparse = (uint32_t*)MU_REALLOC(t->sparse, new_cap * sizeof(uint32_t));
+#endif
+    uint32_t* next_sparse = (uint32_t*)MU_REALLOC(t->sparse, (size_t)new_cap * sizeof(uint32_t));
+    if (!next_sparse) {
+        return false;
+    }
+    t->sparse = next_sparse;
     for (uint32_t i = t->sparse_capacity; i < new_cap; ++i) {
         t->sparse[i] = UINT32_MAX;
     }
     t->sparse_capacity = new_cap;
+    return true;
 }
 
-MU_INLINE void mu_ecs_transform_stack_reserve(mu_ecs_transform_store* t, uint32_t cap) {
+MU_INLINE bool mu_ecs_transform_stack_reserve(mu_ecs_transform_store* t, uint32_t cap) {
     if (cap <= t->stack_capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = t->stack_capacity ? t->stack_capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(t->stack_capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(int32_t)) {
+        return false;
     }
-    t->stack = (int32_t*)MU_REALLOC(t->stack, new_cap * sizeof(int32_t));
+#endif
+    int32_t* next_stack = (int32_t*)MU_REALLOC(t->stack, (size_t)new_cap * sizeof(int32_t));
+    if (!next_stack) {
+        return false;
+    }
+    t->stack = next_stack;
     t->stack_capacity = new_cap;
+    return true;
 }
 
-MU_INLINE void mu_ecs_transform_reserve(mu_ecs_transform_store* t, uint32_t cap) {
+MU_INLINE bool mu_ecs_transform_reserve(mu_ecs_transform_store* t, uint32_t cap) {
     if (cap <= t->capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = t->capacity ? t->capacity : 64u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(t->capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+
+    size_t per_elem = sizeof(mu_ecs_entity) + 32u * sizeof(float) + 4u * sizeof(int32_t);
+    if ((size_t)new_cap > SIZE_MAX / per_elem) {
+        return false;
     }
 
-    size_t bytes = 0;
-    bytes += new_cap * sizeof(mu_ecs_entity);
-    bytes += new_cap * 16u * sizeof(float);
-    bytes += new_cap * 16u * sizeof(float);
-    bytes += new_cap * sizeof(int32_t);
-    bytes += new_cap * sizeof(int32_t);
-    bytes += new_cap * sizeof(int32_t);
-    bytes += new_cap * sizeof(int32_t);
-
+    size_t bytes = (size_t)new_cap * per_elem;
     void* new_buf = MU_MALLOC(bytes);
+    if (!new_buf) {
+        return false;
+    }
     uint8_t* p = (uint8_t*)new_buf;
 
-    mu_ecs_entity* new_entity = (mu_ecs_entity*)p; p += new_cap * sizeof(mu_ecs_entity);
-    float* new_local = (float*)p; p += new_cap * 16u * sizeof(float);
-    float* new_world = (float*)p; p += new_cap * 16u * sizeof(float);
-    int32_t* new_parent = (int32_t*)p; p += new_cap * sizeof(int32_t);
-    int32_t* new_first = (int32_t*)p; p += new_cap * sizeof(int32_t);
-    int32_t* new_next = (int32_t*)p; p += new_cap * sizeof(int32_t);
-    int32_t* new_prev = (int32_t*)p; p += new_cap * sizeof(int32_t);
+    mu_ecs_entity* new_entity = (mu_ecs_entity*)p; p += (size_t)new_cap * sizeof(mu_ecs_entity);
+    float* new_local = (float*)p; p += (size_t)new_cap * 16u * sizeof(float);
+    float* new_world = (float*)p; p += (size_t)new_cap * 16u * sizeof(float);
+    int32_t* new_parent = (int32_t*)p; p += (size_t)new_cap * sizeof(int32_t);
+    int32_t* new_first = (int32_t*)p; p += (size_t)new_cap * sizeof(int32_t);
+    int32_t* new_next = (int32_t*)p; p += (size_t)new_cap * sizeof(int32_t);
+    int32_t* new_prev = (int32_t*)p; p += (size_t)new_cap * sizeof(int32_t);
 
     if (t->size) {
         MU_MEMCPY(new_entity, t->entity, t->size * sizeof(mu_ecs_entity));
@@ -449,6 +520,7 @@ MU_INLINE void mu_ecs_transform_reserve(mu_ecs_transform_store* t, uint32_t cap)
     t->next_sibling = new_next;
     t->prev_sibling = new_prev;
     t->capacity = new_cap;
+    return true;
 }
 
 MU_INLINE void mu_ecs_transform_identity(float* m16) {
@@ -524,7 +596,12 @@ MU_INLINE void mu_ecs_transform_propagate(mu_ecs_transform_store* t, int32_t roo
     Immediate update: write local then recompute world for root and all descendants.
     We do a manual DFS with a tiny stack to avoid recursion depth surprises.
     */
-    mu_ecs_transform_stack_reserve(t, t->size + 1u);
+    if (root < 0 || (uint32_t)root >= t->size) {
+        return;
+    }
+    if (!mu_ecs_transform_stack_reserve(t, t->size + 1u)) {
+        return;
+    }
 
     uint32_t sp = 0;
     t->stack[sp++] = root;
@@ -551,14 +628,18 @@ MU_INLINE void mu_ecs_transform_propagate(mu_ecs_transform_store* t, int32_t roo
 
 MU_INLINE mu_ecs_instance mu_ecs_transform_add(mu_ecs_transform_store* t, mu_ecs_entity e) {
     uint32_t idx = mu_ecs_entity_index(e);
-    mu_ecs_transform_sparse_reserve(t, idx + 1u);
+    if (!mu_ecs_transform_sparse_reserve(t, idx + 1u)) {
+        return MU_ECS_INSTANCE_INVALID;
+    }
 
     mu_ecs_instance existing = mu_ecs_transform_find(t, e);
     if (mu_ecs_instance_valid(existing)) {
         return existing;
     }
 
-    mu_ecs_transform_reserve(t, t->size + 1u);
+    if (!mu_ecs_transform_reserve(t, t->size + 1u)) {
+        return MU_ECS_INSTANCE_INVALID;
+    }
     uint32_t dense = t->size++;
 
     t->entity[dense] = e;
@@ -1033,38 +1114,54 @@ MU_INLINE void mu_ecs_resource_registry_free(mu_ecs_resource_registry* r) {
     MU_MEMSET(r, 0, sizeof(*r));
 }
 
-MU_INLINE void mu_ecs_resource_registry_pool_reserve(mu_ecs_resource_registry* r, uint32_t cap) {
+MU_INLINE bool mu_ecs_resource_registry_pool_reserve(mu_ecs_resource_registry* r, uint32_t cap) {
     if (cap <= r->pool_capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = r->pool_capacity ? r->pool_capacity : 32u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(r->pool_capacity, 32u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(mu_ecs_pool*)) {
+        return false;
     }
-    r->pools = (mu_ecs_pool**)MU_REALLOC(r->pools, new_cap * sizeof(mu_ecs_pool*));
+#endif
+    mu_ecs_pool** next = (mu_ecs_pool**)MU_REALLOC(r->pools, (size_t)new_cap * sizeof(mu_ecs_pool*));
+    if (!next) {
+        return false;
+    }
+    r->pools = next;
     for (uint32_t i = r->pool_capacity; i < new_cap; ++i) {
         r->pools[i] = NULL;
     }
     r->pool_capacity = new_cap;
+    return true;
 }
 
-MU_INLINE void mu_ecs_resource_registry_prefab_reserve(mu_ecs_resource_registry* r, uint32_t cap) {
+MU_INLINE bool mu_ecs_resource_registry_prefab_reserve(mu_ecs_resource_registry* r, uint32_t cap) {
     if (cap <= r->prefab_capacity) {
-        return;
+        return true;
     }
-    uint32_t new_cap = r->prefab_capacity ? r->prefab_capacity : 32u;
-    while (new_cap < cap) {
-        new_cap *= 2u;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(r->prefab_capacity, 32u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(mu_ecs_prefab*)) {
+        return false;
     }
-    r->prefabs = (const mu_ecs_prefab**)MU_REALLOC(r->prefabs, new_cap * sizeof(mu_ecs_prefab*));
+#endif
+    const mu_ecs_prefab** next = (const mu_ecs_prefab**)MU_REALLOC(r->prefabs, (size_t)new_cap * sizeof(mu_ecs_prefab*));
+    if (!next) {
+        return false;
+    }
+    r->prefabs = next;
     for (uint32_t i = r->prefab_capacity; i < new_cap; ++i) {
         r->prefabs[i] = NULL;
     }
     r->prefab_capacity = new_cap;
+    return true;
 }
 
 MU_INLINE void mu_ecs_resource_registry_set_pool(mu_ecs_resource_registry* r, uint32_t kind, mu_ecs_pool* pool) {
-    mu_ecs_resource_registry_pool_reserve(r, kind + 1u);
+    if (!mu_ecs_resource_registry_pool_reserve(r, kind + 1u)) return;
     r->pools[kind] = pool;
 }
 
@@ -1076,7 +1173,7 @@ MU_INLINE mu_ecs_pool* mu_ecs_resource_registry_get_pool(const mu_ecs_resource_r
 }
 
 MU_INLINE void mu_ecs_resource_registry_set_prefab(mu_ecs_resource_registry* r, uint32_t id, const mu_ecs_prefab* prefab) {
-    mu_ecs_resource_registry_prefab_reserve(r, id + 1u);
+    if (!mu_ecs_resource_registry_prefab_reserve(r, id + 1u)) return;
     r->prefabs[id] = prefab;
 }
 

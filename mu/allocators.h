@@ -23,12 +23,24 @@ MU_INLINE uintptr_t mu_align_up_ptr(uintptr_t x, uintptr_t a) {
 	return (x + (a - 1u)) & ~(a - 1u);
 }
 
+MU_INLINE uint32_t mu_alloc__ctz_u32(uint32_t x) {
+	if (x == 0u) return 32u;
+#if defined(__GNUC__) || defined(__clang__)
+	return (uint32_t)__builtin_ctz(x);
+#else
+	uint32_t c = 0u;
+	while ((x & 1u) == 0u) { x >>= 1u; ++c; }
+	return c;
+#endif
+}
+
 MU_INLINE uint32_t mu_is_pow2_u32(uint32_t x) {
 	return x && ((x & (x - 1u)) == 0u);
 }
 
 MU_INLINE uint32_t mu_next_pow2_u32(uint32_t x) {
 	if (x <= 1u) return 1u;
+	if (x > 0x80000000u) return 0u;
 	--x;
 	x |= x >> 1u;
 	x |= x >> 2u;
@@ -204,9 +216,12 @@ void* mu_pool_alloc(mu_pool* p) {
 }
 
 void mu_pool_free(mu_pool* p, void* ptr) {
-	if (!p || !ptr) return;
+	if (!p || !ptr || p->block_size == 0u) return;
 	uint8_t* bptr = (uint8_t*)ptr;
-	uint32_t idx = (uint32_t)((bptr - p->base) / p->block_size);
+	uint32_t off = (uint32_t)(bptr - p->base);
+	uint32_t idx = ((p->block_size & (p->block_size - 1u)) == 0u)
+					   ? (off >> mu_alloc__ctz_u32(p->block_size))
+					   : (off / p->block_size);
 	uint32_t* next = (uint32_t*)bptr;
 	*next = p->free_head;
 	p->free_head = idx;
@@ -224,10 +239,12 @@ MU_INLINE uint32_t mu_buddy_num_levels(uint32_t total_size, uint32_t leaf_size) 
 }
 
 MU_INLINE uint32_t mu_buddy_num_blocks(uint32_t num_levels) {
+	if (num_levels == 0u || num_levels >= 32u) return 0u;
 	return (1u << num_levels) - 1u;
 }
 
 MU_INLINE uint32_t mu_buddy_num_internal(uint32_t num_levels) {
+	if (num_levels <= 1u || num_levels > 32u) return 0u;
 	return (1u << (num_levels - 1u)) - 1u;
 }
 
@@ -330,14 +347,15 @@ uint32_t mu_buddy_metadata_size(uint32_t total_size, uint32_t leaf_size) {
 		return 0u;
 	}
 	uint32_t levels = mu_buddy_num_levels(total_size, leaf_size);
-	if (levels < 1u) return 0u;
+	if (levels < 1u || levels > 28u) return 0u;
 	uint32_t num_blocks = mu_buddy_num_blocks(levels);
 	uint32_t num_internal = mu_buddy_num_internal(levels);
-	uint32_t free_head_bytes = levels * sizeof(uint32_t);
-	uint32_t free_next_bytes = num_blocks * sizeof(uint32_t) * 2u;
-	uint32_t split_bytes = mu_bitset_bytes(num_internal);
-	uint32_t xor_bytes = mu_bitset_bytes(num_blocks / 2u);
-	return free_head_bytes + free_next_bytes + split_bytes + xor_bytes;
+	uint64_t total = (uint64_t)levels * sizeof(uint32_t)
+				   + (uint64_t)num_blocks * sizeof(uint32_t) * 2u
+				   + (uint64_t)mu_bitset_bytes(num_internal)
+				   + (uint64_t)mu_bitset_bytes(num_blocks / 2u);
+	if (total > (uint64_t)UINT32_MAX) return 0u;
+	return (uint32_t)total;
 }
 
 int mu_buddy_init(mu_buddy* b,
@@ -348,10 +366,10 @@ int mu_buddy_init(mu_buddy* b,
 	if (!mu_is_pow2_u32(arena_size) || !mu_is_pow2_u32(leaf_size) || arena_size < leaf_size) return 0;
 
 	uint32_t levels = mu_buddy_num_levels(arena_size, leaf_size);
-	if (levels < 1u) return 0;
+	if (levels < 1u || levels > 28u) return 0;
 
 	uint32_t need = mu_buddy_metadata_size(arena_size, leaf_size);
-	if (metadata_size < need) return 0;
+	if (need == 0u || metadata_size < need) return 0;
 
 	uint8_t* meta = (uint8_t*)metadata;
 	b->base = (uint8_t*)arena;
@@ -425,7 +443,7 @@ void* mu_buddy_alloc(mu_buddy* b, uint32_t size, uint32_t align) {
 	if (need < b->leaf_size) need = b->leaf_size;
 	need = mu_next_pow2_u32(need);
 
-	if (need > b->total_size) return NULL;
+	if (need == 0u || need > b->total_size) return NULL;
 
 	uint32_t level = mu_level_of_size(b, need);
 
@@ -465,13 +483,13 @@ MU_INLINE uint32_t mu_buddy_level_from_ptr(mu_buddy* b, void* ptr) {
 	uint8_t* p = (uint8_t*)ptr;
 	uint32_t offset = (uint32_t)(p - b->base);
 	uint32_t level = 0u;
-	uint32_t block_size = b->total_size;
+	uint32_t block_shift = mu_alloc__ctz_u32(b->total_size);
 
 	while (level + 1u < b->num_levels) {
-		uint32_t index = offset / block_size;
+		uint32_t index = offset >> block_shift;
 		uint32_t block_index = mu_block_index(b, level, index);
 		if (!mu_bit_get(b->split_map, block_index)) return level;
-		block_size >>= 1u;
+		--block_shift;
 		++level;
 	}
 	return b->num_levels - 1u;
@@ -506,12 +524,12 @@ void mu_buddy_free_known(mu_buddy* b, void* ptr, uint32_t size) {
 	uint32_t need = size;
 	if (need < b->leaf_size) need = b->leaf_size;
 	need = mu_next_pow2_u32(need);
-	if (need > b->total_size) return;
+	if (need == 0u || need > b->total_size) return;
 
 	uint32_t level = mu_level_of_size(b, need);
 	uint32_t block_size = mu_level_block_size(b, level);
 	uint32_t offset = (uint32_t)((uint8_t*)ptr - b->base);
-	uint32_t index_in_level = offset / block_size;
+	uint32_t index_in_level = offset >> mu_alloc__ctz_u32(block_size);
 
 	mu_buddy_free_at_level(b, level, mu_block_index(b, level, index_in_level));
 }
@@ -521,7 +539,7 @@ void mu_buddy_free(mu_buddy* b, void* ptr) {
 	uint32_t level = mu_buddy_level_from_ptr(b, ptr);
 	uint32_t block_size = mu_level_block_size(b, level);
 	uint32_t offset = (uint32_t)((uint8_t*)ptr - b->base);
-	uint32_t index_in_level = offset / block_size;
+	uint32_t index_in_level = offset >> mu_alloc__ctz_u32(block_size);
 
 	mu_buddy_free_at_level(b, level, mu_block_index(b, level, index_in_level));
 }

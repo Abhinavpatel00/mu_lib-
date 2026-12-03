@@ -1,11 +1,13 @@
 #include "mu_profile.h"
 #include "mu_perf.h" // Replace with the header containing mu_time_now().
+#include "mu_sync.h"
 
 #include <stdio.h>
 #include <string.h>
 
 static MuProfileEntry g_entries[MU_PROFILE_CAPACITY];
 static uint32_t g_entry_count;
+static mu_spinlock g_profile_lock = { { 0u }, { 0u } };
 
 // A scope is identified by both its function and its custom label.
 // This lets one function contain multiple independently measured blocks.
@@ -50,6 +52,7 @@ void mu_profile_end(MuProfileScope *scope)
         return;
 
     const uint64_t elapsed = mu_time_now() - scope->start_ns;
+    mu_spinlock_lock(&g_profile_lock);
     MuProfileEntry *e = mu_profile_find(scope->function, scope->name);
 
     if (e) {
@@ -61,22 +64,31 @@ void mu_profile_end(MuProfileScope *scope)
 
         ++e->calls;
     }
+    mu_spinlock_unlock(&g_profile_lock);
 
     scope->active = false;
 }
 
 uint32_t mu_profile_count(void)
 {
-    return g_entry_count;
+    mu_spinlock_lock(&g_profile_lock);
+    uint32_t count = g_entry_count;
+    mu_spinlock_unlock(&g_profile_lock);
+    return count;
 }
 
 const MuProfileEntry *mu_profile_get(uint32_t index)
 {
-    return index < g_entry_count ? &g_entries[index] : NULL;
+    mu_spinlock_lock(&g_profile_lock);
+    const MuProfileEntry *entry = index < g_entry_count ? &g_entries[index] : NULL;
+    mu_spinlock_unlock(&g_profile_lock);
+    return entry;
 }
 
 void mu_profile_reset(void)
 {
+    mu_spinlock_lock(&g_profile_lock);
     memset(g_entries, 0, sizeof(g_entries));
     g_entry_count = 0;
+    mu_spinlock_unlock(&g_profile_lock);
 }

@@ -88,6 +88,32 @@ MU_INLINE void mu_cpu_relax(void)
 #endif
 }
 
+MU_INLINE void mu_atomic_fence_acquire(void)
+{
+#if defined(MU_ATOMIC_GNU)
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#elif defined(MU_ATOMIC_MSVC)
+#  if defined(_M_ARM64)
+    __dmb(_ARM64_BARRIER_ISHLD);
+#  else
+    _ReadWriteBarrier();
+#  endif
+#endif
+}
+
+MU_INLINE void mu_atomic_fence_release(void)
+{
+#if defined(MU_ATOMIC_GNU)
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#elif defined(MU_ATOMIC_MSVC)
+#  if defined(_M_ARM64)
+    __dmb(_ARM64_BARRIER_ISH);
+#  else
+    _ReadWriteBarrier();
+#  endif
+#endif
+}
+
 /* --------------------------------------------------------------------------
  * 32-bit atomics
  * -------------------------------------------------------------------------- */
@@ -226,9 +252,7 @@ MU_INLINE uint64_t mu_atomic64_load_acquire(const mu_atomic64_t* a)
 #if defined(MU_ATOMIC_GNU)
     return __atomic_load_n(&a->v, __ATOMIC_ACQUIRE);
 #elif defined(MU_ATOMIC_MSVC)
-    uint64_t v = a->v;
-    _ReadBarrier();
-    return v;
+    return (uint64_t)_InterlockedCompareExchange64((volatile long long*)&a->v, 0, 0);
 #else
     return a->v;
 #endif
@@ -248,8 +272,7 @@ MU_INLINE void mu_atomic64_store_release(mu_atomic64_t* a, uint64_t value)
 #if defined(MU_ATOMIC_GNU)
     __atomic_store_n(&a->v, value, __ATOMIC_RELEASE);
 #elif defined(MU_ATOMIC_MSVC)
-    _WriteBarrier();
-    a->v = value;
+    (void)_InterlockedExchange64((volatile long long*)&a->v, (long long)value);
 #else
     a->v = value;
 #endif
@@ -339,9 +362,11 @@ MU_INLINE void* mu_atomicptr_load_acquire(const mu_atomicptr_t* a)
 #if defined(MU_ATOMIC_GNU)
     return __atomic_load_n(&a->v, __ATOMIC_ACQUIRE);
 #elif defined(MU_ATOMIC_MSVC)
-    void* v = (void*)a->v;
-    _ReadBarrier();
-    return v;
+#  if defined(_WIN64)
+    return _InterlockedCompareExchangePointer((void* volatile*)&a->v, NULL, NULL);
+#  else
+    return (void*)(uintptr_t)_InterlockedCompareExchange((volatile long*)&a->v, 0, 0);
+#  endif
 #else
     return (void*)a->v;
 #endif
@@ -361,8 +386,11 @@ MU_INLINE void mu_atomicptr_store_release(mu_atomicptr_t* a, void* value)
 #if defined(MU_ATOMIC_GNU)
     __atomic_store_n(&a->v, value, __ATOMIC_RELEASE);
 #elif defined(MU_ATOMIC_MSVC)
-    _WriteBarrier();
-    a->v = value;
+#  if defined(_WIN64)
+    (void)_InterlockedExchangePointer((void* volatile*)&a->v, value);
+#  else
+    (void)_InterlockedExchange((volatile long*)&a->v, (long)(uintptr_t)value);
+#  endif
 #else
     a->v = value;
 #endif

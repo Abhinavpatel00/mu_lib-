@@ -226,11 +226,15 @@ MU_INLINE mu_slab_manager_entry* mu_slab_manager_alloc_reclaimed(
 
     MU_ASSERT(mgr && size > 0);
     MU_ASSERT(heap < mgr->num_heaps);
+    if (!mgr || size == 0 || heap >= mgr->num_heaps)
+        return NULL;
 
     order = mu_slab_manager__ceil_log2(size);
     if (order < mgr->min_order)
         order = mgr->min_order;
     MU_ASSERT(order < mgr->min_order + mgr->num_orders);
+    if (order >= mgr->min_order + mgr->num_orders)
+        return NULL;
 
     entry_size = 1u << order;
     if (mgr->allow_three_fourths && size <= entry_size * 3u / 4u)

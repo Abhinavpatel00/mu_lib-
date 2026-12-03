@@ -1,15 +1,18 @@
 
 #include "mu_hash_table.h"
 #include "mu_multi_index.h"
+
+#define MU_MULTI_INDEX_HASH_SEED UINT64_C(0x9e3779b97f4a7c15)
 enum
 {
     MU_MULTI_INDEX_MAP_EMPTY = 0,
     MU_MULTI_INDEX_MAP_USED  = 1,
-    MU_MULTI_INDEX_MAP_TOMB  = 2,
 };
 
 static uint32_t mu_multi_index_next_pow2_u32(uint32_t value)
 {
+    if(value > UINT32_C(0x80000000))
+        return 0u;
     uint32_t n = 1;
     while(n < value)
         n <<= 1;
@@ -18,28 +21,19 @@ static uint32_t mu_multi_index_next_pow2_u32(uint32_t value)
 
 static uint32_t mu_multi_index_map_find_slot(const mu_multi_index* index, uint64_t key)
 {
-    uint32_t cap       = index->map_capacity;
-    uint32_t i         = (uint32_t)(hash_u64(key) % cap);
-    uint32_t first_tomb = MU_MULTI_INDEX_NONE;
+    uint32_t cap  = index->map_capacity;
+    uint32_t mask = cap - 1u;
+    uint32_t i    = (uint32_t)mu_hash_u64(key, MU_MULTI_INDEX_HASH_SEED) & mask;
 
-    for(;;)
+    for(uint32_t step = 0; step < cap; ++step)
     {
         uint8_t state = index->map_states[i];
-        if(state == MU_MULTI_INDEX_MAP_EMPTY)
-            return first_tomb != MU_MULTI_INDEX_NONE ? first_tomb : i;
-
-        if(state == MU_MULTI_INDEX_MAP_TOMB)
-        {
-            if(first_tomb == MU_MULTI_INDEX_NONE)
-                first_tomb = i;
-        }
-        else if(index->map_keys[i] == key)
-        {
+        if(state == MU_MULTI_INDEX_MAP_EMPTY || index->map_keys[i] == key)
             return i;
-        }
 
-        i = (i + 1) % cap;
+        i = (i + 1u) & mask;
     }
+    return MU_MULTI_INDEX_NONE;
 }
 
 static uint32_t mu_multi_index_map_get(const mu_multi_index* index, uint64_t key)
@@ -48,18 +42,20 @@ static uint32_t mu_multi_index_map_get(const mu_multi_index* index, uint64_t key
     if(cap == 0)
         return MU_MULTI_INDEX_NONE;
 
-    uint32_t i = (uint32_t)(hash_u64(key) % cap);
-    for(;;)
+    uint32_t mask = cap - 1u;
+    uint32_t i    = (uint32_t)mu_hash_u64(key, MU_MULTI_INDEX_HASH_SEED) & mask;
+    for(uint32_t step = 0; step < cap; ++step)
     {
         uint8_t state = index->map_states[i];
         if(state == MU_MULTI_INDEX_MAP_EMPTY)
             return MU_MULTI_INDEX_NONE;
 
-        if(state == MU_MULTI_INDEX_MAP_USED && index->map_keys[i] == key)
+        if(index->map_keys[i] == key)
             return index->map_values[i];
 
-        i = (i + 1) % cap;
+        i = (i + 1u) & mask;
     }
+    return MU_MULTI_INDEX_NONE;
 }
 
 static bool mu_multi_index_map_resize(mu_multi_index* index, uint32_t new_capacity)
@@ -115,13 +111,17 @@ static bool mu_multi_index_map_set(mu_multi_index* index, uint64_t key, uint32_t
             return false;
     }
 
-    if((index->map_count + 1) * 10 >= index->map_capacity * 7)
+    if(((uint64_t)index->map_count + 1u) * 10u >= (uint64_t)index->map_capacity * 7u)
     {
-        if(!mu_multi_index_map_resize(index, index->map_capacity * 2))
+        if(index->map_capacity > UINT32_C(0x40000000))
+            return false;
+        if(!mu_multi_index_map_resize(index, index->map_capacity * 2u))
             return false;
     }
 
     uint32_t slot = mu_multi_index_map_find_slot(index, key);
+    if(slot == MU_MULTI_INDEX_NONE)
+        return false;
     if(index->map_states[slot] != MU_MULTI_INDEX_MAP_USED)
     {
         index->map_count += 1;
@@ -139,32 +139,60 @@ static void mu_multi_index_map_remove(mu_multi_index* index, uint64_t key)
     if(cap == 0)
         return;
 
-    uint32_t i = (uint32_t)(hash_u64(key) % cap);
-    for(;;)
+    uint32_t mask = cap - 1u;
+    uint32_t i    = (uint32_t)mu_hash_u64(key, MU_MULTI_INDEX_HASH_SEED) & mask;
+    for(uint32_t step = 0; step < cap; ++step)
     {
         uint8_t state = index->map_states[i];
         if(state == MU_MULTI_INDEX_MAP_EMPTY)
             return;
 
-        if(state == MU_MULTI_INDEX_MAP_USED && index->map_keys[i] == key)
+        if(index->map_keys[i] == key)
         {
-            index->map_states[i] = MU_MULTI_INDEX_MAP_TOMB;
+            /* Backward-shift deletion eliminates tombstones completely. */
+            uint32_t hole = i;
+            uint32_t j    = (hole + 1u) & mask;
+            while(index->map_states[j] == MU_MULTI_INDEX_MAP_USED)
+            {
+                uint32_t k = (uint32_t)mu_hash_u64(index->map_keys[j], MU_MULTI_INDEX_HASH_SEED) & mask;
+                if(((j - k) & mask) >= ((j - hole) & mask))
+                {
+                    index->map_keys[hole]   = index->map_keys[j];
+                    index->map_values[hole] = index->map_values[j];
+                    hole = j;
+                }
+                j = (j + 1u) & mask;
+            }
+            index->map_states[hole] = MU_MULTI_INDEX_MAP_EMPTY;
             index->map_count -= 1;
             return;
         }
 
-        i = (i + 1) % cap;
+        i = (i + 1u) & mask;
     }
 }
 
 static bool mu_multi_index_grow_nodes(mu_multi_index* index, uint32_t min_capacity)
 {
-    uint32_t new_capacity = index->node_capacity ? index->node_capacity * 2 : 64;
+    uint32_t new_capacity = index->node_capacity ? index->node_capacity : 64u;
+    if(index->node_capacity && index->node_capacity <= UINT32_MAX / 2u)
+        new_capacity = index->node_capacity * 2u;
     while(new_capacity < min_capacity)
-        new_capacity *= 2;
+    {
+        if(new_capacity > UINT32_MAX / 2u)
+        {
+            new_capacity = min_capacity;
+            break;
+        }
+        new_capacity *= 2u;
+    }
+#if SIZE_MAX <= UINT32_MAX
+    if((size_t)new_capacity > SIZE_MAX / sizeof(mu_multi_index_node))
+        return false;
+#endif
 
     mu_multi_index_node* new_nodes =
-        (mu_multi_index_node*)MU_REALLOC(index->nodes, sizeof(mu_multi_index_node) * new_capacity);
+        (mu_multi_index_node*)MU_REALLOC(index->nodes, sizeof(mu_multi_index_node) * (size_t)new_capacity);
     if(!new_nodes)
         return false;
 
@@ -181,15 +209,23 @@ void mu_multi_index_init(mu_multi_index* index, uint32_t initial_node_capacity, 
     if(initial_node_capacity)
     {
         uint32_t cap = mu_multi_index_next_pow2_u32(initial_node_capacity);
-        index->nodes = (mu_multi_index_node*)MU_MALLOC(sizeof(mu_multi_index_node) * cap);
-        if(index->nodes)
-            index->node_capacity = cap;
+        if(cap
+#if SIZE_MAX <= UINT32_MAX
+           && (size_t)cap <= SIZE_MAX / sizeof(mu_multi_index_node)
+#endif
+        )
+        {
+            index->nodes = (mu_multi_index_node*)MU_MALLOC(sizeof(mu_multi_index_node) * (size_t)cap);
+            if(index->nodes)
+                index->node_capacity = cap;
+        }
     }
 
     if(initial_map_capacity)
     {
         uint32_t cap = mu_multi_index_next_pow2_u32(initial_map_capacity);
-        mu_multi_index_map_resize(index, cap < 16 ? 16 : cap);
+        if(cap)
+            mu_multi_index_map_resize(index, cap < 16 ? 16 : cap);
     }
 }
 
