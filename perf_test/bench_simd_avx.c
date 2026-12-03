@@ -306,7 +306,7 @@ static void run_case_pclmul_quotes(FILE *csv)
     const size_t LEN = 1u << 22; /* 4 MiB */
     uint8_t *buf = bench_alloc_aligned(64, LEN);
     /* Contains colons both inside and outside quotes; exactly 64-byte aligned pattern */
-    const char blk[64] = "{\"url\":\"http://a:b:c/d\",\"port\":8080,\"msg\":\"x:y:z\",\"ok\":true}   \n";
+    const char blk[65] = "{\"url\":\"http://a:b:c/d\",\"port\":8080,\"msg\":\"x:y:z\",\"ok\":true}   \n";
     for (size_t i = 0; i < LEN; i += 64) memcpy(buf + i, blk, 64);
 
     bench_print_section("3. Quote-Aware Structural Parsing (4 MB): Scalar State-Machine vs simdjson PCLMULQDQ + AVX2",

@@ -71,12 +71,19 @@ MU_INLINE bool mu_eytzinger_u32_build(mu_eytzinger_u32* e, const uint32_t* sorte
         return true;
     MU_ASSERT(sorted_keys != NULL);
 
-    uint32_t* tree = (uint32_t*)MU_MALLOC(((size_t)n + 1u) * sizeof(uint32_t));
-    uint32_t* rank = (uint32_t*)MU_MALLOC(((size_t)n + 1u) * sizeof(uint32_t));
+    if (n >= UINT32_MAX)
+        return false;
+    size_t cnt = (size_t)n + 1u;
+    size_t sz  = cnt * sizeof(uint32_t);
+    if (sz / sizeof(uint32_t) != cnt)
+        return false;
+
+    uint32_t* tree = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(sz);
+    uint32_t* rank = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(sz);
     if (!tree || !rank)
     {
-        MU_FREE(tree);
-        MU_FREE(rank);
+        MU_CACHE_ALIGNED_FREE(tree);
+        MU_CACHE_ALIGNED_FREE(rank);
         return false;
     }
 
@@ -125,8 +132,8 @@ MU_INLINE void mu_eytzinger_u32_destroy(mu_eytzinger_u32* e)
         return;
     if (e->owned)
     {
-        MU_FREE(e->tree);
-        MU_FREE(e->rank);
+        MU_CACHE_ALIGNED_FREE(e->tree);
+        MU_CACHE_ALIGNED_FREE(e->rank);
     }
     MU_MEMSET(e, 0, sizeof(*e));
 }
@@ -143,7 +150,7 @@ MU_INLINE uint32_t mu_eytzinger_u32_lower_bound(const mu_eytzinger_u32* e, uint3
     uint32_t        k = 1u;
     while (k <= n)
     {
-        if (k * 16u <= n)
+        if ((uint64_t)k * 16ull <= (uint64_t)n)
             MU_PREFETCH(t + (size_t)k * 16u);
         k = 2u * k + (uint32_t)(t[k] < x);
     }
@@ -165,7 +172,7 @@ MU_INLINE bool mu_eytzinger_u32_contains(const mu_eytzinger_u32* e, uint32_t x)
     uint32_t        k = 1u;
     while (k <= n)
     {
-        if (k * 16u <= n)
+        if ((uint64_t)k * 16ull <= (uint64_t)n)
             MU_PREFETCH(t + (size_t)k * 16u);
         k = 2u * k + (uint32_t)(t[k] < x);
     }
@@ -210,12 +217,20 @@ MU_INLINE bool mu_eytzinger_u64_build(mu_eytzinger_u64* e, const uint64_t* sorte
         return true;
     MU_ASSERT(sorted_keys != NULL);
 
-    uint64_t* tree = (uint64_t*)MU_MALLOC(((size_t)n + 1u) * sizeof(uint64_t));
-    uint32_t* rank = (uint32_t*)MU_MALLOC(((size_t)n + 1u) * sizeof(uint32_t));
+    if (n >= UINT32_MAX)
+        return false;
+    size_t cnt    = (size_t)n + 1u;
+    size_t kbytes = cnt * sizeof(uint64_t);
+    size_t rbytes = cnt * sizeof(uint32_t);
+    if ((kbytes / sizeof(uint64_t) != cnt) || (rbytes / sizeof(uint32_t) != cnt))
+        return false;
+
+    uint64_t* tree = (uint64_t*)MU_CACHE_ALIGNED_MALLOC(kbytes);
+    uint32_t* rank = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(rbytes);
     if (!tree || !rank)
     {
-        MU_FREE(tree);
-        MU_FREE(rank);
+        MU_CACHE_ALIGNED_FREE(tree);
+        MU_CACHE_ALIGNED_FREE(rank);
         return false;
     }
 
@@ -236,8 +251,8 @@ MU_INLINE void mu_eytzinger_u64_destroy(mu_eytzinger_u64* e)
         return;
     if (e->owned)
     {
-        MU_FREE(e->tree);
-        MU_FREE(e->rank);
+        MU_CACHE_ALIGNED_FREE(e->tree);
+        MU_CACHE_ALIGNED_FREE(e->rank);
     }
     MU_MEMSET(e, 0, sizeof(*e));
 }
@@ -252,7 +267,7 @@ MU_INLINE uint32_t mu_eytzinger_u64_lower_bound(const mu_eytzinger_u64* e, uint6
     uint32_t        k = 1u;
     while (k <= n)
     {
-        if (k * 8u <= n)
+        if ((uint64_t)k * 8ull <= (uint64_t)n)
             MU_PREFETCH(t + (size_t)k * 8u);
         k = 2u * k + (uint32_t)(t[k] < x);
     }
@@ -270,7 +285,7 @@ MU_INLINE bool mu_eytzinger_u64_contains(const mu_eytzinger_u64* e, uint64_t x)
     uint32_t        k = 1u;
     while (k <= n)
     {
-        if (k * 8u <= n)
+        if ((uint64_t)k * 8ull <= (uint64_t)n)
             MU_PREFETCH(t + (size_t)k * 8u);
         k = 2u * k + (uint32_t)(t[k] < x);
     }
@@ -342,23 +357,30 @@ MU_INLINE bool mu_stree16_i32_build(mu_stree16_i32* st, const int32_t* sorted_ke
     MU_ASSERT(sorted_keys != NULL);
 
     uint32_t n_nodes = (n + 15u) / 16u;
-    size_t   bytes   = (size_t)n_nodes * sizeof(mu_stree16_node) + 64u;
-    void*    raw     = MU_MALLOC(bytes);
-    uint32_t* ranks  = (uint32_t*)MU_MALLOC((size_t)n_nodes * 16u * sizeof(uint32_t));
-    if (!raw || !ranks)
+    if (n > (UINT32_MAX - 15u))
+        n_nodes = (UINT32_MAX / 16u) + 1u;
+    size_t bytes = (size_t)n_nodes * sizeof(mu_stree16_node);
+    size_t rcnt  = (size_t)n_nodes * 16u;
+    size_t rbytes = rcnt * sizeof(uint32_t);
+    if ((bytes / sizeof(mu_stree16_node) != (size_t)n_nodes) ||
+        (rcnt / 16u != (size_t)n_nodes) ||
+        (rbytes / sizeof(uint32_t) != rcnt))
+        return false;
+
+    mu_stree16_node* nodes = (mu_stree16_node*)MU_CACHE_ALIGNED_MALLOC(bytes);
+    uint32_t*        ranks = (uint32_t*)MU_MALLOC(rbytes);
+    if (!nodes || !ranks)
     {
-        MU_FREE(raw);
+        MU_CACHE_ALIGNED_FREE(nodes);
         MU_FREE(ranks);
         return false;
     }
 
-    uintptr_t aligned = ((uintptr_t)raw + 63u) & ~(uintptr_t)63u;
-    mu_stree16_node* nodes = (mu_stree16_node*)aligned;
     mu_stree16__fill(nodes, ranks, sorted_keys, n, n_nodes, 0u, 0u);
 
     st->nodes      = nodes;
     st->base_rank  = ranks;
-    st->raw_alloc  = raw;
+    st->raw_alloc  = nodes;
     st->node_count = n_nodes;
     st->key_count  = n;
     st->owned      = 1u;
@@ -371,7 +393,7 @@ MU_INLINE void mu_stree16_i32_destroy(mu_stree16_i32* st)
         return;
     if (st->owned)
     {
-        MU_FREE(st->raw_alloc);
+        MU_CACHE_ALIGNED_FREE(st->raw_alloc);
         MU_FREE(st->base_rank);
     }
     MU_MEMSET(st, 0, sizeof(*st));

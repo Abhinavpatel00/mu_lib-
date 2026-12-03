@@ -2,23 +2,43 @@
 #include "mu_chunked_array.h"
 static bool mu_chunked_u32_pool_grow(mu_chunked_u32_pool* pool, uint32_t min_capacity)
 {
-    uint32_t old_capacity = pool->chunk_capacity;
-    uint32_t new_capacity = old_capacity ? old_capacity * 2 : 64;
-    while(new_capacity < min_capacity)
-        new_capacity *= 2;
-
-    mu_chunked_u32_chunk* new_chunks = (mu_chunked_u32_chunk*)MU_REALLOC(pool->chunks, sizeof(mu_chunked_u32_chunk) * new_capacity);
-    if(!new_chunks)
+    if (min_capacity >= MU_CHUNKED_U32_NONE)
         return false;
 
+    uint32_t old_capacity = pool->chunk_capacity;
+    uint32_t new_capacity = (old_capacity == 0u) ? 64u
+                          : (old_capacity <= (MU_CHUNKED_U32_NONE - 1u) / 2u
+                             ? old_capacity * 2u
+                             : (MU_CHUNKED_U32_NONE - 1u));
+    while (new_capacity < min_capacity)
+    {
+        if (new_capacity > (MU_CHUNKED_U32_NONE - 1u) / 2u)
+        {
+            new_capacity = min_capacity;
+            break;
+        }
+        new_capacity *= 2u;
+    }
+
+    size_t new_bytes = sizeof(mu_chunked_u32_chunk) * (size_t)new_capacity;
+    if (new_bytes / sizeof(mu_chunked_u32_chunk) != (size_t)new_capacity)
+        return false;
+
+    mu_chunked_u32_chunk* new_chunks = (mu_chunked_u32_chunk*)MU_CACHE_ALIGNED_MALLOC(new_bytes);
+    if (!new_chunks)
+        return false;
+
+    if (old_capacity > 0u && pool->chunks)
+        MU_MEMCPY(new_chunks, pool->chunks, sizeof(mu_chunked_u32_chunk) * (size_t)old_capacity);
+    MU_CACHE_ALIGNED_FREE(pool->chunks);
     pool->chunks = new_chunks;
 
-    for(uint32_t i = old_capacity; i < new_capacity; ++i)
+    for (uint32_t i = old_capacity; i < new_capacity; ++i)
     {
         pool->chunks[i].used       = 0;
         pool->chunks[i].prev_chunk = MU_CHUNKED_U32_NONE;
         pool->chunks[i].next_chunk = MU_CHUNKED_U32_NONE;
-        pool->chunks[i].free_next  = (i + 1 < new_capacity) ? (i + 1) : pool->free_head;
+        pool->chunks[i].free_next  = (i + 1u < new_capacity) ? (i + 1u) : pool->free_head;
     }
 
     pool->free_head      = old_capacity;
@@ -28,9 +48,11 @@ static bool mu_chunked_u32_pool_grow(mu_chunked_u32_pool* pool, uint32_t min_cap
 
 static uint32_t mu_chunked_u32_pool_alloc_chunk(mu_chunked_u32_pool* pool)
 {
-    if(pool->free_head == MU_CHUNKED_U32_NONE)
+    if (pool->free_head == MU_CHUNKED_U32_NONE)
     {
-        if(!mu_chunked_u32_pool_grow(pool, pool->chunk_capacity + 1))
+        if (pool->chunk_capacity >= MU_CHUNKED_U32_NONE - 1u)
+            return MU_CHUNKED_U32_NONE;
+        if (!mu_chunked_u32_pool_grow(pool, pool->chunk_capacity + 1u))
             return MU_CHUNKED_U32_NONE;
     }
 
@@ -70,7 +92,7 @@ void mu_chunked_u32_pool_init(mu_chunked_u32_pool* pool, uint32_t initial_capaci
 
 void mu_chunked_u32_pool_deinit(mu_chunked_u32_pool* pool)
 {
-    MU_FREE(pool->chunks);
+    MU_CACHE_ALIGNED_FREE(pool->chunks);
     MU_MEMSET(pool, 0, sizeof(*pool));
     pool->free_head = MU_CHUNKED_U32_NONE;
 }

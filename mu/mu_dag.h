@@ -188,7 +188,18 @@ MU_INLINE bool mu_dag_add_edge_max_data(mu_dag* dag, mu_dag_node* parent, mu_dag
             return true;
         }
     }
-    return mu_dag_add_edge(dag, parent, child, data);
+
+    if (!mu_dag__reserve_edges(parent, parent->edge_count + 1u))
+        return false;
+
+    if (child->in_heads)
+        mu_dag__head_remove(dag, child);
+
+    parent->edges[parent->edge_count].child = child;
+    parent->edges[parent->edge_count].data = data;
+    ++parent->edge_count;
+    ++child->parent_count;
+    return true;
 }
 
 MU_INLINE void mu_dag_remove_edge(mu_dag* dag, mu_dag_edge* edge)
@@ -228,7 +239,8 @@ typedef struct mu_dag_frame
 } mu_dag_frame;
 
 MU_INLINE bool mu_dag__stack_push(mu_dag_frame** stack, uint32_t* count,
-                                  uint32_t* capacity, mu_dag_frame frame)
+                                  uint32_t* capacity, mu_dag_frame* local_buf,
+                                  mu_dag_frame frame)
 {
     if (*count == *capacity)
     {
@@ -240,10 +252,21 @@ MU_INLINE bool mu_dag__stack_push(mu_dag_frame** stack, uint32_t* count,
         if ((size_t)new_capacity > SIZE_MAX / sizeof(mu_dag_frame))
             return false;
 #endif
-        next = (mu_dag_frame*)MU_REALLOC(*stack,
-                                         (size_t)new_capacity * sizeof(mu_dag_frame));
-        if (!next)
-            return false;
+        if (*stack == local_buf)
+        {
+            next = (mu_dag_frame*)MU_MALLOC((size_t)new_capacity * sizeof(mu_dag_frame));
+            if (!next)
+                return false;
+            if (*count > 0u)
+                MU_MEMCPY(next, local_buf, (size_t)*count * sizeof(mu_dag_frame));
+        }
+        else
+        {
+            next = (mu_dag_frame*)MU_REALLOC(*stack,
+                                             (size_t)new_capacity * sizeof(mu_dag_frame));
+            if (!next)
+                return false;
+        }
         *stack = next;
         *capacity = new_capacity;
     }
@@ -252,13 +275,13 @@ MU_INLINE bool mu_dag__stack_push(mu_dag_frame** stack, uint32_t* count,
 }
 
 MU_INLINE bool mu_dag__push_node(mu_dag_frame** stack, uint32_t* count,
-                                uint32_t* capacity, mu_dag_node* node,
-                                uint32_t next_edge)
+                                uint32_t* capacity, mu_dag_frame* local_buf,
+                                mu_dag_node* node, uint32_t next_edge)
 {
     mu_dag_frame frame;
     frame.node = node;
     frame.next_edge = next_edge;
-    return mu_dag__stack_push(stack, count, capacity, frame);
+    return mu_dag__stack_push(stack, count, capacity, local_buf, frame);
 }
 
 MU_INLINE uint32_t mu_dag__next_generation(mu_dag* dag)
@@ -275,9 +298,10 @@ MU_INLINE bool mu_dag_traverse_bottom_up(mu_dag* dag,
 {
     mu_dag_node* root;
     uint32_t gen;
-    mu_dag_frame* stack = NULL;
+    mu_dag_frame local_stack[64];
+    mu_dag_frame* stack = local_stack;
     uint32_t stack_count = 0;
-    uint32_t stack_capacity = 0;
+    uint32_t stack_capacity = 64u;
     bool ok = true;
 
     MU_ASSERT(dag != NULL && cb != NULL);
@@ -290,7 +314,7 @@ MU_INLINE bool mu_dag_traverse_bottom_up(mu_dag* dag,
 
         root->visit_gen = gen;
         root->state = 1;
-        if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, root, 0))
+        if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, local_stack, root, 0))
         {
             ok = false;
             break;
@@ -310,7 +334,7 @@ MU_INLINE bool mu_dag_traverse_bottom_up(mu_dag* dag,
                 {
                     child->visit_gen = gen;
                     child->state = 1;
-                    if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, child, 0))
+                    if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, local_stack, child, 0))
                     {
                         ok = false;
                         break;
@@ -332,7 +356,8 @@ MU_INLINE bool mu_dag_traverse_bottom_up(mu_dag* dag,
         }
     }
 
-    MU_FREE(stack);
+    if (stack != local_stack)
+        MU_FREE(stack);
     return ok;
 }
 
@@ -340,9 +365,10 @@ MU_INLINE bool mu_dag_validate(mu_dag* dag)
 {
     mu_dag_node* root;
     uint32_t gen;
-    mu_dag_frame* stack = NULL;
+    mu_dag_frame local_stack[64];
+    mu_dag_frame* stack = local_stack;
     uint32_t stack_count = 0;
-    uint32_t stack_capacity = 0;
+    uint32_t stack_capacity = 64u;
     bool ok = true;
 
     MU_ASSERT(dag != NULL);
@@ -355,7 +381,7 @@ MU_INLINE bool mu_dag_validate(mu_dag* dag)
 
         root->visit_gen = gen;
         root->state = 1;
-        if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, root, 0))
+        if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, local_stack, root, 0))
         {
             ok = false;
             break;
@@ -375,7 +401,7 @@ MU_INLINE bool mu_dag_validate(mu_dag* dag)
                 {
                     child->visit_gen = gen;
                     child->state = 1;
-                    if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, child, 0))
+                    if (!mu_dag__push_node(&stack, &stack_count, &stack_capacity, local_stack, child, 0))
                     {
                         ok = false;
                         break;
@@ -395,7 +421,8 @@ MU_INLINE bool mu_dag_validate(mu_dag* dag)
         }
     }
 
-    MU_FREE(stack);
+    if (stack != local_stack)
+        MU_FREE(stack);
     return ok;
 }
 

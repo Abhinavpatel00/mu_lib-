@@ -109,38 +109,41 @@ MU_INLINE bool mu_range_remap_reserve(mu_range_remap* remap, uint32_t needed)
 MU_INLINE uint32_t mu_range_remap__lower_bound(const mu_range_remap* remap,
                                                uint32_t value)
 {
-    uint32_t lo = 0;
-    uint32_t hi = remap->count;
-    while (lo < hi)
+    const mu_range_entry* entries = remap->entries;
+    uint32_t n  = remap->count;
+    uint32_t lo = 0u;
+    while (n > 1u)
     {
-        uint32_t mid = lo + (hi - lo) / 2u;
-        if (remap->entries[mid].start < value)
-            lo = mid + 1u;
-        else
-            hi = mid;
+        uint32_t half = n >> 1;
+        uint32_t mid  = lo + half;
+        lo = (entries[mid].start < value) ? mid : lo;
+        n -= half;
     }
+    if (n == 1u && entries[lo].start < value)
+        ++lo;
     return lo;
 }
 
 MU_INLINE const mu_range_entry* mu_range_remap_find(const mu_range_remap* remap,
                                                     uint32_t value)
 {
-    uint32_t lo = 0;
-    uint32_t hi;
     MU_ASSERT(remap != NULL);
+    const mu_range_entry* entries = remap->entries;
+    uint32_t n  = remap->count;
+    uint32_t lo = 0u;
 
-    hi = remap->count;
-    while (lo < hi)
+    while (n > 1u)
     {
-        uint32_t mid = lo + (hi - lo) / 2u;
-        if (remap->entries[mid].end < value)
-            lo = mid + 1u;
-        else
-            hi = mid;
+        uint32_t half = n >> 1;
+        uint32_t mid  = lo + half;
+        lo = (entries[mid].end < value) ? mid : lo;
+        n -= half;
     }
+    if (n == 1u && entries[lo].end < value)
+        ++lo;
 
-    if (lo < remap->count && remap->entries[lo].start <= value)
-        return &remap->entries[lo];
+    if (lo < remap->count && entries[lo].start <= value)
+        return &entries[lo];
     return NULL;
 }
 

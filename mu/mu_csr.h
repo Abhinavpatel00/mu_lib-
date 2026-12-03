@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mu_common.h"
+#include "mu_sort.h"
 
 /* ---------------------------------------------------------------------------
  * mu_csr — compressed sparse row (static adjacency / graph).
@@ -59,8 +60,8 @@ MU_INLINE void mu_csr_destroy(mu_csr* g)
         return;
     if (g->owned)
     {
-        MU_FREE(g->offsets);
-        MU_FREE(g->cols);
+        MU_CACHE_ALIGNED_FREE(g->offsets);
+        MU_CACHE_ALIGNED_FREE(g->cols);
     }
     g->offsets    = NULL;
     g->cols       = NULL;
@@ -106,27 +107,36 @@ MU_INLINE bool mu_csr_build(mu_csr* g, uint32_t node_count, const uint32_t* a, c
 
     if (node_count == 0)
         return true;
+    if (node_count >= UINT32_MAX)
+        return false;
     if (edge_count > 0 && (!a || !b))
         return false;
 
-    uint32_t dir        = symmetric ? 2u : 1u;
-    uint64_t total      = (uint64_t)edge_count * dir;
+    uint32_t dir   = symmetric ? 2u : 1u;
+    uint64_t total = (uint64_t)edge_count * dir;
     if (total > 0xffffffffull)
         return false;
 
-    uint32_t* offsets = (uint32_t*)MU_MALLOC(((size_t)node_count + 1u) * sizeof(uint32_t));
-    uint32_t* cols    = (uint32_t*)MU_MALLOC((size_t)total * sizeof(uint32_t));
-    uint32_t* cursor  = (uint32_t*)MU_MALLOC(((size_t)node_count + 1u) * sizeof(uint32_t));
+    size_t n_off = (size_t)node_count + 1u;
+    size_t n_col = (size_t)(total > 0ull ? total : 1ull);
+    size_t off_bytes = n_off * sizeof(uint32_t);
+    size_t col_bytes = n_col * sizeof(uint32_t);
+    if ((off_bytes / sizeof(uint32_t) != n_off) ||
+        (col_bytes / sizeof(uint32_t) != n_col))
+        return false;
+
+    uint32_t* offsets = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(off_bytes);
+    uint32_t* cols    = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(col_bytes);
+    uint32_t* cursor  = (uint32_t*)MU_MALLOC(off_bytes);
     if (!offsets || !cols || !cursor)
     {
-        MU_FREE(offsets);
-        MU_FREE(cols);
+        MU_CACHE_ALIGNED_FREE(offsets);
+        MU_CACHE_ALIGNED_FREE(cols);
         MU_FREE(cursor);
         return false;
     }
 
-    for (uint32_t i = 0; i <= node_count; ++i)
-        offsets[i] = 0;
+    MU_MEMSET(offsets, 0, off_bytes);
 
     /* Pass 1: degree count. */
     for (uint32_t i = 0; i < edge_count; ++i)
@@ -142,8 +152,7 @@ MU_INLINE bool mu_csr_build(mu_csr* g, uint32_t node_count, const uint32_t* a, c
     for (uint32_t i = 0; i < node_count; ++i)
         offsets[i + 1u] += offsets[i];
 
-    for (uint32_t i = 0; i < node_count; ++i)
-        cursor[i] = offsets[i];
+    MU_MEMCPY(cursor, offsets, (size_t)node_count * sizeof(uint32_t));
 
     /* Pass 2: scatter. */
     for (uint32_t i = 0; i < edge_count; ++i)
@@ -157,29 +166,37 @@ MU_INLINE bool mu_csr_build(mu_csr* g, uint32_t node_count, const uint32_t* a, c
 
     MU_FREE(cursor);
 
-    /* Sort each row so the layout is deterministic for a given edge set
-       (order-independent output => stable tests and stable iteration). */
+    /* Sort each row deterministically; reuse one scratch buffer for large hubs. */
+    uint32_t max_deg = 0u;
+    for (uint32_t u = 0; u < node_count; ++u)
+    {
+        uint32_t deg = offsets[u + 1u] - offsets[u];
+        if (deg > max_deg)
+            max_deg = deg;
+    }
+
+    uint32_t* sort_tmp = NULL;
+    if (max_deg > MU_SORT_SMALL)
+        sort_tmp = (uint32_t*)MU_MALLOC((size_t)max_deg * sizeof(uint32_t));
+
     for (uint32_t u = 0; u < node_count; ++u)
     {
         uint32_t beg = offsets[u];
-        uint32_t end = offsets[u + 1u];
-        for (uint32_t i = beg + 1u; i < end; ++i)
-        {
-            uint32_t key = cols[i];
-            uint32_t j   = i;
-            while (j > beg && cols[j - 1u] > key)
-            {
-                cols[j] = cols[j - 1u];
-                --j;
-            }
-            cols[j] = key;
-        }
+        uint32_t deg = offsets[u + 1u] - beg;
+        if (deg < 2u)
+            continue;
+        if (deg <= MU_SORT_SMALL || !sort_tmp)
+            mu_insertion_sort_u32(cols + beg, NULL, deg);
+        else
+            mu_radix_sort_u32_scratch(cols + beg, NULL, sort_tmp, NULL, deg);
     }
+
+    MU_FREE(sort_tmp);
 
     g->offsets    = offsets;
     g->cols       = cols;
     g->node_count = node_count;
-    g->edge_count = (uint32_t)total;
+    g->edge_count = offsets[node_count];
     g->owned      = 1;
     return true;
 }

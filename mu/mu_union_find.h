@@ -37,8 +37,17 @@ MU_INLINE bool mu_uf_init(mu_uf* uf, uint32_t node_count)
     if (node_count == 0)
         return true;
 
-    uf->parent = (uint32_t*)MU_MALLOC((size_t)node_count * sizeof(uint32_t));
-    uf->size   = (uint32_t*)MU_MALLOC((size_t)node_count * sizeof(uint32_t));
+    size_t sz = (size_t)node_count * sizeof(uint32_t);
+    if (sz / sizeof(uint32_t) != (size_t)node_count)
+    {
+        uf->count      = 0;
+        uf->components = 0;
+        uf->owned      = 0;
+        return false;
+    }
+
+    uf->parent = (uint32_t*)MU_MALLOC(sz);
+    uf->size   = (uint32_t*)MU_MALLOC(sz);
     if (!uf->parent || !uf->size)
     {
         MU_FREE(uf->parent);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <math.h>
 #include "mu_common.h"
 
 /* ---------------------------------------------------------------------------
@@ -109,6 +110,15 @@ MU_INLINE uint32_t mu_spatial_hash2_cell_end(const mu_spatial_hash2* g, uint32_t
  * Build
  * ------------------------------------------------------------------ */
 
+MU_INLINE int32_t mu_spatial_hash2__clamp_coord(double v, int32_t hi)
+{
+    if (!(v >= 0.0))
+        return 0;
+    if (v >= (double)hi)
+        return hi;
+    return (int32_t)v;
+}
+
 MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, const float* ys, uint32_t count, float cell_size)
 {
     MU_ASSERT(g);
@@ -117,7 +127,10 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
 
     if (count == 0)
         return true;
-    if (!xs || !ys || cell_size <= 0.0f)
+    if (!xs || !ys || !isfinite(cell_size) || cell_size <= 0.0f)
+        return false;
+
+    if (!isfinite(xs[0]) || !isfinite(ys[0]))
         return false;
 
     /* Bounds in one linear pass. */
@@ -125,15 +138,25 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
     float min_y = ys[0], max_y = ys[0];
     for (uint32_t i = 1; i < count; ++i)
     {
+        if (!isfinite(xs[i]) || !isfinite(ys[i]))
+            return false;
         if (xs[i] < min_x) min_x = xs[i];
         if (xs[i] > max_x) max_x = xs[i];
         if (ys[i] < min_y) min_y = ys[i];
         if (ys[i] > max_y) max_y = ys[i];
     }
 
-    float inv = 1.0f / cell_size;
-    uint32_t w = (uint32_t)((max_x - min_x) * inv) + 1u;
-    uint32_t h = (uint32_t)((max_y - min_y) * inv) + 1u;
+    double inv = 1.0 / (double)cell_size;
+    if (!isfinite(inv))
+        return false;
+
+    double span_x = ((double)max_x - (double)min_x) * inv + 1.0;
+    double span_y = ((double)max_y - (double)min_y) * inv + 1.0;
+    if (!isfinite(span_x) || !isfinite(span_y))
+        return false;
+
+    uint32_t w = (span_x > (double)MU_SPATIAL_HASH2_MAX_CELLS) ? MU_SPATIAL_HASH2_MAX_CELLS : (uint32_t)span_x;
+    uint32_t h = (span_y > (double)MU_SPATIAL_HASH2_MAX_CELLS) ? MU_SPATIAL_HASH2_MAX_CELLS : (uint32_t)span_y;
     if (w == 0) w = 1;
     if (h == 0) h = 1;
 
@@ -143,11 +166,22 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
     uint64_t total = (uint64_t)w * (uint64_t)h;
     if (total > MU_SPATIAL_HASH2_MAX_CELLS)
     {
-        float f = (float)((double)total / (double)MU_SPATIAL_HASH2_MAX_CELLS);
-        cell_size *= f;
-        inv = 1.0f / cell_size;
-        w   = (uint32_t)((max_x - min_x) * inv) + 1u;
-        h   = (uint32_t)((max_y - min_y) * inv) + 1u;
+        double raw_w = ((double)max_x - (double)min_x) * inv + 1.0;
+        double raw_h = ((double)max_y - (double)min_y) * inv + 1.0;
+        double raw_total = raw_w * raw_h;
+        double f = (isfinite(raw_total) && raw_total > (double)MU_SPATIAL_HASH2_MAX_CELLS)
+                 ? (raw_total / (double)MU_SPATIAL_HASH2_MAX_CELLS)
+                 : 2.0;
+        double wide_cell = (double)cell_size * f;
+        if (isfinite(wide_cell) && wide_cell > 0.0)
+        {
+            cell_size = (float)wide_cell;
+            inv = 1.0 / (double)cell_size;
+        }
+        span_x = ((double)max_x - (double)min_x) * inv + 1.0;
+        span_y = ((double)max_y - (double)min_y) * inv + 1.0;
+        w = (isfinite(span_x) && span_x <= (double)MU_SPATIAL_HASH2_MAX_CELLS) ? (uint32_t)span_x : 1u;
+        h = (isfinite(span_y) && span_y <= (double)MU_SPATIAL_HASH2_MAX_CELLS) ? (uint32_t)span_y : 1u;
         if (w == 0) w = 1;
         if (h == 0) h = 1;
         total = (uint64_t)w * (uint64_t)h;
@@ -160,9 +194,14 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
     }
 
     uint32_t cell_count = (uint32_t)total;
+    size_t   off_bytes  = ((size_t)cell_count + 1u) * sizeof(uint32_t);
+    size_t   item_bytes = (size_t)count * sizeof(uint32_t);
+    if ((off_bytes / sizeof(uint32_t) != ((size_t)cell_count + 1u)) ||
+        (item_bytes / sizeof(uint32_t) != (size_t)count))
+        return false;
 
-    uint32_t* offsets = (uint32_t*)MU_MALLOC(((size_t)cell_count + 1u) * sizeof(uint32_t));
-    uint32_t* items   = (uint32_t*)MU_MALLOC((size_t)count * sizeof(uint32_t));
+    uint32_t* offsets = (uint32_t*)MU_MALLOC(off_bytes);
+    uint32_t* items   = (uint32_t*)MU_MALLOC(item_bytes);
     if (!offsets || !items)
     {
         MU_FREE(offsets);
@@ -178,22 +217,17 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
     g->count         = count;
     g->owned         = 1;
     g->cell_size     = cell_size;
-    g->inv_cell_size = inv;
+    g->inv_cell_size = (float)inv;
     g->min_x         = min_x;
     g->min_y         = min_y;
 
-    for (uint32_t i = 0; i <= cell_count; ++i)
-        offsets[i] = 0;
+    MU_MEMSET(offsets, 0, off_bytes);
 
     /* Pass 1: count per cell, stored at offsets[cell + 1]. */
     for (uint32_t i = 0; i < count; ++i)
     {
-        int32_t cx = (int32_t)((xs[i] - min_x) * inv);
-        int32_t cy = (int32_t)((ys[i] - min_y) * inv);
-        if (cx < 0) cx = 0;
-        if (cy < 0) cy = 0;
-        if (cx >= (int32_t)w) cx = (int32_t)w - 1;
-        if (cy >= (int32_t)h) cy = (int32_t)h - 1;
+        int32_t cx = mu_spatial_hash2__clamp_coord(((double)xs[i] - (double)min_x) * inv, (int32_t)w - 1);
+        int32_t cy = mu_spatial_hash2__clamp_coord(((double)ys[i] - (double)min_y) * inv, (int32_t)h - 1);
         ++offsets[(uint32_t)cy * w + (uint32_t)cx + 1u];
     }
 
@@ -206,12 +240,8 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
        starts — no scratch cursor array needed. */
     for (uint32_t i = 0; i < count; ++i)
     {
-        int32_t cx = (int32_t)((xs[i] - min_x) * inv);
-        int32_t cy = (int32_t)((ys[i] - min_y) * inv);
-        if (cx < 0) cx = 0;
-        if (cy < 0) cy = 0;
-        if (cx >= (int32_t)w) cx = (int32_t)w - 1;
-        if (cy >= (int32_t)h) cy = (int32_t)h - 1;
+        int32_t cx = mu_spatial_hash2__clamp_coord(((double)xs[i] - (double)min_x) * inv, (int32_t)w - 1);
+        int32_t cy = mu_spatial_hash2__clamp_coord(((double)ys[i] - (double)min_y) * inv, (int32_t)h - 1);
         uint32_t cell = (uint32_t)cy * w + (uint32_t)cx;
         items[offsets[cell]++] = i;
     }
@@ -229,12 +259,8 @@ MU_INLINE bool mu_spatial_hash2_build(mu_spatial_hash2* g, const float* xs, cons
 
 MU_INLINE uint32_t mu_spatial_hash2_cell(const mu_spatial_hash2* g, float x, float y)
 {
-    int32_t cx = (int32_t)((x - g->min_x) * g->inv_cell_size);
-    int32_t cy = (int32_t)((y - g->min_y) * g->inv_cell_size);
-    if (cx < 0) cx = 0;
-    if (cy < 0) cy = 0;
-    if (cx >= (int32_t)g->grid_w) cx = (int32_t)g->grid_w - 1;
-    if (cy >= (int32_t)g->grid_h) cy = (int32_t)g->grid_h - 1;
+    int32_t cx = mu_spatial_hash2__clamp_coord(((double)x - (double)g->min_x) * (double)g->inv_cell_size, (int32_t)g->grid_w - 1);
+    int32_t cy = mu_spatial_hash2__clamp_coord(((double)y - (double)g->min_y) * (double)g->inv_cell_size, (int32_t)g->grid_h - 1);
     return (uint32_t)cy * g->grid_w + (uint32_t)cx;
 }
 
@@ -243,24 +269,23 @@ MU_INLINE uint32_t mu_spatial_hash2_cell(const mu_spatial_hash2* g, float x, flo
 MU_INLINE uint32_t mu_spatial_hash2_query(const mu_spatial_hash2* g, const float* xs, const float* ys, float cx, float cy,
                                  float radius, uint32_t* out, uint32_t out_cap)
 {
-    if (!g || g->cell_count == 0 || !out || out_cap == 0)
+    if (!g || g->cell_count == 0 || !xs || !ys || !out || out_cap == 0)
+        return 0;
+    if (!isfinite(cx) || !isfinite(cy) || isnan(radius))
         return 0;
 
-    float r2 = radius * radius;
-    if (r2 < 0.0f)
-        r2 = 0.0f;
+    float r_eff = (radius > 0.0f) ? radius : 0.0f;
+    float r2    = r_eff * r_eff;
 
-    float inv  = g->inv_cell_size;
-    int32_t x0 = (int32_t)((cx - radius - g->min_x) * inv);
-    int32_t x1 = (int32_t)((cx + radius - g->min_x) * inv);
-    int32_t y0 = (int32_t)((cy - radius - g->min_y) * inv);
-    int32_t y1 = (int32_t)((cy + radius - g->min_y) * inv);
+    double  inv = (double)g->inv_cell_size;
+    int32_t wx  = (int32_t)g->grid_w - 1;
+    int32_t wy  = (int32_t)g->grid_h - 1;
+    int32_t x0  = mu_spatial_hash2__clamp_coord(((double)cx - (double)r_eff - (double)g->min_x) * inv, wx);
+    int32_t x1  = mu_spatial_hash2__clamp_coord(((double)cx + (double)r_eff - (double)g->min_x) * inv, wx);
+    int32_t y0  = mu_spatial_hash2__clamp_coord(((double)cy - (double)r_eff - (double)g->min_y) * inv, wy);
+    int32_t y1  = mu_spatial_hash2__clamp_coord(((double)cy + (double)r_eff - (double)g->min_y) * inv, wy);
 
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= (int32_t)g->grid_w) x1 = (int32_t)g->grid_w - 1;
-    if (y1 >= (int32_t)g->grid_h) y1 = (int32_t)g->grid_h - 1;
-    if (x1 < 0 || y1 < 0 || x0 > x1 || y0 > y1)
+    if (x0 > x1 || y0 > y1)
         return 0;
 
     uint32_t found = 0;

@@ -55,8 +55,8 @@ bool mu_worklist_push_head(mu_worklist* w, uint32_t value);
 bool mu_worklist_push_tail(mu_worklist* w, uint32_t value);
 bool mu_worklist_pop_head(mu_worklist* w, uint32_t* out_value);
 bool mu_worklist_pop_tail(mu_worklist* w, uint32_t* out_value);
-bool mu_worklist_peek_head(const mu_worklist* w, uint32_t fallback);
-bool mu_worklist_peek_tail(const mu_worklist* w, uint32_t fallback);
+uint32_t mu_worklist_peek_head(const mu_worklist* w, uint32_t fallback);
+uint32_t mu_worklist_peek_tail(const mu_worklist* w, uint32_t fallback);
 uint32_t mu_worklist_at(const mu_worklist* w, uint32_t offset);
 bool mu_worklist_contains(const mu_worklist* w, uint32_t value);
 ```

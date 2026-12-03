@@ -47,34 +47,25 @@ MU_INLINE uint32_t mu_loose_octree3__build(mu_loose_octree3 *t,uint32_t first,ui
     node->half=half;node->depth=(uint8_t)depth;node->first=first;node->count=count;node->child_mask=0;
     for(i=0;i<8u;++i)node->child[i]=UINT32_MAX;
     if(count<=t->leaf_size||depth>=MU_LOOSE_OCTREE_MAX_DEPTH||!(half>FLT_MIN))return ni;
-    for(i=0;i<count;++i)
     {
-        uint32_t id=t->items[first+i],oct=0;float c[3];int k;
-        for(k=0;k<3;++k)c[k]=t->bounds[id].min[k]*0.5f+t->bounds[id].max[k]*0.5f;
-        if(c[0]>=center[0])oct|=1u;
-        if(c[1]>=center[1])oct|=2u;
-        if(c[2]>=center[2])oct|=4u;
+        uint32_t *cats=t->scratch+t->count;
+        for(i=0;i<count;++i)
         {
-            float ch[3];int fits=1;
-            for(k=0;k<3;++k){ch[k]=center[k]+((oct&(1u<<k))?half*0.5f:-half*0.5f);float lo=ch[k]-half*t->looseness*0.5f,hi=ch[k]+half*t->looseness*0.5f;if(t->bounds[id].min[k]<lo||t->bounds[id].max[k]>hi)fits=0;}
-            ++counts[fits?oct+1u:0u];
+            uint32_t id=t->items[first+i],oct=0,cat;float c[3],ch[3];int k,fits=1;
+            for(k=0;k<3;++k)c[k]=t->bounds[id].min[k]*0.5f+t->bounds[id].max[k]*0.5f;
+            if(c[0]>=center[0])oct|=1u;
+            if(c[1]>=center[1])oct|=2u;
+            if(c[2]>=center[2])oct|=4u;
+            for(k=0;k<3;++k){ch[k]=center[k]+((oct&(1u<<k))?half*0.5f:-half*0.5f);if(t->bounds[id].min[k]<ch[k]-half*t->looseness*0.5f||t->bounds[id].max[k]>ch[k]+half*t->looseness*0.5f)fits=0;}
+            cat=fits?oct+1u:0u;cats[first+i]=cat;++counts[cat];
         }
-    }
-    for(i=1;i<9u;++i)if(counts[i])++nonempty;
-    /* Avoid unary chains: splitting is worthwhile only with >=2 occupied
-     * child cells; otherwise keep all objects resident in this node. */
-    if(nonempty<2u)return ni;
-    starts[0]=first;for(i=1;i<9u;++i)starts[i]=starts[i-1u]+counts[i-1u];
-    for(i=0;i<9u;++i)cursor[i]=starts[i];
-    for(i=0;i<count;++i)
-    {
-        uint32_t id=t->items[first+i],oct=0,cat;float c[3],ch[3];int k,fits=1;
-        for(k=0;k<3;++k)c[k]=t->bounds[id].min[k]*0.5f+t->bounds[id].max[k]*0.5f;
-        if(c[0]>=center[0])oct|=1u;
-        if(c[1]>=center[1])oct|=2u;
-        if(c[2]>=center[2])oct|=4u;
-        for(k=0;k<3;++k){ch[k]=center[k]+((oct&(1u<<k))?half*0.5f:-half*0.5f);if(t->bounds[id].min[k]<ch[k]-half*t->looseness*0.5f||t->bounds[id].max[k]>ch[k]+half*t->looseness*0.5f)fits=0;}
-        cat=fits?oct+1u:0u;t->scratch[cursor[cat]++]=id;
+        for(i=1;i<9u;++i)if(counts[i])++nonempty;
+        /* Avoid unary chains: splitting is worthwhile only with >=2 occupied
+         * child cells; otherwise keep all objects resident in this node. */
+        if(nonempty<2u)return ni;
+        starts[0]=first;for(i=1;i<9u;++i)starts[i]=starts[i-1u]+counts[i-1u];
+        for(i=0;i<9u;++i)cursor[i]=starts[i];
+        for(i=0;i<count;++i){uint32_t id=t->items[first+i],cat=cats[first+i];t->scratch[cursor[cat]++]=id;}
     }
     memcpy(t->items+first,t->scratch+first,(size_t)count*sizeof *t->items);
     node->first=starts[0];node->count=counts[0];
@@ -102,12 +93,13 @@ MU_INLINE int mu_loose_octree3_build(mu_loose_octree3 *t,const mu_aabb *bounds,
     if(half>FLT_MAX*0.25f)return 0;
     t->node_capacity=count*2u-1u;t->leaf_size=leaf_size?leaf_size:MU_LOOSE_OCTREE_LEAF_SIZE;t->looseness=looseness;t->bounds=bounds;t->count=count;
     if(!mu_loose_octree3__count_fits(t->node_capacity,sizeof *t->nodes)||
-       !mu_loose_octree3__count_fits(count,sizeof *t->items)){mu_loose_octree3_init(t);return 0;}
+       !mu_loose_octree3__count_fits((uint64_t)count*2u,sizeof *t->scratch)){mu_loose_octree3_init(t);return 0;}
     t->nodes=(mu_loose_octree_node *)MU_MALLOC((size_t)t->node_capacity*sizeof *t->nodes);
-    t->items=(uint32_t *)MU_MALLOC((size_t)count*sizeof *t->items);t->scratch=(uint32_t *)MU_MALLOC((size_t)count*sizeof *t->scratch);
+    t->items=(uint32_t *)MU_MALLOC((size_t)count*sizeof *t->items);t->scratch=(uint32_t *)MU_MALLOC((size_t)count*2u*sizeof *t->scratch);
     if(!t->nodes||!t->items||!t->scratch){mu_loose_octree3_destroy(t);return 0;}
     for(i=0;i<count;++i)t->items[i]=i;
     (void)mu_loose_octree3__build(t,0,count,center,half,0);
+    MU_FREE(t->scratch);t->scratch=NULL;
     return 1;
 }
 MU_INLINE uint32_t mu_loose_octree3_query_aabb(const mu_loose_octree3 *t,const mu_aabb *q,

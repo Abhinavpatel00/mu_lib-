@@ -21,6 +21,8 @@
 #include "mu/mu_profile.h"
 #include "mu/mu_sorted_map.h"
 #include "mu/mu_thread_system.h"
+#include "mu/mu_csr.h"
+#include "mu/mu_bitserial.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1142,6 +1144,300 @@ static void test_phase5_fixes(void)
     mu_ht_u64_set_destroy(&zset);
 }
 
+/* =========================================================================
+ * Phase 6: P0/P1/P2 Regression Gates (timer_wheel, string_arena, bitserial,
+ *          chunked_array, csr, spatial_hash2, sparse_bitset, dag, bvh,
+ *          loose_octree, four_heap, vdb_tree, voxel_dag, range_remap,
+ *          bloom_simd256, xor8)
+ * ========================================================================= */
+
+typedef struct TWCancelCtx {
+    mu_timer_wheel* tw;
+    uint32_t        cancel_id;
+    uint32_t        fired_mask;
+    uint32_t        new_id;
+    uint32_t        fires;
+} TWCancelCtx;
+
+static void tw_cancel_cb(uint32_t id, uint64_t user_data, void* ctx)
+{
+    (void)id;
+    TWCancelCtx* c = (TWCancelCtx*)ctx;
+    c->fired_mask |= (uint32_t)user_data;
+    ++c->fires;
+    if (user_data == 1ull && c->cancel_id != MU_TW_INVALID) {
+        mu_timer_cancel(c->tw, c->cancel_id);
+        c->cancel_id = MU_TW_INVALID;
+        c->new_id    = mu_timer_schedule(c->tw, 10ull, 8ull);
+    }
+}
+
+static void dag_count_cb(mu_dag_node* node, void* data)
+{
+    (void)node;
+    ++(*(uint32_t*)data);
+}
+
+static void test_phase6_fixes(void)
+{
+    /* 1. mu_timer_wheel: sibling cancel + reschedule inside step callback (UAF/freelist fix) */
+    mu_timer_wheel tw;
+    CHECK(mu_timer_wheel_init(&tw, 16u, 0ull), "tw init");
+    CHECK(((uintptr_t)tw.nodes & 63u) == 0u, "tw nodes 64B aligned");
+    uint32_t t0 = mu_timer_schedule(&tw, 5ull, 1ull);
+    uint32_t t1 = mu_timer_schedule(&tw, 5ull, 2ull);
+    uint32_t t2 = mu_timer_schedule(&tw, 5ull, 4ull);
+    /* Head of bucket holds t2 -> t1 -> t0, or t0/t1/t2: cancel whichever sibling is scheduled. */
+    TWCancelCtx tctx = { &tw, t1, 0u, MU_TW_INVALID, 0u };
+    /* Arrange t1 directly behind fired t2 if LIFO head is t2: trigger cancel on t1 by tag=1 on first fire */
+    mu_timer_cancel(&tw, t0);
+    mu_timer_cancel(&tw, t1);
+    mu_timer_cancel(&tw, t2);
+    t1 = mu_timer_schedule(&tw, 5ull, 2ull);
+    t2 = mu_timer_schedule(&tw, 5ull, 4ull);
+    t0 = mu_timer_schedule(&tw, 5ull, 1ull); /* LIFO head! fires FIRST */
+    tctx.cancel_id = t1;                     /* t1 is middle sibling right behind t0! */
+    uint32_t step_fired = mu_timer_wheel_advance_to(&tw, 5ull, tw_cancel_cb, &tctx);
+    CHECK(step_fired == 2u && tctx.fires == 2u, "tw fires 2 (t0 + t2), skipped cancelled t1");
+    CHECK((tctx.fired_mask & 2u) == 0u && (tctx.fired_mask & 5u) == 5u,
+          "tw cancelled middle sibling never double-fires");
+    CHECK(tw.active_count == 1u && tctx.new_id != MU_TW_INVALID, "tw active_count == 1 after resched");
+    CHECK(mu_timer_wheel_advance_to(&tw, 15ull, tw_cancel_cb, &tctx) == 1u &&
+              (tctx.fired_mask & 8u) == 8u && tw.active_count == 0u,
+          "tw rescheduled timer fires cleanly");
+    mu_timer_wheel_destroy(&tw);
+
+    /* 2. mu_bitserial delta symmetric range & overflow safety */
+    uint8_t       bs_buf[64];
+    mu_bit_writer bw;
+    mu_bit_reader br;
+    mu_bit_writer_init(&bw, bs_buf, sizeof(bs_buf));
+    /* bits=4 -> bias=8 -> valid diffs strictly < 8 ([-7..+7]) */
+    CHECK(!mu_bit_write_delta(&bw, 100u, 108u, 4u), "bitserial rejects +8 colliding delta at bits=4");
+    CHECK(!mu_bit_write_delta(&bw, 100u, 92u, 4u), "bitserial rejects -8 overflow delta at bits=4");
+    CHECK(!mu_bit_write_delta(&bw, 100u, 101u, 1u), "bitserial rejects +1 at bits=1");
+    CHECK(mu_bit_write_delta(&bw, 100u, 100u, 1u), "bitserial accepts 0 delta at bits=1");
+    CHECK(mu_bit_write_delta(&bw, 100u, 107u, 4u), "bitserial accepts +7 at bits=4");
+    CHECK(mu_bit_write_delta(&bw, 100u, 93u, 4u), "bitserial accepts -7 at bits=4");
+    mu_bit_reader_init(&br, bs_buf, sizeof(bs_buf));
+    uint32_t dv = 0u;
+    CHECK(mu_bit_read_delta(&br, 1u, 100u, &dv) && dv == 100u, "bitserial reads 0 delta");
+    CHECK(mu_bit_read_delta(&br, 4u, 100u, &dv) && dv == 107u, "bitserial reads +7 delta");
+    CHECK(mu_bit_read_delta(&br, 4u, 100u, &dv) && dv == 93u, "bitserial reads -7 delta");
+
+    /* 3. mu_chunked_u32_pool + mu_string_arena guards */
+    mu_string_arena sa;
+    mu_string_arena_init(&sa);
+    uint32_t si = 0u;
+    CHECK(mu_string_arena_push(&sa, "hello", &si) && si == 0u, "string_arena push 0");
+    CHECK(mu_string_arena_push(&sa, "world", &si) && si == 1u &&
+              strcmp(mu_string_arena_get(&sa, 1u), "world") == 0,
+          "string_arena push 1");
+    mu_string_arena_free(&sa);
+
+    /* Fake maxed capacity near MU_CHUNKED_U32_NONE should refuse instead of looping infinitely */
+    mu_chunked_u32_pool cp;
+    mu_chunked_u32_pool_init(&cp, 0u);
+    cp.chunk_capacity = MU_CHUNKED_U32_NONE - 1u;
+    mu_chunked_u32_array ca;
+    mu_chunked_u32_array_init(&ca);
+    CHECK(!mu_chunked_u32_array_push(&cp, &ca, 7u), "chunked_pool refuses overflow without inf loop");
+    cp.chunk_capacity = 0u;
+    mu_chunked_u32_pool_deinit(&cp);
+
+    /* 4. mu_csr OOB edge skipping + 0-edge + high-degree radix sort */
+    uint32_t csr_a[220], csr_b[220];
+    for (uint32_t i = 0u; i < 200u; ++i) {
+        csr_a[i] = 0u;
+        csr_b[i] = 200u - 1u - i;
+    }
+    for (uint32_t i = 200u; i < 220u; ++i) {
+        csr_a[i] = 9999u; /* OOB -> skipped */
+        csr_b[i] = 1u;
+    }
+    mu_csr csr;
+    mu_csr_init(&csr);
+    CHECK(mu_csr_build(&csr, 250u, csr_a, csr_b, 220u, false), "csr build with OOB + hub");
+    CHECK(csr.edge_count == 200u && csr.offsets[csr.node_count] == 200u,
+          "csr edge_count matches offsets[node_count]");
+    CHECK(csr.cols[0] == 0u && csr.cols[199] == 199u, "csr radix sorted 200-edge hub");
+    CHECK(mu_csr_build(&csr, 8u, NULL, NULL, 0u, false) && csr.edge_count == 0u,
+          "csr handles 0 edges safely");
+    mu_csr_destroy(&csr);
+
+    /* 5. mu_spatial_hash2 NaN / huge radius / negative radius */
+    float sx[3] = { 0.0f, 5.0f, 10.0f };
+    float sy[3] = { 0.0f, 5.0f, 10.0f };
+    mu_spatial_hash2 sh;
+    mu_spatial_hash2_init(&sh);
+    CHECK(!mu_spatial_hash2_build(&sh, sx, sy, 3u, NAN), "spatial_hash2 rejects NaN cell");
+    float nans[3] = { 0.0f, NAN, 1.0f };
+    CHECK(!mu_spatial_hash2_build(&sh, nans, sy, 3u, 1.0f), "spatial_hash2 rejects NaN point");
+    CHECK(mu_spatial_hash2_build(&sh, sx, sy, 3u, 2.0f), "spatial_hash2 build valid");
+    uint32_t sh_out[4];
+    CHECK(mu_spatial_hash2_query(&sh, sx, sy, 5.0f, 5.0f, 1e20f, sh_out, 4u) == 3u,
+          "spatial_hash2 huge radius does not wrap");
+    CHECK(mu_spatial_hash2_query(&sh, sx, sy, 5.0f, 5.0f, -2.0f, sh_out, 4u) == 1u &&
+              sh_out[0] == 1u,
+          "spatial_hash2 negative radius acts as point query");
+    mu_spatial_hash2_destroy(&sh);
+
+    /* 6. mu_sparse_bitset UINT32_MAX + UINT32_MAX - 1 iteration */
+    mu_sparse_bitset sb;
+    mu_sparse_bitset_init(&sb);
+    CHECK(mu_sparse_bitset_set(&sb, 7u), "sb set 7");
+    CHECK(mu_sparse_bitset_set(&sb, UINT32_MAX - 1u), "sb set UINT32_MAX-1");
+    CHECK(mu_sparse_bitset_set(&sb, UINT32_MAX), "sb set UINT32_MAX");
+    uint32_t sb_seen = 0u, sb_last = 0u;
+    mu_sparse_bitset_foreach(&sb, bit) {
+        ++sb_seen;
+        sb_last = bit;
+    }
+    CHECK(sb_seen == 3u && sb_last == UINT32_MAX, "sb foreach visits UINT32_MAX-1 and UINT32_MAX");
+    uint32_t from_max = UINT32_MAX;
+    CHECK(mu_sparse_bitset_next_set(&sb, &from_max) && from_max == UINT32_MAX,
+          "sb next_set handles UINT32_MAX");
+    mu_sparse_bitset_destroy(&sb);
+
+    /* 7. mu_dag deep stack fallback (>64) + add_edge_max_data */
+    mu_dag dag;
+    mu_dag_init(&dag);
+    mu_dag_node dnodes[100];
+    for (int i = 0; i < 100; ++i) mu_dag_init_node(&dag, &dnodes[i]);
+    for (int i = 0; i < 99; ++i)
+        CHECK(mu_dag_add_edge_max_data(&dag, &dnodes[i], &dnodes[i + 1], (uintptr_t)i),
+              "dag max_data insert");
+    CHECK(mu_dag_add_edge_max_data(&dag, &dnodes[0], &dnodes[1], 999u) &&
+              dnodes[0].edge_count == 1u && dnodes[0].edges[0].data == 999u,
+          "dag max_data dedups & updates max");
+    uint32_t dvis = 0u;
+    CHECK(mu_dag_validate(&dag) && mu_dag_traverse_bottom_up(&dag, dag_count_cb, &dvis) && dvis == 100u,
+          "dag validates & traverses 100-deep chain (>64 stack)");
+    mu_dag_destroy(&dag);
+
+    /* 8. mu_bvh subnormal/edge ray + 64B node alignment */
+    mu_aabb bbox[3] = {
+        { { 0.0f, 0.0f, 0.0f }, { 2.0f, 2.0f, 2.0f } },
+        { { 5.0f, 0.0f, 0.0f }, { 7.0f, 2.0f, 2.0f } },
+        { { 10.0f, 0.0f, 0.0f }, { 12.0f, 2.0f, 2.0f } }
+    };
+    mu_bvh bvh;
+    mu_bvh_init(&bvh);
+    CHECK(mu_bvh_build(&bvh, bbox, 3u, 1u) && ((uintptr_t)bvh.nodes & 63u) == 0u,
+          "bvh nodes 64B aligned");
+    mu_ray sub_ray = { { 0.0f, 1.0f, 1.0f }, { 1e-42f, 1.0f, 0.0f } }; /* tiny subnormal dx */
+    mu_bvh_hit bh  = mu_bvh_query_ray(&bvh, &sub_ray);
+    CHECK(bh.hit && bh.primitive == 0u && bh.t == 0.0f, "bvh subnormal parallel axis ray safe");
+    mu_ray x_ray = { { -2.0f, 1.0f, 1.0f }, { 1.0f, 0.0f, 0.0f } };
+    mu_bvh_hit xh = mu_bvh_query_ray(&bvh, &x_ray);
+    CHECK(xh.hit && xh.primitive == 0u && fabsf(xh.t - 2.0f) < 1e-4f, "bvh hits closest box first");
+    mu_bvh_destroy(&bvh);
+
+    /* 9. mu_loose_octree frees temporary build scratch */
+    mu_loose_octree3 loct;
+    mu_loose_octree3_init(&loct);
+    CHECK(mu_loose_octree3_build(&loct, bbox, 3u, 1u, 1.5f) && loct.scratch == NULL,
+          "loose_octree frees scratch after build");
+    mu_loose_octree3_destroy(&loct);
+
+    /* 10. mu_four_heap 64B alignment & grow */
+    mu_four_heap fh;
+    CHECK(mu_four_heap_init(&fh, 16u), "four_heap init");
+    CHECK(((uintptr_t)fh.keys & 63u) == 0u && ((uintptr_t)fh.values & 63u) == 0u,
+          "four_heap 64B aligned");
+    for (uint32_t i = 0u; i < 128u; ++i)
+        CHECK(mu_four_heap_push(&fh, 128ull - i, 128u - i), "four_heap grow push");
+    uint64_t hk = 0ull, prev_hk = 0ull;
+    uint32_t hv = 0u;
+    bool fh_ok  = true;
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        if (!mu_four_heap_pop(&fh, &hk, &hv) || hk < prev_hk) fh_ok = false;
+        prev_hk = hk;
+    }
+    CHECK(fh_ok && mu_four_heap_empty(&fh), "four_heap aligned order preserved");
+    mu_four_heap_destroy(&fh);
+
+    /* 11. mu_sparse_voxel_grid3 floor_div8 + mu_vdb_tree3 sample parity + mu_voxel_dag3 shrink */
+    CHECK(mu_sparse_voxel_grid3__floor_div8(-1) == -1 &&
+              mu_sparse_voxel_grid3__floor_div8(-8) == -1 &&
+              mu_sparse_voxel_grid3__floor_div8(-9) == -2 &&
+              mu_sparse_voxel_grid3__local(-1, -8, -9) == (7u | (0u << 3) | (7u << 6)),
+          "sparse_voxel floor_div8 & local match negative coords");
+    int32_t bx[2] = { 0, 1 }, by[2] = { 0, 0 }, bz[2] = { 0, 0 };
+    float   bsamp[1024];
+    for (uint32_t k = 0u; k < 512u; ++k) {
+        bsamp[k]        = (float)((k & 7u) + ((k >> 3) & 7u) * 2u + ((k >> 6) & 7u) * 3u);
+        bsamp[512u + k] = (float)(8u + (k & 7u) + ((k >> 3) & 7u) * 2u + ((k >> 6) & 7u) * 3u);
+    }
+    mu_sdf_volume3 sdf;
+    mu_sdf_volume3_init(&sdf);
+    float orig[3] = { 1.0f, -2.0f, 0.5f };
+    CHECK(mu_sdf_volume3_build(&sdf, bx, by, bz, bsamp, 2u, 0.5f, orig, -99.0f), "sdf build 2 bricks");
+    mu_vdb_tree3 vdb;
+    mu_vdb3_init(&vdb);
+    CHECK(mu_vdb_tree3_build(&vdb, &sdf), "vdb build");
+    /* Compare interior fast path (local=2.25) AND brick boundary fallback (local=7.25) AND empty */
+    float s_in_ref  = mu_sdf_volume3_sample_world(&sdf, orig[0] + 1.125f, orig[1] + 1.125f, orig[2] + 1.125f);
+    float s_in_vdb  = mu_vdb_tree3_sample_world(&vdb, orig[0] + 1.125f, orig[1] + 1.125f, orig[2] + 1.125f);
+    float s_bd_ref  = mu_sdf_volume3_sample_world(&sdf, orig[0] + 3.625f, orig[1] + 1.125f, orig[2] + 1.125f);
+    float s_bd_vdb  = mu_vdb_tree3_sample_world(&vdb, orig[0] + 3.625f, orig[1] + 1.125f, orig[2] + 1.125f);
+    float s_bg_vdb  = mu_vdb_tree3_sample_world(&vdb, 100.0f, 100.0f, 100.0f);
+    CHECK(fabsf(s_in_ref - s_in_vdb) < 1e-4f && fabsf(s_bd_ref - s_bd_vdb) < 1e-4f &&
+              s_bg_vdb == -99.0f,
+          "vdb single-brick fast path + boundary + empty exact parity");
+    mu_vdb3_destroy(&vdb);
+    mu_sdf_volume3_destroy(&sdf);
+
+    /* Invalid SDF key check */
+    mu_sdf_volume3 bad_sdf;
+    mu_sdf_volume3_init(&bad_sdf);
+    bad_sdf.brick_count = 1u;
+    CHECK(!mu_vdb_tree3_build(&vdb, &bad_sdf), "vdb rejects NULL keys on non-empty sdf");
+
+    /* mu_voxel_dag3 shrinks deduplicated tiles */
+    int32_t vox_x[2] = { 1, 9 }, vox_y[2] = { 1, 1 }, vox_z[2] = { 1, 1 };
+    mu_sparse_voxel_grid3 svgrid;
+    mu_sparse_voxel_grid3_init(&svgrid);
+    CHECK(mu_sparse_voxel_grid3_build(&svgrid, vox_x, vox_y, vox_z, 2u), "svgrid build");
+    mu_svo3 svo;
+    mu_svo3_init(&svo);
+    CHECK(mu_svo3_build(&svo, &svgrid), "svo build");
+    mu_voxel_dag3 vdag;
+    mu_voxel_dag3_init(&vdag);
+    CHECK(mu_voxel_dag3_build(&vdag, &svo) && vdag.tile_count == 1u &&
+              mu_voxel_dag3_contains(&vdag, 1, 1, 1) && mu_voxel_dag3_contains(&vdag, 9, 1, 1),
+          "voxel_dag dedup + shrink works");
+    mu_voxel_dag3_destroy(&vdag);
+    mu_svo3_destroy(&svo);
+    mu_sparse_voxel_grid3_destroy(&svgrid);
+
+    /* 12. mu_range_remap branchless find + mu_bloom_simd256 + mu_xor8 64B alignment */
+    mu_range_remap rm;
+    mu_range_remap_init(&rm);
+    CHECK(mu_range_remap_insert(&rm, 10u, 20u, (void*)(uintptr_t)1u) != NULL, "range 10..20");
+    CHECK(mu_range_remap_insert(&rm, 30u, 40u, (void*)(uintptr_t)2u) != NULL, "range 30..40");
+    CHECK(mu_range_remap_find(&rm, 10u) != NULL && mu_range_remap_find(&rm, 20u) != NULL &&
+              mu_range_remap_find(&rm, 25u) == NULL && mu_range_remap_find(&rm, 9u) == NULL &&
+              mu_range_remap_find(&rm, 40u) != NULL && mu_range_remap_find(&rm, 41u) == NULL,
+          "range_remap CMOV find hits & gaps");
+    mu_range_remap_destroy(&rm);
+
+    mu_bloom_simd256 bf256;
+    CHECK(mu_bloom_simd256_init(&bf256, 256u, 10u) && ((uintptr_t)bf256.blocks & 63u) == 0u,
+          "bloom_simd256 64B aligned");
+    mu_bloom_simd256_add(&bf256, 42ull);
+    CHECK(mu_bloom_simd256_test(&bf256, 42ull), "bloom_simd256 test");
+    mu_bloom_simd256_destroy(&bf256);
+
+    uint64_t       xkeys[64];
+    mu_xor8_filter xf;
+    for (uint32_t i = 0u; i < 64u; ++i) xkeys[i] = (uint64_t)i * 997ull + 1ull;
+    CHECK(mu_xor8_build(&xf, xkeys, 64u) && ((uintptr_t)xf.fingerprints & 63u) == 0u,
+          "xor8 64B aligned");
+    CHECK(mu_xor8_contains(&xf, xkeys[17]), "xor8 contains");
+    mu_xor8_destroy(&xf);
+}
+
 int main(void)
 {
     test_swiss_set();
@@ -1157,6 +1453,7 @@ int main(void)
     test_compress();
     test_dbvh();
     test_phase5_fixes();
+    test_phase6_fixes();
 
     printf("test_dod_phase3_5: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

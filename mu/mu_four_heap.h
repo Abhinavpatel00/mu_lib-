@@ -34,12 +34,18 @@ MU_INLINE bool mu_four_heap_init(mu_four_heap* h, uint32_t initial_cap)
     if (initial_cap < 16u)
         initial_cap = 16u;
 
-    uint64_t* k = (uint64_t*)MU_MALLOC((size_t)initial_cap * sizeof(uint64_t));
-    uint32_t* v = (uint32_t*)MU_MALLOC((size_t)initial_cap * sizeof(uint32_t));
+    size_t cap_sz = (size_t)initial_cap;
+    size_t kbytes = cap_sz * sizeof(uint64_t);
+    size_t vbytes = cap_sz * sizeof(uint32_t);
+    if ((kbytes / sizeof(uint64_t) != cap_sz) || (vbytes / sizeof(uint32_t) != cap_sz))
+        return false;
+
+    uint64_t* k = (uint64_t*)MU_CACHE_ALIGNED_MALLOC(kbytes);
+    uint32_t* v = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(vbytes);
     if (!k || !v)
     {
-        MU_FREE(k);
-        MU_FREE(v);
+        MU_CACHE_ALIGNED_FREE(k);
+        MU_CACHE_ALIGNED_FREE(v);
         return false;
     }
 
@@ -76,8 +82,8 @@ MU_INLINE void mu_four_heap_destroy(mu_four_heap* h)
         return;
     if (h->owned)
     {
-        MU_FREE(h->keys);
-        MU_FREE(h->values);
+        MU_CACHE_ALIGNED_FREE(h->keys);
+        MU_CACHE_ALIGNED_FREE(h->values);
     }
     MU_MEMSET(h, 0, sizeof(*h));
 }
@@ -165,18 +171,33 @@ MU_INLINE bool mu_four_heap__grow(mu_four_heap* h)
 {
     if (!h->owned)
         return false;
-    uint32_t ncap = h->capacity ? (h->capacity * 2u) : 16u;
-    if (ncap < h->capacity)
+    uint32_t ncap = h->capacity ? (h->capacity <= UINT32_MAX / 2u ? h->capacity * 2u : 0u) : 16u;
+    if (ncap == 0u || ncap < h->capacity)
         return false;
 
-    uint64_t* nk = (uint64_t*)MU_REALLOC(h->keys, (size_t)ncap * sizeof(uint64_t));
-    if (!nk)
+    size_t nsz    = (size_t)ncap;
+    size_t kbytes = nsz * sizeof(uint64_t);
+    size_t vbytes = nsz * sizeof(uint32_t);
+    if ((kbytes / sizeof(uint64_t) != nsz) || (vbytes / sizeof(uint32_t) != nsz))
         return false;
-    h->keys = nk;
 
-    uint32_t* nv = (uint32_t*)MU_REALLOC(h->values, (size_t)ncap * sizeof(uint32_t));
-    if (!nv)
+    uint64_t* nk = (uint64_t*)MU_CACHE_ALIGNED_MALLOC(kbytes);
+    uint32_t* nv = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(vbytes);
+    if (!nk || !nv)
+    {
+        MU_CACHE_ALIGNED_FREE(nk);
+        MU_CACHE_ALIGNED_FREE(nv);
         return false;
+    }
+
+    if (h->count > 0u)
+    {
+        MU_MEMCPY(nk, h->keys, (size_t)h->count * sizeof(uint64_t));
+        MU_MEMCPY(nv, h->values, (size_t)h->count * sizeof(uint32_t));
+    }
+    MU_CACHE_ALIGNED_FREE(h->keys);
+    MU_CACHE_ALIGNED_FREE(h->values);
+    h->keys     = nk;
     h->values   = nv;
     h->capacity = ncap;
     return true;

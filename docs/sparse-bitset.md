@@ -58,7 +58,7 @@ bool mu_sparse_bitset_contains(const mu_sparse_bitset* a,
 ## Iteration
 
 ```c
-uint32_t bit;
+uint32_t bit = 0;
 while (mu_sparse_bitset_next_set(&visible, &bit))
 {
     use(bit);

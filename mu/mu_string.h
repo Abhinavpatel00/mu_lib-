@@ -191,28 +191,31 @@ MU_INLINE bool mu_string_arena_push(mu_string_arena* a, const char* s, uint32_t*
 {
     MU_ASSERT(a);
     MU_ASSERT(s);
+    if (!a || !s)
+        return false;
 
     const size_t len = strlen(s) + 1u;
-    if((uint64_t)a->size + (uint64_t)len > UINT32_MAX)
+    if ((uint64_t)len > UINT32_MAX || (uint64_t)a->size + (uint64_t)len > UINT32_MAX)
         return false;
 
     const uint32_t offset = a->size;
+    const uint32_t need   = offset + (uint32_t)len;
 
-    array_reserve(a->data, a->size + (uint32_t)len);
-    if(!a->data)
+    array_reserve(a->data, need);
+    if (!a->data || (uint32_t)array_capacity(a->data) < need)
         return false;
 
-    MU_MEMCPY(a->data + a->size, s, len);
-    a->size += (uint32_t)len;
-    a->capacity = (uint32_t)array_capacity(a->data);
-
+    const uint32_t prev_offsets = a->offsets ? (uint32_t)array_size(a->offsets) : 0u;
     array_push(a->offsets, offset);
-    if(!a->offsets)
+    if (!a->offsets || (uint32_t)array_size(a->offsets) == prev_offsets)
         return false;
 
-    a->count = (uint32_t)array_size(a->offsets);
+    MU_MEMCPY(a->data + offset, s, len);
+    a->size     = need;
+    a->capacity = (uint32_t)array_capacity(a->data);
+    a->count    = (uint32_t)array_size(a->offsets);
 
-    if(out_index)
+    if (out_index)
         *out_index = a->count - 1u;
 
     return true;

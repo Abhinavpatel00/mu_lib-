@@ -72,6 +72,8 @@ MU_INLINE bool mu_deferred_free_init(mu_deferred_free* q, uint32_t frames,
         return false;
 
     total = (size_t)frames * (size_t)capacity;
+    if (total > (size_t)-1 / sizeof(void*))
+        return false;
 
     q->buckets  = (void**)MU_CALLOC(total, sizeof(void*));
     q->counts   = (uint32_t*)MU_CALLOC(frames, sizeof(uint32_t));

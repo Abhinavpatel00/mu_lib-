@@ -81,7 +81,18 @@ MU_INLINE int mu_voxel_dag3_build(mu_voxel_dag3 *d,const mu_svo3 *src)
     b.dag=d;b.src=src;b.node_slot_cap=nc;b.tile_slot_cap=tc;d->voxel_count=src->voxel_count;
     memcpy(d->origin_brick,src->origin_brick,sizeof d->origin_brick);
     d->root=mu_voxel_dag3__convert(&b,0u,0u);
-    MU_FREE(b.node_slots);MU_FREE(b.tile_slots);return 1;
+    MU_FREE(b.node_slots);MU_FREE(b.tile_slots);
+    if(d->node_count>0u&&d->node_count<src->node_count)
+    {
+        mu_voxel_dag_node3 *sn=(mu_voxel_dag_node3 *)MU_REALLOC(d->nodes,(size_t)d->node_count*sizeof *d->nodes);
+        if(sn)d->nodes=sn;
+    }
+    if(d->tile_count>0u&&d->tile_count<src->brick_count)
+    {
+        uint64_t *st=(uint64_t *)MU_REALLOC(d->tiles,(size_t)d->tile_count*8u*sizeof *d->tiles);
+        if(st)d->tiles=st;
+    }
+    return 1;
 }
 MU_INLINE int mu_voxel_dag3_contains(const mu_voxel_dag3 *d,int32_t x,int32_t y,int32_t z)
 {

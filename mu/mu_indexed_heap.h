@@ -47,9 +47,17 @@ MU_INLINE bool mu_indexed_heap_init(mu_indexed_heap* h, uint32_t capacity)
     if (capacity == 0)
         return true;
 
-    h->handles   = (uint32_t*)MU_MALLOC((size_t)capacity * sizeof(uint32_t));
-    h->keys      = (uint32_t*)MU_MALLOC((size_t)capacity * sizeof(uint32_t));
-    h->positions = (uint32_t*)MU_MALLOC((size_t)capacity * sizeof(uint32_t));
+    size_t sz = (size_t)capacity * sizeof(uint32_t);
+    if (sz / sizeof(uint32_t) != (size_t)capacity)
+    {
+        h->capacity = 0;
+        h->owned    = 0;
+        return false;
+    }
+
+    h->handles   = (uint32_t*)MU_MALLOC(sz);
+    h->keys      = (uint32_t*)MU_MALLOC(sz);
+    h->positions = (uint32_t*)MU_MALLOC(sz);
     if (!h->handles || !h->keys || !h->positions)
     {
         MU_FREE(h->handles);
