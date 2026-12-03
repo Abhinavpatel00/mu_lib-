@@ -28,7 +28,7 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | Huge sparse ID sets      | `mu_sparse_bitset`           |
 | Dependency graph         | `mu_dag`                     |
 | Range -> pointer         | `mu_range_remap`             |
-| key -> one value         | `mu_hash32` / `mu_hash64`    |
+| key -> one value         | `mu_ht_*` / `mu_swiss_map`   |
 | static keys, perfect O(1)| `mu_phf`                     |
 | key -> many values       | `mu_multi_index`             |
 | packed booleans          | `mu_bitset`                  |
@@ -37,43 +37,43 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | packed strings           | `mu_string_arena`            |
 | intrusive lists          | `mu_pool_link` / `mu_index_list` |
 | game audio               | `mu/mu_audio.h` (miniaudio opt-in) |
-| game audio               | `mu/mu_audio.h` (miniaudio opt-in) |
 
 ## Quick reference
 
 | Data structure | When to use | How it works (brief) |
 |---|---|---|
 | `array` | Dense hot iteration, cache‑friendly storage | Contiguous dynamic array; grows exponentially; O(1) push/pop at end; iteration via pointer range |
-| `mu_span` | Non‑owning view / slice of data, fast iteration | Three `size_t` fields (ptr, len, cap); no allocation; just a window into existing memory |
-| `mu_bulk_storage` | Stable weak handles to allocated memory, outlive the allocator | Arena‑style pool with generation offset; hand‑over‑hand pointers stay valid as long as base arena alive |
-| `mu_sparse_set` | Fast membership test + iteration over active IDs | Dual arrays: dense (ordered active IDs) and sparse (inverse map); O(1) contain/insert/remove |
-| `mu_sparse_array` | Sparse 64‑bit indexed data, stable addresses without indirection | Paged page‑table; each page holds array of values; address = page*stride + offset; growth adds new pages |
-| `mu_worklist` | Unique work items, push/pop without duplicates | Dense array + swap‑with‑last; pop removes last element; guarantees uniqueness via pop‑last trick |
-| `mu_slab` | Fixed‑size block allocation, high‑throughput many small allocs | Pre‑partitioned chunks; bitmap of free blocks; per‑thread cache; O(1) alloc/free |
-| `mu_deferred_free` | Safe frame‑delayed retirement of memory, avoid use‑after‑free | Per‑frame linked list of handles; freed after N frames; insertion O(1), reclamation batched |
-| `mu_rb_tree` | Ordered red‑black tree, interval queries, intrusive updates | Each user struct holds parent/left/right/color; rotations maintain RB property; O(log n) ops |
-| `mu_slab_manager` | Size‑classed allocator with reusable blocks, multi‑heap | Bins by size class; each bin has freelist; threads get private cache; coalescing on free |
-| `mu_id_alloc` | Bitmap‑based ID allocation with generations, stable handles | Bitfield of free IDs; find‑first‑zero; generation word prevents retired ID reuse |
-| `mu_sparse_bitset` | Huge sparse ID sets (>64k) where a full bitset is too big | Chunked array of small bitsets (e.g., 1024‑bit chunks); only allocate used chunks |
-| `mu_dag` | Dependency graph, topological ordering, cycle detection | Adjacency list per node; Kahn’s algorithm or DFS; bottom‑up traversal via entry/exit times |
-| `mu_range_remap` | Map a sorted range of keys to pointers/values, lookup by range | Sorted array of (start, end, ptr) entries; binary search for containing range; O(log n) |
-| `mu_hash32` / `mu_hash64` | Key → value look‑up, open addressing, power‑of‑two size | Hash table with linear probing; empty slots are 0; resizing when load factor > threshold |
-| `mu_phf` | Perfect hash for static key sets, guaranteed O(1) worst‑case | Two‑level scheme: first hash selects bucket, second hash is perfect within bucket; built at init |
-| `mu_multi_index` | Key → many values, multiple sorted/unindexed views | Hash map from key to a vector of values; optional secondary indices (sorted, unique) |
-| `mu_bitset` | Packed booleans, bit‑level operations, mask operations | Array of `uint64_t`; bit index = word_index*64 + bit_offset; ops via shifts/masks |
-| `mu_id_pool` | Pool of stable handles with generation, entity‑system style | Struct with `uint32_t generation` and `uint32_t index`; allocation reuses freed slots with generation bump |
-| `mu_chunked_u32_array` | Variable‑size children collected in fixed‑size chunks | Array of chunks each holding up to N `uint32_t`; growth adds new chunk; iteration across chunks |
-| `mu_string_arena` | Packed, null‑terminated strings, many allocations | Arena of bytes; allocate string by writing at offset, store offset+length; termination via next‑string offset |
-| `mu_pool_link` / `mu_index_list` | Intrusive doubly‑linked / singly‑linked lists, zero‑overhead | Each element contains a `mu_pool_link` struct with `next` pointer; list ops manipulate only that field |
+| `mu_span` | Non‑owning view / slice of data, fast iteration | `{ ptr, count }` two-field fat pointer (`mu_span` counts bytes, `mu_span_<t>` counts elements); zero allocation |
+| `mu_bulk_storage` | Stable weak handles to pooled slots | `slots[]` + `generations[]` + `live[]` + free list; weak `(id, generation)` handles survive slot growth (raw pointers do not) |
+| `mu_sparse_set` | Fast membership test + iteration over active IDs | Dual arrays: dense (packed active IDs) and sparse (`value -> dense idx`); O(1) contains/insert/remove |
+| `mu_sparse_array` | Sparse 64‑bit indexed data, stable addresses without relocation | Multi-level radix tree of `node_size` internal/leaf pages; lock-free reads, spinlock-serialized growth |
+| `mu_worklist` | Unique work items, double-ended push/pop without duplicates | Contiguous circular ring (`entries[]`) + `uint64_t` membership bitset (`present[]`); O(1) unique push/pop |
+| `mu_slab` | Fixed‑size block allocation, per-thread cache | Linked pages with per-thread `local_free` stack + mutex/spinlock parent pool; O(1) alloc/free |
+| `mu_deferred_free` | Frame‑delayed retirement of pointers | Fixed N-frame ring of pointer arrays; single-threaded batched `free()` after latency expires |
+| `mu_rb_tree` | Ordered red‑black tree, interval queries, intrusive updates | Packed `(uintptr_t parent \| 1)` color bit + `left`/`right` intrusive node + optional augmented update callback |
+| `mu_slab_manager` | Size‑classed slab allocator with idle reclaim | Power-of-two order groups built on `mu_slab`, plus generation-tracked reclaim scan |
+| `mu_id_alloc` | Bitmap‑based ID allocation & sparse segment option | Bitfield of occupied IDs with `lowest_free_idx` hint + optional spinlock MT wrapper (`no generations`) |
+| `mu_sparse_bitset` | Huge sparse ID sets (>64k) where a full bitset is too big | Intrusive red‑black tree of 1024‑bit nodes; allocates only touched 1024‑bit windows |
+| `mu_dag` | Dynamic dependency graph, bottom‑up traversal | Intrusive node lists + per-node edge arrays with reference counts (`mu_csr` + `mu_toposort` handle static graphs) |
+| `mu_range_remap` | Map disjoint closed ranges `[start, end]` to pointers | Flat sorted array of `{ start, end, ptr }` entries; O(log n) binary search |
+| `mu_ht_*` / `mu_swiss_map` | Generic/built-in SwissTable maps & sets (SSE2/NEON/SWAR) | 7-bit H2 metadata ctrl, triangular probing, 87.5% max load, `was_never_full` deletion, single alloc |
+| `mu_phf` | Perfect hash for static key sets, guaranteed O(1) worst‑case | Two‑level scheme: first hash selects bucket, second hash picks displacement slot within `n` |
+| `mu_multi_index` | Key → many values with O(1) remove by node index | Hash map from key to circular doubly‑linked node index pool (`mu_multi_index_node[]`) |
+| `mu_bitset` | Packed booleans, bit‑level operations, mask operations | Array of `uint64_t`; bit index = `word*64 + bit`; SIMD-friendly word ops |
+| `mu_id_pool` | Contiguous ID or range allocation (e.g. bindless slots) | Sorted array of free `[first, last]` ranges; O(ranges) range alloc, O(log ranges) merged free |
+| `mu_chunked_u32_array` | Variable‑size children sharing one chunk pool | Linked pool chunks holding fixed `uint32_t` slices; O(1) push/pop at tail |
+| `mu_string_arena` | Packed, NUL‑terminated strings without malloc per string | Contiguous `data[]` arena + `offsets[]` table indexed by integer ID |
+| `mu_pool_link` / `mu_index_list` | Intrusive doubly‑linked / freelist index links | Flat array of `{ prev, next }` `uint32_t` indices instead of raw pointers |
+
 ## Additional containers
 
 | Data structure | When to use | How it works (brief) |
 |---|---|---|
-| `mu_bloom` | Probabilistic set membership, cheap early‑out gate before hash/asset look‑ups | Probabilistic filter using double‑hashing; stores `uint64_t` words; O(k) probe test, false‑positive rate controllable by size |
-| `mu_chunked_bitset` | Growing bitset where existing indices stay stable | Fixed‑size block words; growth adds new blocks only, old indices unaffected; O(1) set/clear/test |
-| `mu_hier_bitset` | Bitset for extremely large ID domains, sparse allocation | Multi‑level hierarchy: top‑level chunk bitmap + per‑chunk word arrays; only allocates used branches |
-| `mu_length_index` | Sparse key → value map with O(1) average lookup | Flat array of entries + overflow linked list; linear probing within bucket; good for sparse mappings |
-| `mu_min_containers` | Small, zero‑overhead dynamic array + static perfect‑hash | Stretchy buffer that doubles in size; tiny `mu_hash64_static` for static keys, no runtime allocation |
+| `mu_bloom` | Probabilistic set membership gate | Classic/split-block (`mu_bloom_simd256`) bitfilter on `uint64_t` words |
+| `mu_chunked_bitset` | Growing bitset with cache-line summary word | 512‑bit payload chunks + 1‑bit‑per‑chunk summary bitmap for skipping empty chunks |
+| `mu_hier_bitset` | 3‑level dense hierarchy bitset over huge domains | Fixed 2/3‑level summary bitmaps (`ctz`) for fast iteration over `[0, cap)` |
+| `mu_length_index` | Ordinal <-> byte offset sequence index (text/spans) | Fixed 256‑length blocks + binary segment tree maintaining subtree `{count, sum}` totals |
+| `mu_min_containers` | Minimal standalone dynamic array + fixed hash64 map | Headerless pointer-prefixed stretchy buffer + power-of-two open-addressed `uint64_t` table |
 
 ## Pick by AI problem
 
@@ -111,12 +111,10 @@ Full documentation lives in [docs/README.md](docs/README.md).
 ## Building the tests
 
 ```sh
-cc -std=c99 -O2 -I. -Imu test.c mu.c -o test -lm && ./test
-c++ -std=c++17 -O2 -I. -Imu -pthread test.cpp mu.c -o test_cpp -lm && ./test_cpp
+cc -std=c99 -O2 -I. -Imu -D_POSIX_C_SOURCE=200809L test.c mu.c -o test -lm -lpthread && ./test
+c++ -std=c++17 -O2 -I. -Imu -D_POSIX_C_SOURCE=200809L -pthread test.cpp mu.c -o test_cpp -lm && ./test_cpp
 ```
 
 Per-module gates live in `perf_test/` (e.g. `make -C perf_test ai-test`,
 `headers-test`, `ds-test`, `wfc-test`). The optional audio gate needs miniaudio:
 `make -C perf_test fetch-miniaudio audio-test`.
-# mu_lib-
-# mu_lib-

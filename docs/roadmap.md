@@ -5,7 +5,7 @@ A survey done the way the rest of this repo is done: **a gap is only a gap if
 gate that could prove the result.** This is the list I would work down if the
 target is shipping a game rather than growing a library.
 
-Status of the evidence: `84` headers, `33` docs, all gates green. What follows
+Status of the evidence: `137` headers under `mu/` (plus `mu.h`), `43` docs in `docs/`, checked against `mu.h` and `docs/README.md`. What follows
 is measured against *that* tree, not against a general idea of a game engine.
 
 ---
@@ -14,37 +14,34 @@ is measured against *that* tree, not against a general idea of a game engine.
 
 | game subsystem | closest thing in the tree | what is actually missing | verdict |
 | --- | --- | --- | --- |
-| **save / load / replay** | **`mu_save.h` — shipped** (chunks, CRC32C, migration ladder, atomic write). Record/replay of input frames still needs `mu_input.h` | replay loop only |
-| **input** | nothing (`grep -l input` → none) | action maps, deadzones, device merge, rebinding, **buffering windows**, chords, hold/tap, tick-quantised sampling for deterministic replay | **gap** |
-| **camera** | `mu_math.h` has `mu_frustum`, `mu_frustum_test_sphere`, `mu_frustum_cull_spheres_compact` | no camera at all: no follow, deadzone, lookahead, shake, bounds, screen↔world; `grep -in camera mu/*.h` → nothing | **gap** |
-| **geometry queries** | `mu_shape_aabb()` returns a lo/hi pair; frustum spheres | no AABB *type*, no ray/segment, no sweep, no closest-point, no ray-sphere/capsule test. `grep -E "mu_ray\|intersect\|sweep" mu_math.h` → nothing | **gap** |
-| **sequencing** | `mu_easing.h` (33 curves, velocities, cubic-bezier, steps) | curve *math* only. Nothing schedules anything: no tracks, keyframes, markers, loops, ping-pong, sub-tick events | **gap** |
+| **save / load / replay** | **`mu_save.h` — shipped** (chunks, CRC32C, migration ladder, atomic write) + `mu/ai/mu_replay.h` | frame/input record-replay wiring in `mu_input.h` | **partial (core shipped)** | |
+| **input** | **`mu/mu_input.h` — core shipped** ([input.md](input.md): device state, ordered timestamped events, tap latch, actions-as-data maps, per-axis deadzones, stateless repeat, GLFW adapter) | chord resolution, buffer / coyote windows in ticks, record/replay of the event ring | **partial (core shipped)** |
+| **camera** | **`mu/mu_camera.h` — shipped** (in `mu.h`) | — | **shipped** |
+| **geometry queries** | **`mu/mu_geom.h`, `mu/mu_geom_extra.h`, `mu/mu_ccd.h` — shipped** ([spatial.md](spatial.md), [ccd.md](ccd.md)) | — | **shipped** |
+| **sequencing** | **`mu/mu_timeline.h` — shipped** (in `mu.h`) | — | **shipped** |
 | **audio** | **`mu/mu_audio.h` — first pass shipped** (miniaudio device, fixed voice pool, SoA loops/one-shots, per-voice fades, voice groups, buses, gain/pan/pitch, owned PCM + whole-file decode, async-safe unload) | no bus/master ramps, priority stealing, streaming music, spatial attenuation/effects, end events, sample-accurate scheduling; needs target-platform/device and load testing | **partial; production hardening ongoing** |
 | **animation** | `mu_math` quaternion `slerp`/`nlerp`, 3×4 skinning matrices | no clips, channels, blend spaces, state machine, additive layers, root motion, event markers | **gap (large)** |
 | **text / fonts** | `mu_text_editor.h`, `mu_loom.h` (editing, not rendering) | no glyph atlas, no layout, no kerning, no text shaping | gap |
-| **assets** | `mu_intern.h` (string interning), `mu_id_pool.h`, `mu_dag.h` | no handle registry, refcounting, async load, hot reload; also no file IO header at all | gap (blocked by IO) |
-| **netcode / rollback** | `mu_bitserial.h`, `mu_spsc_queue.h`, `mu_sync.h`, `mu_fixed.h` | no snapshot ring, no input history, no rollback loop, no delta encoding against a baseline | gap (large) |
-| **particles** | `mu_noise_math.h`, `mu_pcg.h` | no pools, curves, sorting, deterministic emission | gap |
-| **tilemap** | `mu_roguelike.h` grids (private to it) | no general tile layer, autotiling, chunk streaming | gap (small) |
-| **behaviour** | `mu_toposort.h`, `mu_vm.h` | no FSM, behaviour tree, utility scoring, steering | gap |
-| **profiling** | `mu_perf.h`, `mu_profile.h`, `mu_stats.h`, `mu_bench.h` | already good: scopes, histograms/p99, benchmark harness | fine |
-| **entities / hierarchy** | `mu_ecs.h` (generations, SoA pools, transform store with parent/child) | already good | fine |
+| **assets** | `mu_files.h` (atomic write, mmap, path helpers), `mu_intern.h`, `mu_bulk_storage.h`, `mu_id_pool.h`, `mu_id_alloc.h`, `mu_dag.h` | unified paged handle+refcount registry, async streaming, hot reload | **partial (primitives shipped)** |
+| **netcode / rollback** | `mu_bitserial.h`, `mu_spsc_queue.h`, `mu_sync.h`, `mu_fixed.h`, `mu/ai/mu_replay.h` | no snapshot ring (`mu_rollback.h` unshipped), input history, rollback loop, delta encoding | gap (large) |
+| **particles** | **`mu/mu_particles.h` — shipped** (in `mu.h`) | — | **shipped** |
+| **tilemap** | **`mu/mu_grid.h` — shipped** (chunked tile container in `mu.h`); `mu_roguelike.h` grids | autotiling, chunk streaming | **partial (core shipped)** |
+| **behaviour** | **`mu/ai/mu_behavior.h`, `mu_utility.h`, `mu_steering.h`, `mu_goap.h`, `mu_htn.h`, `mu_blackboard.h` — shipped** ([ai.md](ai.md)) | — | **shipped** |
+| **profiling** | `mu_perf.h`, `mu_profile.h`, `mu_stats.h`, `mu_bench.h` | per-thread lock-free ring scopes + `rdtsc` (`mu_profile.c` currently single-thread global array) | **partial (single-thread shipped)** |
+| **entities / hierarchy** | `mu_ecs.h` (generations, pools, transform store with parent/child) | true archetype SoA chunks, paged sparse indirection, parallel hierarchy | **partial (core shipped)** |
 | **paths / grids / FOV** | `mu_roguelike.h`: A*, Dijkstra, FOV, schedulers, WFC in `mu_wfc.h` | already good | fine |
 | **randomness** | `mu_pcg.h`, `mu_rand.h`, `mu_hash_table.h` | deterministic, seedable, jumpable | fine |
 | **determinism primitives** | `mu_fixed.h` (integer trig), `mu_time.h` (steady clock) | the *substrate* for replay exists; the *system* does not | fine as substrate |
 
-The pattern: **the library is strong on data structures, math and tooling, and
-thin exactly where a game spends its days** — saving, input, camera, the little
-sequencer that drives everything, audio and animation.
+The pattern: **saving (`mu_save.h`), camera (`mu_camera.h`), geometry queries (`mu_geom.h`/`mu_ccd.h`), sequencing (`mu_timeline.h`), particles (`mu_particles.h`), and AI (`mu/ai/`) are shipped**, while **input ergonomics (`mu_input.h` chords/buffers), audio hardening (`mu_audio.h`), animation, text/fonts, asset streaming, and rollback (`mu_rollback.h` unshipped)** remain the primary game-level gaps.
 
 ---
 
 ## 2. The five I would build, in order
 
-### 1. `mu_save.h` — versioned chunks, atomic files, replay
+### 1. `mu_save.h` — versioned chunks, atomic files, replay (**shipped**)
 
-*Gap:* `mu_bitserial.h` writes bits; nothing above it knows what a *file* is.
-The roguelite has 13 363 assertions of gameplay and no way to persist a run.
+> **Status:** shipped (`mu/mu_save.h`, doc: [save.md](save.md)). Pre-shipped context below kept for design reference; `mu_bitserial.h` still underlies bit-packed payloads while `mu/ai/mu_replay.h` + `mu_input.h` cover replay integration.
 
 *Shape:*
 
@@ -123,12 +120,9 @@ through the sampler, require bit-identical `mu_input_frame` sequences.
 *Bench:* per-tick sampling cost vs per-device naive polling, and the buffered
 query cost (should be O(1) per action, not a scan over history).
 
-### 3. `mu_camera.h` + geometry queries in `mu_math.h` (or `mu_geom.h`)
+### 3. `mu_camera.h` + geometry queries in `mu_geom.h` (**shipped**)
 
-*Gap:* `mu_math` culls spheres against a frustum but cannot answer "what did
-the player click", "is this box inside", "sweep this AABB". There is no
-camera, so every game writes its own follow/shake and gets the frame-rate
-dependence wrong.
+> **Status:** shipped (`mu/mu_camera.h` and `mu/mu_geom.h` in `mu.h`; doc: [spatial.md](spatial.md)). Design spec kept below:
 
 *Camera:* deadzone (a rectangle/ellipse the target can move inside without the
 camera moving), velocity **lookahead** with a cap, exact critically-damped
@@ -153,11 +147,9 @@ explicit "no NaN for any input" property that includes degenerate rays.
 10⁶ ray-AABB queries, branchless slab vs the early-out version, to see whether
 the early-out actually pays on mixed hit/miss data.
 
-### 4. `mu_timeline.h` — a deterministic sequencer
+### 4. `mu_timeline.h` — a deterministic sequencer (**shipped**)
 
-*Gap:* `mu_easing.h` is curve math with no notion of *when*. Cutscenes, UI
-transitions, tutorial prompts, screen shake curves, spawn schedules — all of it
-is "tracks of values over time with events".
+> **Status:** shipped (`mu/mu_timeline.h` in `mu.h`). Design spec kept below:
 
 *Shape:* tracks (float/vec3/colour/callback), keyframes carrying the easing
 curve per segment, loop / ping-pong / hold, and **marker events emitted with
@@ -211,14 +203,14 @@ reference mixer, not a virtual-call strawman.
 
 ## 3. Smaller ones (half a day each, same standards)
 
-| header | what | why now |
+| header | what | status |
 | --- | --- | --- |
-| `mu_particles.h` | SoA pool, `mu_pcg` per-particle streams, curves via `mu_easing`, stable sort by depth | deterministic, replayable particles; no engine dependency |
-| `mu_atlas.h` | MaxRects/shelf packing for sprites and glyphs + a simple advance/kerning layout | fonts are the last "every game needs it" gap after audio |
-| `mu_grid.h` | general tile layer (out of `mu_roguelike`), autotile rules, chunk streaming | the roguelite already has half of it privately |
-| `mu_rollback.h` | snapshot ring over `mu_bitserial`, input history, `rollback(n)` — sits on `mu_fixed`/`mu_pcg` | the determinism substrate is ready; this is the payoff |
-| `mu_behavior.h` | FSM + behaviour tree + utility scoring, on `mu_toposort` | gameplay AI is currently hand-rolled per project |
-| `mu_files.h` | path join/normalise, atomic write, mmap read, watch-for-change | needed by `mu_save` and by hot reload; I declined it once, and the asset story is the reason to revisit |
+| `mu_particles.h` | SoA pool, `mu_pcg` per-particle streams, curves via `mu_easing`, stable sort by depth | **shipped** (`mu.h`) |
+| `mu_atlas.h` | MaxRects/shelf packing for sprites and glyphs + a simple advance/kerning layout | gap (planned, not yet in tree) |
+| `mu_grid.h` | general tile layer (out of `mu_roguelike`), chunked tile container | **shipped** (`mu.h`); autotile/streaming open |
+| `mu_rollback.h` | snapshot ring over `mu_bitserial`, input history, `rollback(n)` — sits on `mu_fixed`/`mu_pcg` | gap (planned, not yet in tree; `mu/ai/mu_replay.h` handles deterministic AI replay) |
+| `mu_behavior.h` | FSM + behaviour tree + utility scoring (`mu/ai/`) | **shipped** (`mu.h`, [ai.md](ai.md)) |
+| `mu_files.h` | path join/normalise, atomic write, mmap read | **shipped** (`mu.h`); watch-for-change open |
 
 ## 4. What I would not build
 
@@ -239,12 +231,7 @@ hand-rolled input/loop story. So:
 1. ~~**`mu_save.h`**~~ — **done** (committed; see `docs/save.md` and
    `perf_test/PERF_SAVE.md`). The roguelite now has a persistence path, and the
    truncate-at-every-offset gate exists before any save format is in the wild.
-2. **`mu_input.h`** — a turn-based roguelite needs it less than a real-time
-   game, but the buffering/chord model is the same code and the replay hook
-   (`mu_input_frame`) is what `mu_save` needs for demo recording.
-3. **`mu_camera.h` + geometry queries** — needed the moment anything moves
-   smoothly on screen, and the frame-rate-independence gate is a differentiator
-   (most tutorials get this wrong).
-4. **`mu_timeline.h`** — cheap, and it is what makes the rest *feel* sequenced.
-5. **`mu_audio.h`** — biggest, most self-contained, best done when the four
-   above have set the house style for gates and benches.
+2. **`mu_input.h`** — **core shipped** (`docs/input.md`); remaining: chord resolution, tick-based buffer/coyote windows, and demo event-ring record/replay.
+3. ~~**`mu_camera.h` + `mu_geom.h`**~~ — **shipped** in `mu.h`.
+4. ~~**`mu_timeline.h`**~~ — **shipped** in `mu.h`.
+5. **`mu_audio.h`** — **first pass shipped** (`docs/audio.md`); production hardening ongoing.

@@ -7,48 +7,41 @@ primitives for engine and tools code. One umbrella header for the core:
 #include "mu.h"   /* core: containers, allocators, bitsets, spans, RNG, perf */
 ```
 
-Subsystems ship as their own single headers:
+Standalone opt-in subsystems not included by `mu.h`:
 
 ```c
 #include "mu/mu_ecs.h"               /* entities, pools, transforms, prefabs      */
 #include "mu/mu_thread_system.h"     /* worker pool + atomics + primitives        */
+#include "mu/mu_atomic.h"            /* C11/MSVC atomic wrappers                  */
+#include "mu/mu_spsc_queue.h"        /* lock-free SPSC ring queue                 */
 #include "mu/mu_task_scheduler.h"    /* priorities, dependencies, parallel_for    */
 #include "mu/mu_geometric_algebra.h" /* PGA / conformal math (on mu_math)        */
 #include "mu/mu_noise_math.h"        /* 1D-4D noise, cellular, fBm, warp, curl    */
 #include "mu/mu_roguelike.h"         /* grid gen, FOV, pathing, schedulers        */
-#include "mu/allocators.h"           /* arena, pool, buddy                        */
-#include "mu/offset_allocator.h"     /* two-level bin free-space allocator        */
+#include "mu/allocators.h"           /* arena, pool, buddy (mu.h uses mu_allocators.h) */
+#include "mu/mu_frame_allocator.h"   /* per-frame ring of bump arenas             */
+#include "mu/mu_vm.h"                /* virtual memory reserve/commit/release/alias */
+#include "mu/mu_vm_arena.h"          /* monotonic VM-backed bump arena            */
+#include "mu/mu_offset_allocator.h"  /* two-level bin free-space allocator        */
 #include "mu/mu_mmgr.h"              /* leak/corruption tracking malloc shim      */
 #include "mu/mu_min_containers.h"    /* standalone stretchy buffer + hash64       */
-#include "mu/mu_skiplist.h"          /* intrusive skip list with widths           */
-#include "mu/mu_dlist.h"             /* intrusive doubly-linked list             */
-#include "mu/mu_scope_stack.h"       /* scoped linear allocator + destructors     */
-#include "mu/mu_log.h"               /* flexible logging, zero allocation         */
-#include "mu/mu_bench.h"             /* benchmark harness (one TU per binary)     */
-#include "mu/mu_shapes.h"            /* meshes, SDF bake, L-systems, spline tubes  */
-#include "mu/mu_spline.h"            /* Bezier/Catmull-Rom eval + arc-length paths */
-#include "mu/mu_morph2d.h"          /* prepared 2D polygon-ring morphs       */
-#include "mu/mu_ccd.h"               /* GJK distance/intersection + EPA       */
-#include "mu/mu_bvh.h"                /* static flattened 3D AABB BVH           */
-#include "mu/mu_kdtree.h"              /* static 3D point KD-tree                */
-#include "mu/mu_rtree.h"                /* bulk-loaded static 3D R-tree           */
-#include "mu/mu_loose_octree.h"         /* static loose 3D AABB octree            */
-#include "mu/mu_geom_extra.h"          /* 2D geometry, planes, frustum & cells    */
-#include "mu/mu_spatial_hash.h"         /* 2D CSR point grid (mu_spatial_hash2)     */
-#include "mu/mu_spatial_grid3.h"       /* 3D point grid, dense CSR cell membership*/
-#include "mu/mu_spatial_hash3.h"       /* sparse 3D hash grid, signed cell coords  */
-#include "mu/mu_sparse_voxel_grid.h"  /* sparse occupancy bricks, Morton order   */
-#include "mu/mu_svo.h"                 /* sparse voxel octree occupancy index     */
-#include "mu/mu_voxel_dag.h"            /* shared-subtree occupancy DAG            */
-#include "mu/mu_sdf_volume.h"           /* sparse trilinear scalar/SDF volume      */
-#include "mu/mu_vdb_tree.h"              /* VDB-style flat sparse scalar hierarchy  */
-#include "mu/mu_easing.h"            /* 33 curves, derivatives, Bezier, LUT       */
-#include "mu/mu_time.h"             /* steady clock, calendar, ISO 8601, durations  */
-#include "mu/mu_fixed.h"            /* Q16.16 fixed point + CORDIC/table trig       */
-#include "mu/mu_save.h"             /* chunked save file: CRC32C, migration, atomic  */
-#include "mu/mu_input.h"            /* device state, timestamped events, action maps */
-#include "mu/mu_audio.h"            /* opt-in miniaudio mixer/device + owned PCM assets */
+#include "mu/mu_csr.h"               /* compressed sparse row static graphs       */
+#include "mu/mu_sorted_map.h"        /* static/sorted parallel arrays map         */
+#include "mu/mu_intern.h"            /* string interner -> dense uint32 ids       */
+#include "mu/mu_union_find.h"        /* iterative disjoint-set union-find         */
+#include "mu/mu_bitserial.h"         /* bit-level serialization stream            */
+#include "mu/mu_indexed_heap.h"      /* handle-indexed decrease-key binary heap   */
+#include "mu/mu_line_array.h"        /* editor line-offset array                  */
+#include "mu/mu_loom.h"              /* relative-length ordered text buffer       */
+#include "mu/mu_text_editor.h"       /* core text editor state + commands         */
+#include "mu/mu_quill.h"             /* minimal markup / rich text formatting     */
+#include "mu/mu_profile.h"           /* MU_TIMER scoped profiler (+ mu_profile.c) */
+#include "mu/ai/mu_wfc.h"            /* wave function collapse procedural gen     */
+#include "mu/mu_audio.h"             /* opt-in miniaudio mixer/device + PCM assets*/
 ```
+
+Standalone-capable headers that are also included in `mu.h` (for direct single-header includes):
+`mu_skiplist.h`, `mu_dlist.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
 
 `mu/mu_grid.h` is the chunked tile container and owns the `mu_grid_*` namespace.
 `mu/mu_spatial_hash.h` owns the distinct `mu_spatial_hash2_*` namespace. The
@@ -80,10 +73,10 @@ be included in either order without type, function, or macro collisions.
 | [spatial.md](spatial.md) | Geometry queries; dense/sparse 3D grids; BVH, KD-tree, R-tree, loose octree; sparse occupancy bricks, SVO/DAG, SDF volume and VDB-style tree |
 | [normals.md](normals.md) | `mu_mat3_cofactor` / `mu_mat4_normal`: cofactor instead of inverse-transpose (2.9x, and correct under reflection) |
 | [debug-break.md](debug-break.md) | `mu/mu_debug_break.h`: portable software breakpoint / `MU_DEBUG_BREAK()` |
-| [allocators.md](allocators.md) | `mu/allocators.h` arena/pool/buddy, `mu/offset_allocator.h`, `mu/mu_mmgr.h` |
+| [allocators.md](allocators.md) | `mu/allocators.h` arena/pool/buddy, `mu/mu_offset_allocator.h`, `mu/mu_mmgr.h` |
 | [easy_memory.md](easy_memory.md) | gap analysis vs [EasyMem/easy_memory](https://github.com/EasyMem/easy_memory): the three gaps and what happened to each — tail scratchpad shipped (`mu_arena_alloc_top`, 2.128 vs 2.126 ns), alignment-quality tie-break measured and shipped *off* (identical grants, 2.7–17.5% more visits), per-block 32 B header and LLRB declined; fragmentation numbers (73.9% vs 68.5% payload density) |
 | [containers.md](containers.md) | `array`, `mu_span`, `mu_string_arena`, `mu_pool_link`/lists/freelists, `mu/mu_min_containers.h` |
-| [sets-and-ids.md](sets-and-ids.md) | `mu_bitset`, `mu_sparse_set`, `mu_bulk_storage`, `mu_id_pool`, hash tables (`mu_hash32`, `mu_hash64`, `mu_phf`), `mu_multi_index`, `mu_chunked_u32_array` |
+| [sets-and-ids.md](sets-and-ids.md) | `mu_bitset`, `mu_sparse_set`, `mu_bulk_storage`, `mu_id_pool`, hash tables (`mu_ht_*`, `mu_swiss_map`, `mu_dense_map`, `mu_hash64`, `mu_phf`), `mu_multi_index`, `mu_chunked_u32_array` |
 | [worklist.md](worklist.md) | `mu_worklist`: unique double-ended work queue |
 | [sparse-array.md](sparse-array.md) | `mu_sparse_array`: paged 64-bit sparse array with stable addresses |
 | [slab.md](slab.md) | `mu_slab`: fixed-size block allocator with per-thread caches |
@@ -100,6 +93,7 @@ be included in either order without type, function, or macro collisions.
 | [ecs.md](ecs.md) | `mu/mu_ecs.h`: entity manager, pools, transforms, prefabs, resource registry |
 | [concurrency.md](concurrency.md) | `mu/mu_thread_system.h`, `mu/mu_task_scheduler.h` |
 | [roguelike.md](roguelike.md) | `mu/mu_roguelike.h`: RNG, grids, generation, FOV, pathfinding, tick scheduler |
+| [ai.md](ai.md) | `mu/ai/*`: utility, behavior trees, HTN, GOAP, MCTS, RHEA, steering, senses, replay, WFC |
 
 ## Design rules (apply to everything)
 
@@ -107,8 +101,9 @@ be included in either order without type, function, or macro collisions.
   beyond the OS itself (pthreads or Win32 for threading). Opt-in `mu/mu_audio.h`
   is the explicit exception: it requires the upstream `miniaudio.h`; it is not
   pulled into `mu.h`, so users of the core do not acquire that dependency.
-- **Customization via macros, not vtables.** Override `mu_malloc` / `mu_free`,
-  `MU_TS_MALLOC`, `MUC_MALLOC`, etc. before including to redirect allocation.
+- **Customization via macros, not vtables.** Override `MU_MALLOC` /
+  `MU_CALLOC` / `MU_REALLOC` / `MU_FREE` (or legacy lowercase `mu_malloc` /
+  `mu_free` when via `mu.h`) before including to redirect allocation.
 - **`MU_API` / `MU_STATIC` linkage model.** Define `MU_STATIC` to make all
   `mu_*` symbols `static` (single-TU stashing), or `MU_DLL_EXPORT` /
   `MU_DLL_IMPORT` on Windows for shared libraries.
@@ -122,10 +117,10 @@ be included in either order without type, function, or macro collisions.
 
 ```sh
 # core C tests (mu.c includes every mu/*.c implementation)
-cc -std=c99 -O2 -I. -D_POSIX_C_SOURCE=199309L test.c mu.c -o test
+cc -std=c99 -O2 -I. -Imu -D_POSIX_C_SOURCE=200809L test.c mu.c -lm -lpthread -o test
 
 # full C++ test suite (bitsets + spans + all containers + scheduler)
-c++ -std=c++17 -O2 -I. -D_POSIX_C_SOURCE=199309L -pthread test.cpp mu.c -o test_cpp
+c++ -std=c++17 -O2 -I. -Imu -D_POSIX_C_SOURCE=200809L -pthread test.cpp mu.c -lm -o test_cpp
 ./test_cpp     # Summary: N/N checks passed
 ```
 

@@ -34,7 +34,7 @@ uint32_t mu_profile_count(void);
 const MuProfileEntry *mu_profile_get(uint32_t index);
 void mu_profile_reset(void);
 
-// Usage: MU_SCOPE_TIMER("Camera update") { ... }
+// Usage: MU_TIMER("Camera update") { ... }
 // The for-loop's final expression records the elapsed time.
 #define MU_TIMER(name) \
     for (MuProfileScope _mu_scope = mu_profile_begin(__func__, name); \
