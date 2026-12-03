@@ -17,7 +17,7 @@
 │ Sparse ID sets      │ mu_sparse_bitset                      │
 │ Dependency graph    │ mu_dag                                │
 │ Range -> pointer    │ mu_range_remap                        │
-│ key -> one value    │ mu_hash32_static / hash_t             │
+│ key -> one value    │ mu_ht_* / mu_swiss_map / mu_dense_map │
 │ static keys, O(1)   │ mu_phf                                │
 │ key -> many values  │ mu_multi_index                        │
 │ packed booleans     │ mu_bitset                             │

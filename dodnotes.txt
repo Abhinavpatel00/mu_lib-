@@ -1697,7 +1697,7 @@ PART 15 — C RECIPES MAPPED TO mylib
     dense active ids, range  -> mu_sparse_set.h
     fast point lookup map    -> mu_swiss_map.h (mu_swiss_map: SIMD H2 group)
     fast iteration + lookup  -> mu_swiss_map.h (mu_dense_map: contiguous SoA!)
-    pod open-addressed map   -> mu_hash_table.h (mu_hash32 / mu_hash64)
+    generic SwissTable/set   -> mu_hash_table.h (mu_ht_* / MU_HT_DEFINE_MAP/SET)
     static sorted search     -> mu_eytzinger.h (mu_eytzinger_u32 / mu_stree16_i32)
     static set membership    -> mu_xor_filter.h (mu_xor8_filter / mu_bfuse8_filter)
     dynamic existence filter -> mu_bloom.h (mu_bloom_simd256 split-block AVX2)

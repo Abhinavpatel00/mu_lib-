@@ -47,6 +47,95 @@ static void deferred_count_free(void* ptr, void* user)
     ++*(int*)user;
 }
 
+typedef struct TestHtAllocState
+{
+    size_t allocs;
+    size_t frees;
+    size_t live_bytes;
+    size_t peak_bytes;
+} TestHtAllocState;
+
+static void* test_ht_alloc_fn(size_t size, void* ctx)
+{
+    TestHtAllocState* st = (TestHtAllocState*)ctx;
+    ++st->allocs;
+    st->live_bytes += size;
+    if (st->live_bytes > st->peak_bytes)
+        st->peak_bytes = st->live_bytes;
+    return malloc(size);
+}
+
+static void test_ht_free_fn(void* ptr, size_t size, void* ctx)
+{
+    TestHtAllocState* st = (TestHtAllocState*)ctx;
+    ++st->frees;
+    st->live_bytes -= size;
+    free(ptr);
+}
+
+static uint64_t test_imap_hash(int k, uint64_t seed)
+{
+    return mu_hash_u64((uint64_t)(uint32_t)k, seed);
+}
+
+static bool test_imap_eq(int a, int b)
+{
+    return a == b;
+}
+
+MU_HT_DEFINE_MAP(test_imap, int, double, test_imap_hash, test_imap_eq)
+
+static int g_test_ht_key_drops = 0;
+static int g_test_ht_val_drops = 0;
+
+static void test_drop_key(char* k)
+{
+    ++g_test_ht_key_drops;
+    free(k);
+}
+
+static void test_drop_val(char* v)
+{
+    ++g_test_ht_val_drops;
+    free(v);
+}
+
+static uint64_t test_cstr_hash(char* k, uint64_t seed)
+{
+    return mu_hash_str(k, seed);
+}
+
+static bool test_cstr_eq(char* a, char* b)
+{
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+MU_HT_DEFINE_MAP_EX(test_owned_map, char*, char*, test_cstr_hash, test_cstr_eq, test_drop_key, test_drop_val)
+MU_HT_DEFINE_SET_EX(test_owned_set, char*, test_cstr_hash, test_cstr_eq, test_drop_key)
+
+static uint64_t test_const_hash_1(uint64_t k, uint64_t seed)
+{
+    (void)k;
+    (void)seed;
+    return 1ull; /* forces all keys to probe starting at slot 1, leaving slot 0 empty initially */
+}
+
+static bool test_u64_eq_fn(uint64_t a, uint64_t b)
+{
+    return a == b;
+}
+
+MU_HT_DEFINE_MAP(test_const_hash_map, uint64_t, uint64_t, test_const_hash_1, test_u64_eq_fn)
+
+static char* test_ht_strdup(const char* s)
+{
+    size_t n = strlen(s) + 1u;
+    char* p = (char*)malloc(n);
+    if (p)
+        memcpy(p, s, n);
+    return p;
+}
+
 typedef struct TestRbItem
 {
     mu_rb_node node;
@@ -1774,16 +1863,56 @@ int main(void)
         mu_sparse_set_destroy(&s);
     }
 
-    /* hash table (owned) */
+    /* hash table (SwissTable generic + built-in maps & sets) */
     {
-        mu_hash32_t h;
-        mu_hash32_init(&h, 64);
-        mu_hash32_set(&h, 1234u, 42u);
-        uint32_t out = 0;
-        CHECK(mu_hash32_get(&h, 1234u, &out));
-        CHECK(out == 42u);
-        CHECK(!mu_hash32_get(&h, 999u, &out));
-        mu_hash32_destroy(&h);
+        mu_ht_u64_u32_t h;
+        mu_ht_u64_u32_init(&h);
+        CHECK(mu_ht_u64_u32_cap(&h) == 0u);
+        CHECK(mu_ht_u64_u32_memory_bytes(&h) == 0u); /* zero heap allocation on init */
+        CHECK(mu_ht_u64_u32_put(&h, 1234u, 42u));
+        CHECK(!mu_ht_u64_u32_put(&h, 1234u, 84u)); /* overwrite returns false */
+        uint32_t* out = mu_ht_u64_u32_get(&h, 1234u);
+        CHECK(out != NULL && *out == 84u);
+        CHECK(mu_ht_u64_u32_get_or(&h, 999u, 777u) == 777u);
+        CHECK(mu_ht_u64_u32_contains(&h, 1234u));
+        CHECK(!mu_ht_u64_u32_contains(&h, 999u));
+        CHECK(mu_ht_u64_u32_del(&h, 1234u));
+        CHECK(!mu_ht_u64_u32_del(&h, 1234u));
+        CHECK(mu_ht_u64_u32_len(&h) == 0u);
+        mu_ht_u64_u32_destroy(&h);
+
+        /* Zero-initialized table works directly without calling init */
+        mu_ht_u64_t zero_map = {0};
+        CHECK(mu_ht_u64_put(&zero_map, 0ull, 100ull));
+        CHECK(mu_ht_u64_put(&zero_map, UINT64_MAX, 200ull));
+        CHECK(mu_ht_u64_get_or(&zero_map, 0ull, 0ull) == 100ull);
+        CHECK(mu_ht_u64_get_or(&zero_map, UINT64_MAX, 0ull) == 200ull);
+        mu_ht_u64_destroy(&zero_map);
+
+        /* Built-in string map & set (content equality, not pointer equality) */
+        mu_ht_str_t smap;
+        mu_ht_str_init(&smap);
+        char kbuf1[16] = "alpha";
+        char kbuf2[16] = "alpha";
+        CHECK(mu_ht_str_put(&smap, kbuf1, (void*)(uintptr_t)123));
+        CHECK(mu_ht_str_get_or(&smap, kbuf2, NULL) == (void*)(uintptr_t)123);
+        mu_ht_str_entry_t ent = mu_ht_str_entry(&smap, "beta");
+        CHECK(ent.inserted && ent.val != NULL && *ent.val == NULL);
+        *ent.val = (void*)(uintptr_t)456;
+        mu_ht_str_entry_t ent2 = mu_ht_str_entry(&smap, "beta");
+        CHECK(!ent2.inserted && ent2.val != NULL && *ent2.val == (void*)(uintptr_t)456);
+        mu_ht_str_destroy(&smap);
+
+        mu_ht_str_set_t sset;
+        mu_ht_str_set_init(&sset);
+        CHECK(mu_ht_str_set_put(&sset, "one"));
+        CHECK(!mu_ht_str_set_put(&sset, "one"));
+        CHECK(mu_ht_str_set_put(&sset, "two"));
+        CHECK(mu_ht_str_set_contains(&sset, "one"));
+        CHECK(mu_ht_str_set_del(&sset, "one"));
+        CHECK(!mu_ht_str_set_contains(&sset, "one"));
+        CHECK(mu_ht_str_set_len(&sset) == 1u);
+        mu_ht_str_set_destroy(&sset);
     }
 
     /* perfect hash */
@@ -2802,20 +2931,129 @@ int main(void)
         mu_bitset_free(b1);
         mu_bitset_free(b2);
 
-        /* 3. mu_hash32_t non-pow2 fastrange + Knuth Algorithm R backward-shift remove: */
-        mu_hash32_t ht;
-        mu_hash32_init(&ht, 97u); /* prime capacity tests non-pow2 fastrange32 */
-        for (uint32_t i = 1; i <= 65u; ++i)
-            mu_hash32_set(&ht, (uint64_t)i * 1000003ull, i * 10u);
-        for (uint32_t i = 1; i <= 65u; i += 2u)
-            mu_hash32_remove(&ht, (uint64_t)i * 1000003ull);
-        for (uint32_t i = 1; i <= 65u; ++i) {
-            uint32_t hv = 0;
-            bool ok = mu_hash32_get(&ht, (uint64_t)i * 1000003ull, &hv);
-            if (i & 1u) CHECK(!ok);
-            else        CHECK(ok && hv == i * 10u);
+        /* 3. SwissTable generic maps/sets, custom allocator, destructors, foreach+del_at, adversarial probing: */
+        {
+            TestHtAllocState astate = {0, 0, 0, 0};
+            mu_ht_alloc custom_alloc = { test_ht_alloc_fn, test_ht_free_fn, &astate };
+            test_imap_t im;
+            test_imap_init_with(&im, UINT64_C(0x123456789ABCDEF0), custom_alloc);
+            CHECK(astate.allocs == 0u);
+            for (int k = 0; k < 300; ++k)
+                CHECK(test_imap_put(&im, k * 7 - 500, (double)k * 0.5));
+            CHECK(astate.allocs > 0u && astate.live_bytes == test_imap_memory_bytes(&im));
+            CHECK(test_imap_len(&im) == 300u);
+
+            /* Delete half during MU_HT_FOREACH using del_at */
+            MU_HT_FOREACH(&im, idx) {
+                if ((im.keys[idx] & 1) != 0)
+                    test_imap_del_at(&im, idx);
+            }
+            size_t rem_cnt = 0u;
+            for (int k = 0; k < 300; ++k) {
+                int key = k * 7 - 500;
+                double* vp = test_imap_get(&im, key);
+                if ((key & 1) != 0) {
+                    CHECK(vp == NULL);
+                } else {
+                    CHECK(vp != NULL && *vp == (double)k * 0.5);
+                    ++rem_cnt;
+                }
+            }
+            CHECK(test_imap_len(&im) == rem_cnt);
+
+            /* Clone & shrink & reserve */
+            test_imap_t im_clone;
+            CHECK(test_imap_clone(&im_clone, &im));
+            CHECK(test_imap_len(&im_clone) == rem_cnt);
+            CHECK(test_imap_shrink(&im));
+            CHECK(test_imap_reserve(&im, 500u));
+            CHECK(test_imap_cap(&im) >= 500u);
+            for (int k = 0; k < 300; ++k) {
+                int key = k * 7 - 500;
+                if ((key & 1) == 0) {
+                    double* vp = test_imap_get(&im_clone, key);
+                    CHECK(vp != NULL && *vp == (double)k * 0.5);
+                }
+            }
+            test_imap_destroy(&im_clone);
+            test_imap_destroy(&im);
+            CHECK(astate.live_bytes == 0u && astate.allocs == astate.frees);
+
+            /* Destructor hooks (MU_HT_DEFINE_MAP_EX / MU_HT_DEFINE_SET_EX) */
+            g_test_ht_key_drops = 0;
+            g_test_ht_val_drops = 0;
+            test_owned_map_t om;
+            test_owned_map_init(&om);
+            CHECK(test_owned_map_put(&om, test_ht_strdup("k1"), test_ht_strdup("v1")));
+            CHECK(test_owned_map_put(&om, test_ht_strdup("k2"), test_ht_strdup("v2")));
+            CHECK(!test_owned_map_put(&om, test_ht_strdup("k1"), test_ht_strdup("v1_new")));
+            CHECK(g_test_ht_key_drops == 1 && g_test_ht_val_drops == 1);
+            CHECK(strcmp(*test_owned_map_get(&om, "k1"), "v1_new") == 0);
+            CHECK(test_owned_map_del(&om, "k2"));
+            CHECK(g_test_ht_key_drops == 2 && g_test_ht_val_drops == 2);
+            test_owned_map_clear(&om);
+            CHECK(g_test_ht_key_drops == 3 && g_test_ht_val_drops == 3);
+            CHECK(test_owned_map_put(&om, test_ht_strdup("k3"), test_ht_strdup("v3")));
+            test_owned_map_destroy(&om);
+            CHECK(g_test_ht_key_drops == 4 && g_test_ht_val_drops == 4);
+
+            g_test_ht_key_drops = 0;
+            test_owned_set_t os;
+            test_owned_set_init(&os);
+            CHECK(test_owned_set_put(&os, test_ht_strdup("a")));
+            CHECK(test_owned_set_put(&os, test_ht_strdup("b")));
+            CHECK(test_owned_set_put(&os, test_ht_strdup("c")));
+            CHECK(test_owned_set_del(&os, "a"));
+            CHECK(g_test_ht_key_drops == 1);
+            test_owned_set_clear(&os);
+            CHECK(g_test_ht_key_drops == 3 && test_owned_set_len(&os) == 0u);
+            CHECK(test_owned_set_put(&os, test_ht_strdup("d")));
+            test_owned_set_destroy(&os);
+            CHECK(g_test_ht_key_drops == 4);
+
+            /* Adversarial constant-hash test: fills slots starting at 1 leaving slot 0 EMPTY! */
+            test_const_hash_map_t chm;
+            test_const_hash_map_init(&chm);
+            for (uint64_t i = 0; i < 64ull; ++i) {
+                CHECK(test_const_hash_map_put(&chm, i + 100ull, i * 3ull));
+                /* Lookup missing key at exact same colliding bucket (must terminate cleanly!) */
+                CHECK(test_const_hash_map_get(&chm, 999999ull) == NULL);
+            }
+            for (uint64_t i = 0; i < 64ull; i += 2ull)
+                CHECK(test_const_hash_map_del(&chm, i + 100ull));
+            CHECK(test_const_hash_map_get(&chm, 888888ull) == NULL);
+            for (uint64_t i = 0; i < 64ull; ++i) {
+                uint64_t* vp = test_const_hash_map_get(&chm, i + 100ull);
+                if ((i & 1ull) == 0ull) CHECK(vp == NULL);
+                else                     CHECK(vp != NULL && *vp == i * 3ull);
+            }
+            /* Tombstone-heavy reserve + reinsert stress */
+            mu_ht_u64_set_t u64s;
+            mu_ht_u64_set_init(&u64s);
+            for (uint64_t round = 0; round < 5ull; ++round) {
+                for (uint64_t k = 0; k < 200ull; ++k)
+                    mu_ht_u64_set_put(&u64s, round * 1000ull + k);
+                for (uint64_t k = 0; k < 180ull; ++k)
+                    CHECK(mu_ht_u64_set_del(&u64s, round * 1000ull + k));
+            }
+            CHECK(mu_ht_u64_set_len(&u64s) == 100u);
+            CHECK(mu_ht_u64_set_reserve(&u64s, 150u));
+            mu_ht_u64_set_t u64s_clone;
+            CHECK(mu_ht_u64_set_clone(&u64s_clone, &u64s));
+            CHECK(mu_ht_u64_set_len(&u64s_clone) == 100u);
+            MU_HT_FOREACH(&u64s_clone, sidx) {
+                if ((u64s_clone.keys[sidx] & 1ull) != 0ull)
+                    mu_ht_u64_set_del_at(&u64s_clone, sidx);
+            }
+            CHECK(mu_ht_u64_set_len(&u64s_clone) == 50u);
+            CHECK(mu_ht_u64_set_shrink(&u64s_clone));
+            CHECK(mu_ht_u64_set_len(&u64s_clone) == 50u);
+            CHECK(mu_hash_bytes("abc", 3u, 1ull) != mu_hash_bytes("abd", 3u, 1ull));
+            CHECK(mu_hash_bytes(NULL, 0u, 1ull) == mu_hash_bytes(NULL, 0u, 1ull));
+            mu_ht_u64_set_destroy(&u64s_clone);
+            mu_ht_u64_set_destroy(&u64s);
+            test_const_hash_map_destroy(&chm);
         }
-        mu_hash32_destroy(&ht);
 
         /* 4. mu_bloom_simd256 (256-bit split-block SIMD Bloom filter): */
         mu_bloom_simd256 bf256;
@@ -2866,7 +3104,7 @@ int main(void)
     printf("=== new high-perf ds: swiss_map, dense_map, eytzinger, stree16, xor8, 4-heap, timer_wheel, fast_codec ===\n");
     /* ------------------------------------------------------------------ */
     {
-        /* 1. mu_swiss_map (supports 0 and UINT64_MAX keys + SIMD H2 probing): */
+        /* 1. mu_swiss_map (supports 0 and UINT64_MAX keys + SIMD H2 probing + static mode): */
         mu_swiss_map sm;
         CHECK(mu_swiss_map_init(&sm, 32u));
         CHECK(mu_swiss_map_set(&sm, 0ull, 111ull));
@@ -2883,7 +3121,22 @@ int main(void)
             if (k % 3ull == 1ull) CHECK(!ok);
             else                  CHECK(ok && sv == k + 7ull);
         }
+        mu_swiss_map_clear(&sm);
+        CHECK(sm.count == 0u && !mu_swiss_map_get(&sm, 0ull, &sv));
         mu_swiss_map_destroy(&sm);
+
+        /* Static buffer mu_swiss_map enforces 7/8 capacity without overflowing */
+        uint8_t  s_ctrl[32 + 16];
+        uint64_t s_keys[32];
+        uint64_t s_vals[32];
+        mu_swiss_map sm_static;
+        CHECK(mu_swiss_map_init_static(&sm_static, s_ctrl, s_keys, s_vals, 32u));
+        for (uint64_t k = 0; k < 28ull; ++k)
+            CHECK(mu_swiss_map_set(&sm_static, k + 1ull, k * 2ull));
+        CHECK(!mu_swiss_map_set(&sm_static, 9999ull, 1ull)); /* 28/32 = 87.5% max load */
+        CHECK(mu_swiss_map_set(&sm_static, 5ull, 777ull));    /* update existing still succeeds */
+        CHECK(mu_swiss_map_get(&sm_static, 5ull, &sv) && sv == 777ull);
+        mu_swiss_map_destroy(&sm_static);
 
         /* 2. mu_dense_map (SoA contiguous keys/values + O(1) swap-erase): */
         mu_dense_map dm;

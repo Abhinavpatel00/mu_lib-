@@ -77,6 +77,19 @@ static void test_noise_field2(mu_noise_vec2 out, float x, float y, uint32_t seed
     mu_noise_curl2(out, mu_noise_perlin2, x, y, seed, 1.0e-3f);
 }
 
+static uint64_t cpp_imap_hash(int k, uint64_t seed)
+{
+    return mu_hash_u64((uint64_t)(uint32_t)k, seed);
+}
+
+static bool cpp_imap_eq(int a, int b)
+{
+    return a == b;
+}
+
+MU_HT_DEFINE_MAP(cpp_imap, int, double, cpp_imap_hash, cpp_imap_eq)
+MU_HT_DEFINE_SET(cpp_iset, int, cpp_imap_hash, cpp_imap_eq)
+
 /* ------------------------------------------------------------------------- */
 /* Scheduler reentrancy: waits from inside a worker must assist, not block.  */
 /* ------------------------------------------------------------------------- */
@@ -799,6 +812,60 @@ int main()
 
         mu_spatial_array_destroy(&a);
         check(a.data == nullptr && a.width == 0, "spatial array destroy");
+    }
+
+    // ---------------- hash table (SwissTable generic + built-ins + swiss_map) ----------------
+    {
+        mu_ht_u64_t m;
+        mu_ht_u64_init(&m);
+        check(mu_ht_u64_cap(&m) == 0 && mu_ht_u64_memory_bytes(&m) == 0, "ht init zero alloc");
+        check(mu_ht_u64_put(&m, 0ull, 10ull), "ht put key 0");
+        check(mu_ht_u64_put(&m, UINT64_MAX, 20ull), "ht put key UINT64_MAX");
+        check(!mu_ht_u64_put(&m, 0ull, 30ull), "ht overwrite returns false");
+        uint64_t* vp = mu_ht_u64_get(&m, 0ull);
+        check(vp != nullptr && *vp == 30ull, "ht get updated value");
+        check(mu_ht_u64_del(&m, UINT64_MAX), "ht del UINT64_MAX");
+        check(!mu_ht_u64_contains(&m, UINT64_MAX), "ht removed key absent");
+        mu_ht_u64_destroy(&m);
+
+        mu_ht_str_t smap;
+        mu_ht_str_init(&smap);
+        check(mu_ht_str_put(&smap, "hello", (void*)(uintptr_t)42), "ht_str put");
+        mu_ht_str_entry_t e = mu_ht_str_entry(&smap, "world");
+        check(e.inserted && e.val != nullptr, "ht_str entry insert");
+        *e.val = (void*)(uintptr_t)99;
+        check(mu_ht_str_get_or(&smap, "world", nullptr) == (void*)(uintptr_t)99, "ht_str entry value");
+        mu_ht_str_destroy(&smap);
+
+        cpp_imap_t im;
+        cpp_imap_init(&im);
+        for(int k = 0; k < 200; ++k)
+            check(cpp_imap_put(&im, k, k * 1.5), "cpp_imap put");
+        MU_HT_FOREACH(&im, idx)
+        {
+            if((im.keys[idx] & 1) != 0)
+                cpp_imap_del_at(&im, idx);
+        }
+        check(cpp_imap_len(&im) == 100, "cpp_imap foreach del_at count");
+        cpp_imap_t im_copy;
+        check(cpp_imap_clone(&im_copy, &im), "cpp_imap clone");
+        check(cpp_imap_len(&im_copy) == 100 && *cpp_imap_get(&im_copy, 42) == 42 * 1.5, "cpp_imap clone contents");
+        cpp_imap_destroy(&im_copy);
+        cpp_imap_destroy(&im);
+
+        cpp_iset_t is;
+        cpp_iset_init(&is);
+        check(cpp_iset_put(&is, 7) && !cpp_iset_put(&is, 7), "cpp_iset put/dup");
+        check(cpp_iset_contains(&is, 7) && cpp_iset_del(&is, 7) && !cpp_iset_contains(&is, 7), "cpp_iset del");
+        cpp_iset_destroy(&is);
+
+        mu_swiss_map sw;
+        check(mu_swiss_map_init(&sw, 32), "swiss_map init");
+        check(mu_swiss_map_set(&sw, 42ull, 9001ull), "swiss_map set");
+        uint64_t out = 0;
+        check(mu_swiss_map_get(&sw, 42ull, &out) && out == 9001ull, "swiss_map get");
+        check(mu_swiss_map_remove(&sw, 42ull) && !mu_swiss_map_get(&sw, 42ull, &out), "swiss_map remove");
+        mu_swiss_map_destroy(&sw);
     }
 
     // ---------------- scheduler: waits from inside a task ----------------

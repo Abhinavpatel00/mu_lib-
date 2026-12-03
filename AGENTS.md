@@ -2003,7 +2003,7 @@ Subsystems are separate single headers:
 | Non-owning typed slice (`<= 16B` ABI) | `mu_span.h` | LLVM `ArrayRef`: `{ ptr, count }` in 2 registers, zero copy |
 | Stable handles + holes + generations | `mu_bulk_storage.h` / `mu_id_pool.h` / `mu_id_alloc.h` | Dense/slot pool + generation counter (zero ABA dangling ptrs) |
 | Sparse active IDs in `[0, MAX)` | `mu_sparse_set.h` / `mu_sparse_array.h` | O(1) membership + packed dense iteration (`121.72×` at 1%) |
-| Fast flat open-addressed hash table | `mu_swiss_map.h` / `mu_hash_table.h` / `mu_min_containers.h` | `mu_swiss_map` 16-way SIMD H2 ctrl (`6.44×`); `mu_dense_map` SoA iter (`178.2×`) |
+| Fast flat open-addressed hash table | `mu_hash_table.h` / `mu_swiss_map.h` / `mu_min_containers.h` | Generic `mu_ht_*` & `mu_swiss_map` 16-way SIMD H2 ctrl (`6.67×–7.13×`); `mu_dense_map` SoA iter (`178.2×`) |
 | Zero-collision static key lookup | `mu_perfect_hash.h` | Deterministic O(1) minimal perfect hash for static keys |
 | Static sorted search (> L2/L3 cache) | `mu_eytzinger.h` / `mu_sorted_map.h` / `mu_range_remap.h` | BFS `mu_eytzinger_u32/u64` (`2.52×`) & 16-ary AVX2 `mu_stree16_i32` (`4.99×`) |
 | `key -> many values` | `mu_multi_index.h` | Flat pool-backed posting lists without per-node `malloc` |
@@ -2065,10 +2065,11 @@ MyItem  *it = (MyItem *)mu_bulk_storage_ptr(&st, id);
 mu_weak_handle h = mu_bulk_storage_make_handle(&st, id);
 MyItem *live = (MyItem *)mu_bulk_storage_resolve_handle(&st, h);  /* NULL if stale */
 
-/* ---- hashes: fixed-capacity, no hidden growth ----------------------- */
-mu_hash32_t h; mu_hash32_init(&h, 1024);
-uint32_t out; mu_hash32_get(&h, key, &out);      /* true/false, no magic 0 */
-mu_hash32_set(&h, key, value);  mu_hash32_remove(&h, key);
+/* ---- hashes: SwissTable generic/built-in maps & sets -------------- */
+mu_ht_u64_u32_t h; mu_ht_u64_u32_init(&h);
+mu_ht_u64_u32_put(&h, key, value);
+uint32_t *out = mu_ht_u64_u32_get(&h, key);
+mu_ht_u64_u32_del(&h, key);  mu_ht_u64_u32_destroy(&h);
 
 /* ---- id pool: single ids or contiguous ranges ----------------------- */
 mu_id_pool_init(&pool, 4096);
