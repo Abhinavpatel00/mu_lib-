@@ -200,14 +200,14 @@ typedef struct mu_ht_alloc
 MU_INLINE void *mu_ht__default_alloc(size_t size, void *ctx)
 {
     MU_UNUSED(ctx);
-    return MU_MALLOC(size);
+    return MU_CACHE_ALIGNED_MALLOC(size);
 }
 
 MU_INLINE void mu_ht__default_free(void *ptr, size_t size, void *ctx)
 {
     MU_UNUSED(size);
     MU_UNUSED(ctx);
-    MU_FREE(ptr);
+    MU_CACHE_ALIGNED_FREE(ptr);
 }
 
 MU_INLINE mu_ht_alloc mu_ht_default_allocator(void)
@@ -470,7 +470,7 @@ MU_INLINE void PREFIX##_destroy(PREFIX##_t *t)                                  
             if (t->alloc.free)                                                      \
                 t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL, NULL), t->alloc.ctx); \
         } else {                                                                    \
-            MU_FREE(t->ctrl);                                                       \
+            MU_CACHE_ALIGNED_FREE(t->ctrl);                                         \
         }                                                                           \
     }                                                                               \
     t->ctrl        = NULL;                                                          \
@@ -537,7 +537,7 @@ MU_INLINE bool PREFIX##__rehash(PREFIX##_t *t, size_t new_cap)                  
             if (t->alloc.free)                                                      \
                 t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL, NULL), t->alloc.ctx); \
         } else {                                                                    \
-            MU_FREE(t->ctrl);                                                       \
+            MU_CACHE_ALIGNED_FREE(t->ctrl);                                         \
         }                                                                           \
     }                                                                               \
     t->ctrl        = new_ctrl;                                                      \
@@ -588,6 +588,7 @@ MU_INLINE size_t PREFIX##__find_index(const PREFIX##_t *t, KEY_T key, uint64_t h
     size_t  step = 0;                                                               \
     for (;;) {                                                                      \
         mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        MU_PREFETCH_READ(&t->keys[pos], 3);                                         \
         mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
         while (m) {                                                                 \
             size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
@@ -632,6 +633,7 @@ MU_INLINE PREFIX##_entry_t PREFIX##_entry(PREFIX##_t *t, KEY_T key)             
     size_t   first_deleted = (size_t)-1;                                            \
     for (;;) {                                                                      \
         mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        MU_PREFETCH_READ(&t->keys[pos], 3);                                         \
         mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
         while (m) {                                                                 \
             size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
@@ -793,7 +795,7 @@ MU_INLINE void PREFIX##_destroy(PREFIX##_t *t)                                  
             if (t->alloc.free)                                                      \
                 t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL), t->alloc.ctx); \
         } else {                                                                    \
-            MU_FREE(t->ctrl);                                                       \
+            MU_CACHE_ALIGNED_FREE(t->ctrl);                                         \
         }                                                                           \
     }                                                                               \
     t->ctrl        = NULL;                                                          \
@@ -854,7 +856,7 @@ MU_INLINE bool PREFIX##__rehash(PREFIX##_t *t, size_t new_cap)                  
             if (t->alloc.free)                                                      \
                 t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL), t->alloc.ctx); \
         } else {                                                                    \
-            MU_FREE(t->ctrl);                                                       \
+            MU_CACHE_ALIGNED_FREE(t->ctrl);                                         \
         }                                                                           \
     }                                                                               \
     t->ctrl        = new_ctrl;                                                      \
@@ -904,6 +906,7 @@ MU_INLINE size_t PREFIX##__find_index(const PREFIX##_t *t, KEY_T key, uint64_t h
     size_t  step = 0;                                                               \
     for (;;) {                                                                      \
         mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        MU_PREFETCH_READ(&t->keys[pos], 3);                                         \
         mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
         while (m) {                                                                 \
             size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
@@ -935,6 +938,7 @@ MU_INLINE bool PREFIX##_put(PREFIX##_t *t, KEY_T key)                           
     size_t   first_deleted = (size_t)-1;                                            \
     for (;;) {                                                                      \
         mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        MU_PREFETCH_READ(&t->keys[pos], 3);                                         \
         mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
         while (m) {                                                                 \
             size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \

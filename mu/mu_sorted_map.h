@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mu_common.h"
+#include "mu_sort.h"
 
 /* ---------------------------------------------------------------------------
  * mu_sorted_map — flat, sorted (key, value) table with binary search.
@@ -17,7 +18,7 @@
  *
  * CONTRACT: keys are unique. Not thread safe.
  *   - put() inserts in order: O(n) memmove, fine for small/medium tables.
- *   - mu_sorted_map_sort() bulk-builds from unsorted input: O(n log n).
+ *   - mu_sorted_map_sort() bulk-builds from unsorted input: O(n) LSD radix sort.
  *   - sorted ascending => traversal is already cache- and branch-predictor
  *     friendly (good for prefix-range scans).
  * --------------------------------------------------------------------------- */
@@ -32,23 +33,25 @@ typedef struct mu_sorted_map
     uint32_t  owned;     /* 1 = heap buffers we may free                     */
 } mu_sorted_map;
 
-/* Internal: lower_bound. Sets *out to the first index with keys[i] >= key. */
+/* Internal: lower_bound (branchless CMOV). Sets *out to the first index with keys[i] >= key. */
 MU_INLINE bool mu_sorted_map__find_index(const mu_sorted_map* m, uint64_t key, uint32_t* out)
 {
-    uint32_t lo = 0;
-    uint32_t hi = m->count;
+    const uint64_t* keys = m->keys;
+    uint32_t n  = m->count;
+    uint32_t lo = 0u;
 
-    while (lo < hi)
+    while (n > 1u)
     {
-        uint32_t mid = lo + ((hi - lo) >> 1);
-        if (m->keys[mid] < key)
-            lo = mid + 1u;
-        else
-            hi = mid;
+        uint32_t half = n >> 1;
+        uint32_t mid  = lo + half;
+        lo = (keys[mid] < key) ? mid : lo;
+        n -= half;
     }
+    if (n == 1u && keys[lo] < key)
+        ++lo;
 
     *out = lo;
-    return (lo < m->count) && (m->keys[lo] == key);
+    return (lo < m->count) && (keys[lo] == key);
 }
 
 MU_INLINE bool mu_sorted_map_init(mu_sorted_map* m, uint32_t elem_size, uint32_t capacity)
@@ -61,18 +64,34 @@ MU_INLINE bool mu_sorted_map_init(mu_sorted_map* m, uint32_t elem_size, uint32_t
     m->elem_size = elem_size;
     m->owned     = 1;
 
-    if (capacity == 0 || elem_size == 0)
-        return elem_size != 0;
+    if (elem_size == 0u)
+    {
+        m->capacity = 0;
+        m->owned    = 0;
+        return false;
+    }
+    if (capacity == 0u)
+        return true;
+    size_t cap_sz     = (size_t)capacity;
+    size_t keys_bytes = cap_sz * sizeof(uint64_t);
+    if ((keys_bytes / sizeof(uint64_t) != cap_sz) ||
+        cap_sz > (SIZE_MAX / (size_t)elem_size))
+    {
+        m->capacity = 0;
+        m->owned    = 0;
+        return false;
+    }
 
-    m->keys   = (uint64_t*)MU_MALLOC((size_t)capacity * sizeof(uint64_t));
-    m->values = (uint8_t*)MU_MALLOC((size_t)capacity * elem_size);
+    m->keys   = (uint64_t*)MU_CACHE_ALIGNED_MALLOC(keys_bytes);
+    m->values = (uint8_t*)MU_MALLOC(cap_sz * (size_t)elem_size);
     if (!m->keys || !m->values)
     {
-        MU_FREE(m->keys);
+        MU_CACHE_ALIGNED_FREE(m->keys);
         MU_FREE(m->values);
         m->keys     = NULL;
         m->values   = NULL;
         m->count    = 0;
+        m->capacity = 0;
         m->owned    = 0;
         return false;
     }
@@ -108,7 +127,7 @@ MU_INLINE void mu_sorted_map_destroy(mu_sorted_map* m)
         return;
     if (m->owned)
     {
-        MU_FREE(m->keys);
+        MU_CACHE_ALIGNED_FREE(m->keys);
         MU_FREE(m->values);
     }
     m->keys     = NULL;
@@ -140,14 +159,27 @@ MU_INLINE bool mu_sorted_map_reserve(mu_sorted_map* m, uint32_t needed)
         cap <<= 1;
     }
 
-    uint64_t* k = (uint64_t*)MU_REALLOC(m->keys, (size_t)cap * sizeof(uint64_t));
+    size_t cap_sz  = (size_t)cap;
+    size_t k_bytes = cap_sz * sizeof(uint64_t);
+    if ((k_bytes / sizeof(uint64_t) != cap_sz) ||
+        cap_sz > (SIZE_MAX / (size_t)m->elem_size))
+        return false;
+
+    uint64_t* k = (uint64_t*)MU_CACHE_ALIGNED_MALLOC(k_bytes);
     if (!k)
         return false;
-    m->keys = k;
 
-    uint8_t* v = (uint8_t*)MU_REALLOC(m->values, (size_t)cap * m->elem_size);
+    uint8_t* v = (uint8_t*)MU_REALLOC(m->values, cap_sz * (size_t)m->elem_size);
     if (!v)
-        return false; /* keys already grew; capacity stays put, so still safe */
+    {
+        MU_CACHE_ALIGNED_FREE(k);
+        return false;
+    }
+
+    if (m->count > 0u)
+        MU_MEMCPY(k, m->keys, (size_t)m->count * sizeof(uint64_t));
+    MU_CACHE_ALIGNED_FREE(m->keys);
+    m->keys     = k;
     m->values   = v;
     m->capacity = cap;
     return true;
@@ -263,55 +295,10 @@ MU_INLINE bool mu_sorted_map_empty(const mu_sorted_map* m)
 /* ------------------------------------------------------------------ *
  * Bulk build: sort an unsorted filled buffer into order.
  *
- * Approach: sort a permutation of indices over keys[] (keys are read-only
- * during the sort, so the working set stays hot), then scatter through that
- * permutation into one temp block and copy back.
- *
- * The permutation uses heapsort: iterative (no recursion, so no stack growth
- * regardless of input) and O(n log n) worst case with no adversarial input.
+ * O(n) LSD radix sort via mu_radix_sort_u64_scratch (falling back to
+ * in-place insertion sort for n <= MU_SORT_SMALL) tracks source indices,
+ * then gathers cold values into sorted order and copies back.
  * ------------------------------------------------------------------ */
-
-MU_INLINE void mu_sorted_map__sort_index(uint32_t* idx, uint32_t n, const uint64_t* keys)
-{
-    if (n < 2u)
-        return;
-
-    for (uint32_t start = n / 2u; start-- > 0;)
-    {
-        uint32_t root = start;
-        for (;;)
-        {
-            uint32_t child = (root << 1) + 1u;
-            if (child >= n)
-                break;
-            if (child + 1u < n && keys[idx[child + 1u]] > keys[idx[child]])
-                ++child;
-            if (keys[idx[root]] >= keys[idx[child]])
-                break;
-            MU_SWAP(uint32_t, idx[root], idx[child]);
-            root = child;
-        }
-    }
-
-    for (uint32_t end = n; end-- > 1;)
-    {
-        MU_SWAP(uint32_t, idx[0], idx[end]);
-
-        uint32_t root = 0;
-        for (;;)
-        {
-            uint32_t child = (root << 1) + 1u;
-            if (child >= end)
-                break;
-            if (child + 1u < end && keys[idx[child + 1u]] > keys[idx[child]])
-                ++child;
-            if (keys[idx[root]] >= keys[idx[child]])
-                break;
-            MU_SWAP(uint32_t, idx[root], idx[child]);
-            root = child;
-        }
-    }
-}
 
 /* Sort `count` entries in place. The buffer must already be filled
    (count set, keys/values populated) but is not yet ordered. */
@@ -321,34 +308,53 @@ MU_INLINE bool mu_sorted_map_sort(mu_sorted_map* m)
     if (m->count < 2u)
         return true;
 
-    size_t  n     = m->count;
-    size_t  es    = m->elem_size;
-    size_t  idx_bytes  = n * sizeof(uint32_t);
-    size_t  keys_bytes = n * sizeof(uint64_t);
-    size_t  vals_bytes = n * es;
+    size_t n  = m->count;
+    size_t es = m->elem_size;
+    if (n > (SIZE_MAX / (sizeof(uint64_t) + 2u * sizeof(uint32_t))) ||
+        n > (SIZE_MAX / es))
+        return false;
 
-    uint8_t* block = (uint8_t*)MU_MALLOC(idx_bytes + keys_bytes + vals_bytes);
+    size_t keys_bytes = n * sizeof(uint64_t);
+    size_t idx_bytes  = n * sizeof(uint32_t);
+    size_t vals_bytes = n * es;
+    size_t scratch_prefix = (n > MU_SORT_SMALL)
+                          ? (keys_bytes + idx_bytes * 2u)
+                          : idx_bytes;
+    if (scratch_prefix > SIZE_MAX - vals_bytes)
+        return false;
+
+    uint8_t* block = (uint8_t*)MU_CACHE_ALIGNED_MALLOC(scratch_prefix + vals_bytes);
     if (!block)
         return false;
 
-    uint32_t* idx    = (uint32_t*)block;
-    uint64_t* tmp_k  = (uint64_t*)(block + idx_bytes);
-    uint8_t*  tmp_v  = block + idx_bytes + keys_bytes;
+    uint32_t* idx   = NULL;
+    uint8_t*  tmp_v = block + scratch_prefix;
 
-    for (size_t i = 0; i < n; ++i)
-        idx[i] = (uint32_t)i;
-
-    mu_sorted_map__sort_index(idx, (uint32_t)n, m->keys);
-
-    for (size_t i = 0; i < n; ++i)
+    if (n > MU_SORT_SMALL)
     {
-        tmp_k[i] = m->keys[idx[i]];
-        MU_MEMCPY(tmp_v + i * es, m->values + (size_t)idx[i] * es, es);
+        uint64_t* tmp_k = (uint64_t*)block;
+        uint32_t* tmp_p;
+        idx   = (uint32_t*)(block + keys_bytes);
+        tmp_p = idx + n;
+
+        for (size_t i = 0; i < n; ++i)
+            idx[i] = (uint32_t)i;
+
+        mu_radix_sort_u64_scratch(m->keys, idx, tmp_k, tmp_p, (uint32_t)n);
+    }
+    else
+    {
+        idx = (uint32_t*)block;
+        for (size_t i = 0; i < n; ++i)
+            idx[i] = (uint32_t)i;
+
+        mu_insertion_sort_u64(m->keys, idx, (uint32_t)n);
     }
 
-    MU_MEMCPY(m->keys, tmp_k, keys_bytes);
-    MU_MEMCPY(m->values, tmp_v, vals_bytes);
+    for (size_t i = 0; i < n; ++i)
+        MU_MEMCPY(tmp_v + i * es, m->values + (size_t)idx[i] * es, es);
 
-    MU_FREE(block);
+    MU_MEMCPY(m->values, tmp_v, vals_bytes);
+    MU_CACHE_ALIGNED_FREE(block);
     return true;
 }

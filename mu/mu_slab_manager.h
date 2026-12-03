@@ -100,6 +100,15 @@ MU_INLINE void mu_slab_manager__link_add_tail(mu_slab_manager_link* head,
     head->prev = link;
 }
 
+MU_INLINE void mu_slab_manager__link_add_head(mu_slab_manager_link* head,
+                                              mu_slab_manager_link* link)
+{
+    link->next = head->next;
+    link->prev = head;
+    head->next->prev = link;
+    head->next = link;
+}
+
 MU_INLINE void mu_slab_manager__link_remove(mu_slab_manager_link* link)
 {
     link->prev->next = link->next;
@@ -250,37 +259,63 @@ MU_INLINE mu_slab_manager_entry* mu_slab_manager_alloc_reclaimed(
 
     mu_spinlock_lock(&mgr->lock);
 
-    if (mu_slab_manager__link_empty(&group->slabs) ||
-        mu_slab_manager__link_empty(
-            &mu_slab_manager__slab(group->slabs.next)->free))
+    for (;;)
     {
-        mu_slab_manager__reclaim_scan_locked(mgr, reclaim_all);
-    }
+        while (!mu_slab_manager__link_empty(&group->slabs))
+        {
+            slab = mu_slab_manager__slab(group->slabs.next);
+            if (!mu_slab_manager__link_empty(&slab->free))
+                break;
+            mu_slab_manager__link_remove(&slab->link);
+        }
 
-    while (!mu_slab_manager__link_empty(&group->slabs))
-    {
-        slab = mu_slab_manager__slab(group->slabs.next);
-        if (!mu_slab_manager__link_empty(&slab->free))
+        if (mu_slab_manager__link_empty(&group->slabs))
+        {
+            mu_slab_manager__reclaim_scan_locked(mgr, reclaim_all);
+
+            while (!mu_slab_manager__link_empty(&group->slabs))
+            {
+                slab = mu_slab_manager__slab(group->slabs.next);
+                if (!mu_slab_manager__link_empty(&slab->free))
+                    break;
+                mu_slab_manager__link_remove(&slab->link);
+            }
+        }
+
+        if (!mu_slab_manager__link_empty(&group->slabs))
+        {
+            slab = mu_slab_manager__slab(group->slabs.next);
+            MU_ASSERT(slab->num_free > 0);
+
+            entry = mu_slab_manager__entry(slab->free.next);
+            mu_slab_manager__link_remove(&entry->link);
+            --slab->num_free;
+            if (slab->num_free == 0u)
+                mu_slab_manager__link_remove(&slab->link);
             break;
-        mu_slab_manager__link_remove(&slab->link);
-    }
+        }
 
-    if (mu_slab_manager__link_empty(&group->slabs))
-    {
         mu_spinlock_unlock(&mgr->lock);
         slab = mgr->slab_alloc(mgr->priv, heap, entry_size, group_index);
         if (!slab)
             return NULL;
         mu_spinlock_lock(&mgr->lock);
-        mu_slab_manager__link_add_tail(&group->slabs, &slab->link);
+
+        if (MU_UNLIKELY(mu_slab_manager__link_empty(&slab->free)))
+        {
+            mu_spinlock_unlock(&mgr->lock);
+            mgr->slab_free(mgr->priv, slab);
+            return NULL;
+        }
+
+        MU_ASSERT(slab->num_free > 0);
+        entry = mu_slab_manager__entry(slab->free.next);
+        mu_slab_manager__link_remove(&entry->link);
+        --slab->num_free;
+        if (slab->num_free > 0u)
+            mu_slab_manager__link_add_head(&group->slabs, &slab->link);
+        break;
     }
-
-    slab = mu_slab_manager__slab(group->slabs.next);
-    MU_ASSERT(slab->num_free > 0);
-
-    entry = mu_slab_manager__entry(slab->free.next);
-    mu_slab_manager__link_remove(&entry->link);
-    --slab->num_free;
 
     mu_spinlock_unlock(&mgr->lock);
     return entry;
@@ -322,17 +357,36 @@ MU_INLINE bool mu_slab_manager_init(mu_slab_manager* mgr,
                                     mu_slab_manager_alloc_fn slab_alloc,
                                     mu_slab_manager_free_fn slab_free)
 {
+    unsigned orders;
+    unsigned variants;
     unsigned num_groups;
     unsigned i;
 
     MU_ASSERT(mgr != NULL);
-    if (!can_reclaim || !slab_alloc || !slab_free || num_heaps == 0)
+    if (!mgr || !can_reclaim || !slab_alloc || !slab_free || num_heaps == 0)
         return false;
     if (min_order > max_order || max_order >= 31u)
         return false;
 
+    orders = max_order - min_order + 1u;
+    variants = 1u + (allow_three_fourths ? 1u : 0u);
+    if (num_heaps > (~0u / variants) ||
+        orders > ((~0u / variants) / num_heaps))
+        return false;
+
+    num_groups = orders * num_heaps * variants;
+    {
+        size_t groups_bytes = (size_t)num_groups * sizeof(*mgr->groups);
+        if (groups_bytes / sizeof(*mgr->groups) != (size_t)num_groups)
+            return false;
+    }
+
+    mgr->groups = (mu_slab_manager_group*)MU_CALLOC(num_groups, sizeof(*mgr->groups));
+    if (!mgr->groups)
+        return false;
+
     mgr->min_order = min_order;
-    mgr->num_orders = max_order - min_order + 1u;
+    mgr->num_orders = orders;
     mgr->num_heaps = num_heaps;
     mgr->allow_three_fourths = allow_three_fourths;
     mgr->priv = priv;
@@ -342,12 +396,6 @@ MU_INLINE bool mu_slab_manager_init(mu_slab_manager* mgr,
 
     mu_spinlock_init(&mgr->lock);
     mu_slab_manager__link_init(&mgr->reclaim);
-
-    num_groups = mgr->num_orders * num_heaps
-               * (1u + (allow_three_fourths ? 1u : 0u));
-    mgr->groups = (mu_slab_manager_group*)MU_CALLOC(num_groups, sizeof(*mgr->groups));
-    if (!mgr->groups)
-        return false;
 
     for (i = 0; i < num_groups; ++i)
         mu_slab_manager__link_init(&mgr->groups[i].slabs);
