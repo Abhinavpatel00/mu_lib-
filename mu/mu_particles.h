@@ -26,8 +26,9 @@ No engine dependency. No hidden allocation after init. All functions MU_INLINE.
 */
 
 #include "mu_common.h"
-#include "mu/mu_pcg.h"
-#include "mu/mu_easing.h"
+#include "mu_pcg.h"
+#include "mu_easing.h"
+#include "mu_sort.h"
 
 MU_BEGIN_EXTERN_C
 
@@ -60,38 +61,50 @@ MU_INLINE void mu_particles_destroy(mu_particles* p);
 
 /* ---------- lifecycle ---------- */
 
+MU_FORCE_INLINE size_t mu_particles__align64(size_t n)
+{
+    return (n + 63u) & ~(size_t)63u;
+}
+
 MU_INLINE bool mu_particles_init(mu_particles* p, uint32_t cap)
 {
     MU_ASSERT(p != NULL);
     MU_ASSERT(cap > 0u);
+    MU_MEMSET(p, 0, sizeof(*p));
+    if(cap == 0u)
+        return false;
 
     size_t n = (size_t)cap;
-
-    p->px = (float*)MU_MALLOC(n * sizeof(float));
-    p->py = (float*)MU_MALLOC(n * sizeof(float));
-    p->pz = (float*)MU_MALLOC(n * sizeof(float));
-    p->vx = (float*)MU_MALLOC(n * sizeof(float));
-    p->vy = (float*)MU_MALLOC(n * sizeof(float));
-    p->vz = (float*)MU_MALLOC(n * sizeof(float));
-    p->life = (float*)MU_MALLOC(n * sizeof(float));
-    p->ttl = (float*)MU_MALLOC(n * sizeof(float));
-    p->size = (float*)MU_MALLOC(n * sizeof(float));
-    p->color = (uint32_t*)MU_MALLOC(n * sizeof(uint32_t));
-    p->rng_state = (uint64_t*)MU_MALLOC(n * sizeof(uint64_t));
-    p->rng_inc = (uint64_t*)MU_MALLOC(n * sizeof(uint64_t));
-
-    bool ok = p->px && p->py && p->pz && p->vx && p->vy && p->vz &&
-              p->life && p->ttl && p->size && p->color &&
-              p->rng_state && p->rng_inc;
-    if(!ok)
-    {
-        mu_particles_destroy(p);
+    if(n > (SIZE_MAX - 63u) / sizeof(uint64_t))
         return false;
-    }
 
-    p->count = 0;
-    p->cap = cap;
-    p->owns = true;
+    size_t fspan = mu_particles__align64(n * sizeof(float));
+    size_t cspan = mu_particles__align64(n * sizeof(uint32_t));
+    size_t uspan = mu_particles__align64(n * sizeof(uint64_t));
+    if(fspan > SIZE_MAX / 12u)
+        return false;
+
+    size_t total = 9u * fspan + cspan + 2u * uspan;
+    uint8_t* slab = (uint8_t*)MU_CACHE_ALIGNED_MALLOC(total);
+    if(!slab)
+        return false;
+
+    p->px        = (float*)(void*)(slab + 0u * fspan);
+    p->py        = (float*)(void*)(slab + 1u * fspan);
+    p->pz        = (float*)(void*)(slab + 2u * fspan);
+    p->vx        = (float*)(void*)(slab + 3u * fspan);
+    p->vy        = (float*)(void*)(slab + 4u * fspan);
+    p->vz        = (float*)(void*)(slab + 5u * fspan);
+    p->life      = (float*)(void*)(slab + 6u * fspan);
+    p->ttl       = (float*)(void*)(slab + 7u * fspan);
+    p->size      = (float*)(void*)(slab + 8u * fspan);
+    p->color     = (uint32_t*)(void*)(slab + 9u * fspan);
+    p->rng_state = (uint64_t*)(void*)(slab + 9u * fspan + cspan);
+    p->rng_inc   = (uint64_t*)(void*)(slab + 9u * fspan + cspan + uspan);
+
+    p->count = 0u;
+    p->cap   = cap;
+    p->owns  = true;
     return true;
 }
 
@@ -125,20 +138,7 @@ MU_INLINE void mu_particles_destroy(mu_particles* p)
     if(p == NULL)
         return;
     if(p->owns)
-    {
-        MU_FREE(p->px);
-        MU_FREE(p->py);
-        MU_FREE(p->pz);
-        MU_FREE(p->vx);
-        MU_FREE(p->vy);
-        MU_FREE(p->vz);
-        MU_FREE(p->life);
-        MU_FREE(p->ttl);
-        MU_FREE(p->size);
-        MU_FREE(p->color);
-        MU_FREE(p->rng_state);
-        MU_FREE(p->rng_inc);
-    }
+        MU_CACHE_ALIGNED_FREE(p->px);
     p->px = p->py = p->pz = NULL;
     p->vx = p->vy = p->vz = NULL;
     p->life = p->ttl = p->size = NULL;
@@ -327,7 +327,7 @@ MU_INLINE float mu_particles_jitter(mu_particles* p, uint32_t i)
     uint32_t v = mu_pcg32_next_u32(&rng);
     p->rng_state[i] = rng.state;
     p->rng_inc[i] = rng.inc;
-    return (float)v / 4294967296.0f;
+    return (float)v * (1.0f / 4294967296.0f);
 }
 
 /* ---------- render-order helpers ---------- */
@@ -343,24 +343,44 @@ MU_INLINE float mu_particles_dist2(const mu_particles* p, uint32_t i,
 }
 
 /* Fill `out_order[count]` with particle indices sorted back-to-front (furthest
- * from `eye` first) using a stable insertion sort. The SoA data is not moved;
- * `out_order` is the render pass's iteration sequence. `out_order` must have
- * room for `mu_particles_count(p)` entries. */
+ * from `eye` first). Uses stable LSD FloatFlip radix sort for n > 32, and
+ * cached insertion sort for small counts or OOM fallback. */
 MU_INLINE void mu_particles_sort_by_depth(const mu_particles* p,
                                           float ex, float ey, float ez,
                                           uint32_t* out_order)
 {
     MU_ASSERT(p != NULL);
     MU_ASSERT(out_order != NULL);
-    for(uint32_t i = 0; i < p->count; ++i)
+    uint32_t n = p->count;
+    for(uint32_t i = 0u; i < n; ++i)
         out_order[i] = i;
-    /* Stable insertion sort by distance (furthest first). Ties keep original
-     * spawn order, so overlapping equal-depth particles render consistently. */
-    for(uint32_t i = 1u; i < p->count; ++i)
+    if(n < 2u)
+        return;
+
+    if(n > 32u)
     {
-        uint32_t key = out_order[i];
-        float key_d = mu_particles_dist2(p, key, ex, ey, ez);
-        int32_t j = (int32_t)i - 1;
+        size_t    ns   = (size_t)n;
+        uint8_t*  buf  = (ns <= SIZE_MAX / (3u * sizeof(uint32_t)))
+                       ? (uint8_t*)MU_MALLOC(ns * 3u * sizeof(uint32_t))
+                       : NULL;
+        if(buf)
+        {
+            float*    keys  = (float*)(void*)buf;
+            uint32_t* tmp_k = (uint32_t*)(void*)(buf + ns * sizeof(uint32_t));
+            uint32_t* tmp_p = (uint32_t*)(void*)(buf + 2u * ns * sizeof(uint32_t));
+            for(uint32_t i = 0u; i < n; ++i)
+                keys[i] = -mu_particles_dist2(p, i, ex, ey, ez);
+            mu_radix_sort_f32_scratch(keys, out_order, tmp_k, tmp_p, n);
+            MU_FREE(buf);
+            return;
+        }
+    }
+
+    for(uint32_t i = 1u; i < n; ++i)
+    {
+        uint32_t key   = out_order[i];
+        float    key_d = mu_particles_dist2(p, key, ex, ey, ez);
+        int32_t  j     = (int32_t)i - 1;
         while(j >= 0 && mu_particles_dist2(p, out_order[(uint32_t)j], ex, ey, ez) < key_d)
         {
             out_order[(uint32_t)(j + 1)] = out_order[(uint32_t)j];

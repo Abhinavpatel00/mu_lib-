@@ -22,21 +22,31 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | Fixed-size churn         | `mu_slab`                    |
 | Delayed destruction      | `mu_deferred_free`           |
 | Ordered intrusive tree   | `mu_rb_tree`                 |
+| Ordered cache-friendly map| `mu_bplus_tree` / `mu/mu_sorted_map.h` |
 | Overlapping intervals    | `mu_rb_tree` interval tree   |
 | Reclaimable size classes | `mu_slab_manager`            |
-| Dense/ranged IDs         | `mu_id_alloc`                |
+| Dense/sparse/ranged IDs  | `mu_id_alloc` (`_sparse`)    |
 | Huge sparse ID sets      | `mu_sparse_bitset`           |
 | Dependency graph         | `mu_dag`                     |
 | Range -> pointer         | `mu_range_remap`             |
-| key -> one value         | `mu_ht_*` / `mu_swiss_map`   |
-| static keys, perfect O(1)| `mu_phf`                     |
-| key -> many values       | `mu_multi_index`             |
-| packed booleans          | `mu_bitset`                  |
-| ranged IDs               | `mu_id_pool`                 |
-| variable children        | `mu_chunked_u32_array`       |
-| packed strings           | `mu_string_arena`            |
-| intrusive lists          | `mu_pool_link` / `mu_index_list` |
-| game audio               | `mu/mu_audio.h` (miniaudio opt-in) |
+| Key -> one value         | `mu_ht_*` / `mu_swiss_map` / `mu_dense_map` |
+| Fast open-addressed set  | `mu_swiss_set` / `mu_ht_*_set` |
+| Static keys, perfect O(1)| `mu_phf`                     |
+| Key -> many values       | `mu_multi_index`             |
+| Packed booleans          | `mu_bitset`                  |
+| Ranged IDs               | `mu_id_pool`                 |
+| Variable children        | `mu_chunked_u32_array`       |
+| Stable addresses across growth | `mu_stable_vec`        |
+| Dense handles + quarantine| `mu_handle_pool`            |
+| Columnar SoA batch analytics| `mu_columnar`             |
+| High-throughput radix sort| `mu_radix_sort_*` (`mu_sort.h`)|
+| Block compression / FOR  | `mu_compress`                |
+| Dynamic moving-AABB BVH  | `mu_dbvh`                    |
+| Packed/interned strings  | `mu_string_arena` / `mu/mu_intern.h` |
+| Intrusive lists          | `mu_pool_link` / `mu_index_list` |
+| Lock-free queues & stream| `mu/mu_spsc_queue.h` / `mu/mu_mpmc_queue.h` |
+| Memory-mapped / parallel scan | `mu/mu_mmap_store.h` / `mu/mu_parallel_scan.h` |
+| Game audio               | `mu/mu_audio.h` (miniaudio opt-in) |
 
 ## Quick reference
 
@@ -74,6 +84,17 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | `mu_hier_bitset` | 3‑level dense hierarchy bitset over huge domains | Fixed 2/3‑level summary bitmaps (`ctz`) for fast iteration over `[0, cap)` |
 | `mu_length_index` | Ordinal <-> byte offset sequence index (text/spans) | Fixed 256‑length blocks + binary segment tree maintaining subtree `{count, sum}` totals |
 | `mu_min_containers` | Minimal standalone dynamic array + fixed hash64 map | Headerless pointer-prefixed stretchy buffer + power-of-two open-addressed `uint64_t` table |
+| `mu_bplus_tree` | Cache-friendly sorted associative map & range scan | 64‑byte aligned internal/leaf nodes (no sibling pointers needed on reads), binary search, sibling leaf chain |
+| `mu_stable_vec` | Pointer-stable chunked array | Fixed‑capacity chunks indexed by doubling directory; element addresses never invalidate on push |
+| `mu_handle_pool` | Dense object storage with generational handle checks | Swap-remove dense payload + slot indirection + FIFO generation quarantine (`mu_handle_t`) |
+| `mu_columnar` | Typed SoA columns for batch analytics & filtering | 64‑byte aligned per-column buffers with batch append, swap-remove, and SIMD sum/filter kernels |
+| `mu_swiss_set` | Fast open-addressed `uint64_t` membership set | SSE2/NEON/SWAR 16‑slot H2 control metadata (64B aligned) at 87.5% max load (static or dynamic) |
+| `mu_sort` / `mu_simd` | Multi-width radix sorting & portable SIMD math | 11/11/10 (`u32`) and 8-pass (`u64`/`f64`) LSD radix sorts + SSE2/AVX2/NEON `f32`/`i32` kernels |
+| `mu_compress` | Fast block compression & integer packing | LZ4-style byte-token block codec and Frame-of-Reference (`mu_for_compress_u32`) bitpacker |
+| `mu_dbvh` | Dynamic moving-AABB BVH with ray/pair queries | Fattened bounds (skip rebuild on micro-moves), SAH/surface-area balancing, sorted near-first ray traversal |
+| `mu_mmap_store` | Opt-in OS-paged binary datasets (`mu/mu_mmap_store.h`) | Read-only, read-write, copy-on-write mappings, `madvise` hints, sync flush, and FNV/checksumed header |
+| `mu_mpmc_queue` / `mu_bip_buffer` | Opt-in lock-free MPMC queue & zero-copy ring (`mu/mu_mpmc_queue.h`) | Sequence-stamped Vyukov bounded MPMC ring + contiguous single-producer/consumer bip-buffer |
+| `mu_parallel_scan` | Opt-in multi-core prefix sum (`mu/mu_parallel_scan.h`) | Thread-pool two-pass inclusive/exclusive scan over `u32`/`u64`/`f32` built on `mu_task_scheduler` |
 
 ## Pick by AI problem
 
@@ -115,6 +136,6 @@ cc -std=c99 -O2 -I. -Imu -D_POSIX_C_SOURCE=200809L test.c mu.c -o test -lm -lpth
 c++ -std=c++17 -O2 -I. -Imu -D_POSIX_C_SOURCE=200809L -pthread test.cpp mu.c -o test_cpp -lm && ./test_cpp
 ```
 
-Per-module gates live in `perf_test/` (e.g. `make -C perf_test ai-test`,
+Per-module gates live in `perf_test/` (e.g. `make -C perf_test dod-test`, `ai-test`,
 `headers-test`, `ds-test`, `wfc-test`). The optional audio gate needs miniaudio:
 `make -C perf_test fetch-miniaudio audio-test`.

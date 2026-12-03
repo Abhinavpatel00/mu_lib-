@@ -108,6 +108,17 @@ test_wfc: test_wfc.c ../mu/ai/mu_wfc.h
 wfc-test: test_wfc
 	./test_wfc
 
+test_dod_phase3_5: test_dod_phase3_5.c ../mu.h ../mu.c ../mu/mu_particles.h ../mu/mu_slab_manager.h \
+                   ../mu/mu_sorted_map.h ../mu/mu_hash_table.h ../mu/mu_sort.h ../mu/mu_simd.h \
+                   ../mu/mu_bplus_tree.h ../mu/mu_stable_vec.h ../mu/mu_handle_pool.h \
+                   ../mu/mu_columnar.h ../mu/mu_mmap_store.h ../mu/mu_parallel_scan.h \
+                   ../mu/mu_mpmc_queue.h ../mu/mu_compress.h ../mu/mu_dbvh.h \
+                   ../mu/mu_perfect_hash.h ../mu/mu_intern.h ../mu/mu_id_alloc.h ../mu/mu_profile.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_dod_phase3_5.c ../mu.c -lm -lpthread
+
+dod-test: test_dod_phase3_5
+	./test_dod_phase3_5
+
 # ---------------------------------------------------------------------------
 # mu/ai: the AI stack gate (utility, steering, senses, director, bandit,
 # micro, goap, elo, replay, mood, playermodel, rhea).
@@ -444,7 +455,7 @@ time-pairs: bench_time
 
 clean:
 	rm -f $(ORIG_TARGETS) $(ST_PROOFS) $(MT_PROOFS) card_asm_dump.s \
-	      test_math bench_math results_math.csv test_fast_math bench_fast_math test_alloc_stats $(DS_TESTS) bench_intrusive bench_normals bench_wfc \
+	      test_math bench_math results_math.csv test_fast_math bench_fast_math test_alloc_stats $(DS_TESTS) bench_intrusive bench_normals bench_wfc test_dod_phase3_5 \
 	      test_shapes test_spline test_morph2d test_ccd test_spatial test_spatial_hash2 test_spatial_hash3 test_sparse_voxel test_geom_extra test_kdtree test_rtree test_loose_octree test_svo test_sdf_volume test_voxel_dag bench_spatial bench_shapes bench_shapes_vs_par test_easing bench_easing bench_easing_vs_par \
 	      test_roguelike bench_roguelike test_noise bench_noise test_allocators \
       bench_allocators bench_allocators_big test_time bench_time \
@@ -561,7 +572,7 @@ offset-ab:
 	./bench_offset_ff --counters
 	./bench_offset_la --counters
 
-.PHONY: all run-proofs run-mt-proofs math-test math-bench ds-test wfc-test wfc-bench bench-intrusive bench-normals \
+.PHONY: all run-proofs run-mt-proofs dod-test math-test math-bench ds-test wfc-test wfc-bench bench-intrusive bench-normals \
         ai-test \
         offset-test offset-test-la offset-bench offset-ab \
         fixed-test fixed-nolibm fixed-determinism fixed-bench \
