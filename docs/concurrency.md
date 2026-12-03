@@ -360,3 +360,15 @@ c++ -std=c++17 -O2 -D_POSIX_C_SOURCE=199309L -pthread test.cpp mu.c -o test_cpp
 The suite is verified clean under AddressSanitizer, UndefinedBehaviorSanitizer
 and ThreadSanitizer; the TSan run is what caught the counter lifetime race
 that the mutex fence above fixes.
+
+---
+
+## Standalone concurrency & scan extensions
+
+- **`mu/mu_mpmc_queue.h`**: Bounded Vyukov lock-free MPMC ring (`mu_mpmc_queue`)
+  with 64B cache-line-strided slots and padded `enqueue_pos` / `dequeue_pos`
+  cursors, alongside Simon Cooke's zero-copy contiguous `mu_bip_buffer`.
+- **`mu/mu_parallel_scan.h`**: Work-efficient 3-phase chunked parallel prefix
+  scan (`mu_pscan_inclusive_*` / `mu_pscan_exclusive_*` for `u32`, `u64`, `f32`)
+  over `mu_task_scheduler` with SIMD local/uniform passes and automatic serial
+  fallback below `MU_PSCAN_THRESHOLD`.

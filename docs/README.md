@@ -14,7 +14,10 @@ Standalone opt-in subsystems not included by `mu.h`:
 #include "mu/mu_thread_system.h"     /* worker pool + atomics + primitives        */
 #include "mu/mu_atomic.h"            /* C11/MSVC atomic wrappers                  */
 #include "mu/mu_spsc_queue.h"        /* lock-free SPSC ring queue                 */
+#include "mu/mu_mpmc_queue.h"        /* Vyukov MPMC ring + zero-copy Bip-Buffer   */
 #include "mu/mu_task_scheduler.h"    /* priorities, dependencies, parallel_for    */
+#include "mu/mu_parallel_scan.h"     /* multi-core Blelloch/SIMD prefix scan      */
+#include "mu/mu_mmap_store.h"        /* RW/RO/CoW mmap storage + madvise + sync   */
 #include "mu/mu_geometric_algebra.h" /* PGA / conformal math (on mu_math)        */
 #include "mu/mu_noise_math.h"        /* 1D-4D noise, cellular, fBm, warp, curl    */
 #include "mu/mu_roguelike.h"         /* grid gen, FOV, pathing, schedulers        */
@@ -41,7 +44,7 @@ Standalone opt-in subsystems not included by `mu.h`:
 ```
 
 Standalone-capable headers that are also included in `mu.h` (for direct single-header includes):
-`mu_skiplist.h`, `mu_dlist.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
+`mu_skiplist.h`, `mu_dlist.h`, `mu_bplus_tree.h`, `mu_stable_vec.h`, `mu_handle_pool.h`, `mu_columnar.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
 
 `mu/mu_grid.h` is the chunked tile container and owns the `mu_grid_*` namespace.
 `mu/mu_spatial_hash.h` owns the distinct `mu_spatial_hash2_*` namespace. The
@@ -76,7 +79,7 @@ be included in either order without type, function, or macro collisions.
 | [allocators.md](allocators.md) | `mu/allocators.h` arena/pool/buddy, `mu/mu_offset_allocator.h`, `mu/mu_mmgr.h` |
 | [easy_memory.md](easy_memory.md) | gap analysis vs [EasyMem/easy_memory](https://github.com/EasyMem/easy_memory): the three gaps and what happened to each — tail scratchpad shipped (`mu_arena_alloc_top`, 2.128 vs 2.126 ns), alignment-quality tie-break measured and shipped *off* (identical grants, 2.7–17.5% more visits), per-block 32 B header and LLRB declined; fragmentation numbers (73.9% vs 68.5% payload density) |
 | [containers.md](containers.md) | `array`, `mu_span`, `mu_string_arena`, `mu_pool_link`/lists/freelists, `mu/mu_min_containers.h` |
-| [sets-and-ids.md](sets-and-ids.md) | `mu_bitset`, `mu_sparse_set`, `mu_bulk_storage`, `mu_id_pool`, hash tables (`mu_ht_*`, `mu_swiss_map`, `mu_dense_map`, `mu_hash64`, `mu_phf`), `mu_multi_index`, `mu_chunked_u32_array` |
+| [sets-and-ids.md](sets-and-ids.md) | `mu_bitset`, `mu_sparse_set`, `mu_bulk_storage`, `mu_id_pool`, `mu_handle_pool`, `mu_bplus_tree`, `mu_stable_vec`, `mu_columnar`, hash tables (`mu_ht_*`, `mu_swiss_map`, `mu_swiss_set`, `mu_dense_map`, `mu_hash64`, `mu_phf`), `mu_multi_index`, `mu_chunked_u32_array` |
 | [worklist.md](worklist.md) | `mu_worklist`: unique double-ended work queue |
 | [sparse-array.md](sparse-array.md) | `mu_sparse_array`: paged 64-bit sparse array with stable addresses |
 | [slab.md](slab.md) | `mu_slab`: fixed-size block allocator with per-thread caches |
@@ -90,7 +93,7 @@ be included in either order without type, function, or macro collisions.
 | [math.md](math.md) | `mu/mu_noise_math.h`, `mu/mu_geometric_algebra.h`, `mu_bitpacking.h` quantization; plus the whole-library move onto the array `mu_math.h` API and the digest gates that proved it (`mu_math_legacy.h` deleted) |
 | [mu_math.md](mu_math.md) | `mu/mu_math.h` — vec/quat/mat core, three inverse paths, SoA batch kernels; measured vs cglm |
 | [noise.md](noise.md) | `mu/mu_noise_math.h` — noise families, the cglm-free migration, what was adopted from SimplexNoise |
-| [ecs.md](ecs.md) | `mu/mu_ecs.h`: entity manager, pools, transforms, prefabs, resource registry |
+| [ecs.md](ecs.md) | `mu/mu_ecs.h`: entity manager, dense/paged sparse pools, 64B-aligned SoA archetype tables, transforms, prefabs, resource registry |
 | [concurrency.md](concurrency.md) | `mu/mu_thread_system.h`, `mu/mu_task_scheduler.h` |
 | [roguelike.md](roguelike.md) | `mu/mu_roguelike.h`: RNG, grids, generation, FOV, pathfinding, tick scheduler |
 | [ai.md](ai.md) | `mu/ai/*`: utility, behavior trees, HTN, GOAP, MCTS, RHEA, steering, senses, replay, WFC |
