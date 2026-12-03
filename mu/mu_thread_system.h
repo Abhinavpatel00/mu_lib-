@@ -43,6 +43,8 @@
     ---------------------------------------------------------------------------
 */
 
+#include "mu_macros.h"
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -62,18 +64,14 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sched.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* ------------------------------------------------------------------------- */
-/* Config                                                                    */
-/* ------------------------------------------------------------------------- */
-
-#include "mu_macros.h"
 
 /* ------------------------------------------------------------------------- */
 /* Atomics -- owned by mu/mu_atomic.h (single implementation, see that file).  */
@@ -111,7 +109,8 @@ MU_INLINE uint32_t mu_ts_atomic32_load_relaxed(mu_ts_atomic32_t* p)
 }
 MU_INLINE uint32_t mu_ts_atomic32_store_relaxed(mu_ts_atomic32_t* p, uint32_t v)
 {
-    return mu_atomic32_exchange(p, v);
+    mu_atomic32_store_relaxed(p, v);
+    return v;
 }
 MU_INLINE uint32_t mu_ts_atomic32_add_relaxed(mu_ts_atomic32_t* p, int32_t v)
 {
@@ -130,7 +129,8 @@ MU_INLINE uint64_t mu_ts_atomic64_load_relaxed(mu_ts_atomic64_t* p)
 }
 MU_INLINE uint64_t mu_ts_atomic64_store_relaxed(mu_ts_atomic64_t* p, uint64_t v)
 {
-    return mu_atomic64_exchange(p, v);
+    mu_atomic64_store_relaxed(p, v);
+    return v;
 }
 MU_INLINE uint64_t mu_ts_atomic64_add_relaxed(mu_ts_atomic64_t* p, int64_t v)
 {
@@ -149,10 +149,8 @@ MU_INLINE uint32_t mu_ts_atomic32_load_acquire(mu_ts_atomic32_t* p)
 }
 MU_INLINE uint32_t mu_ts_atomic32_store_release(mu_ts_atomic32_t* p, uint32_t v)
 {
-    uint32_t prev = mu_atomic32_exchange(p, v);
-   (void)prev;
-    /* exchange is already ACQ_REL; keep old void-ish call shape working */
-    return prev;
+    mu_atomic32_store_release(p, v);
+    return v;
 }
 MU_INLINE uint64_t mu_ts_atomic64_load_acquire(mu_ts_atomic64_t* p)
 {
@@ -160,9 +158,8 @@ MU_INLINE uint64_t mu_ts_atomic64_load_acquire(mu_ts_atomic64_t* p)
 }
 MU_INLINE uint64_t mu_ts_atomic64_store_release(mu_ts_atomic64_t* p, uint64_t v)
 {
-    uint64_t prev = mu_atomic64_exchange(p, v);
-    (void)prev;
-    return prev;
+    mu_atomic64_store_release(p, v);
+    return v;
 }
 
 MU_INLINE uint32_t mu_ts_atomic32_max_relaxed(mu_ts_atomic32_t* dst, uint32_t val)
@@ -278,6 +275,17 @@ MU_INLINE void mu_ts_mutex_unlock(mu_ts_mutex* m)
 
 MU_INLINE bool mu_ts_cond_init(mu_ts_cond* c)
 {
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    pthread_condattr_t attr;
+    if(pthread_condattr_init(&attr) == 0)
+    {
+        bool ok = (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) &&
+                  (pthread_cond_init(c, &attr) == 0);
+        pthread_condattr_destroy(&attr);
+        if(ok)
+            return true;
+    }
+#endif
     return pthread_cond_init(c, NULL) == 0;
 }
 MU_INLINE void mu_ts_cond_exit(mu_ts_cond* c)
@@ -301,7 +309,19 @@ MU_INLINE bool mu_ts_cond_wait(mu_ts_cond* c, mu_ts_mutex* m, uint32_t timeout_m
     }
 
     struct timespec ts;
-#if defined(CLOCK_REALTIME)
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    {
+#  if defined(CLOCK_REALTIME)
+        clock_gettime(CLOCK_REALTIME, &ts);
+#  else
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        ts.tv_sec  = tv.tv_sec;
+        ts.tv_nsec = tv.tv_usec * 1000L;
+#  endif
+    }
+#elif defined(CLOCK_REALTIME)
     clock_gettime(CLOCK_REALTIME, &ts);
 #else
     struct timeval tv;
@@ -460,6 +480,11 @@ MU_INLINE uint64_t mu_ts__now_ms(void)
 #if defined(_WIN32)
     return (uint64_t)GetTickCount64();
 #else
+#  if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
+#  endif
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000ull + (uint64_t)(tv.tv_usec / 1000);
@@ -475,11 +500,21 @@ MU_INLINE uint64_t mu_ts__current_thread_id(void)
 #endif
 }
 
+#if MU_HAS_THREAD_LOCAL
+static MU_THREAD_LOCAL mu_ts_system* t_mu_ts_owner = NULL;
+static MU_THREAD_LOCAL uint64_t      t_mu_ts_id    = 0;
+#endif
+
 /* Returns the 1-based worker id of the calling thread, or 0 if not a worker. */
 MU_INLINE uint64_t mu_ts__worker_id(mu_ts_system* t)
 {
     if(!t || !t->worker_thread_ids || t->thread_count == 0)
         return 0;
+
+#if MU_HAS_THREAD_LOCAL
+    if(MU_LIKELY(t_mu_ts_owner == t && t_mu_ts_id != 0))
+        return t_mu_ts_id;
+#endif
 
     uint64_t self = mu_ts__current_thread_id();
     for(uint64_t i = 0; i < t->thread_count; ++i)
@@ -583,15 +618,53 @@ static void* mu_ts__worker_entry(void* arg)
 
     mu_ts_atomic64_store_release(&t->worker_thread_ids[tid - 1], mu_ts__current_thread_id());
 
-#if !defined(_WIN32)
-    (void)boot;
-    (void)t;
-    (void)tid;
-    /*
-        Affinity mask and per-thread naming are intentionally no-op here to keep
-        strict C99 portability without requiring platform-specific pthread
-        extension prototypes.
-    */
+#if MU_HAS_THREAD_LOCAL
+    t_mu_ts_owner = t;
+    t_mu_ts_id    = tid;
+#endif
+
+#if defined(_WIN32)
+    if(boot->set_affinity && boot->affinity_mask[0] != 0)
+        (void)SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)boot->affinity_mask[0]);
+#elif defined(__linux__)
+    if(t->name && t->name[0])
+    {
+        char nm[16];
+        size_t i = 0;
+        while(i < 15 && t->name[i] != '\0')
+        {
+            nm[i] = t->name[i];
+            ++i;
+        }
+        nm[i] = '\0';
+        (void)prctl(PR_SET_NAME, nm, 0, 0, 0);
+    }
+#  if defined(__NR_sched_setaffinity) && (defined(_DEFAULT_SOURCE) || defined(_GNU_SOURCE) || defined(__USE_MISC))
+    if(boot->set_affinity)
+    {
+        unsigned long mask[16];
+        bool any = false;
+        memset(mask, 0, sizeof(mask));
+        for(size_t w = 0; w < 16; ++w)
+        {
+            if(boot->affinity_mask[w] != 0)
+            {
+                any = true;
+                if(sizeof(unsigned long) == 8)
+                {
+                    mask[w] = (unsigned long)boot->affinity_mask[w];
+                }
+                else if((w * 2u + 1u) < 16u)
+                {
+                    mask[w * 2u]      = (unsigned long)(boot->affinity_mask[w] & 0xFFFFFFFFull);
+                    mask[w * 2u + 1u] = (unsigned long)(boot->affinity_mask[w] >> 32);
+                }
+            }
+        }
+        if(any)
+            (void)syscall(__NR_sched_setaffinity, 0, sizeof(mask), mask);
+    }
+#  endif
 #endif
 
     (void)mu_ts_atomic32_add_relaxed(&t->activated_thread_count_atomic, 1);
@@ -610,6 +683,11 @@ static void* mu_ts__worker_entry(void* arg)
             break;
         }
     }
+
+#if MU_HAS_THREAD_LOCAL
+    t_mu_ts_owner = NULL;
+    t_mu_ts_id    = 0;
+#endif
 
     (void)mu_ts_atomic32_add_relaxed(&t->active_thread_count_atomic, -1);
 

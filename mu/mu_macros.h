@@ -12,6 +12,7 @@
  */
 #if !defined(_POSIX_C_SOURCE) && !defined(_DEFAULT_SOURCE) && !defined(__cplusplus) && !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
+#  define _DEFAULT_SOURCE 1
 #endif
 
 /*
@@ -115,6 +116,25 @@
 #  endif
 #endif
 
+#ifndef MU_THREAD_LOCAL
+#  if defined(__cplusplus) && (__cplusplus >= 201103L)
+#    define MU_THREAD_LOCAL thread_local
+#    define MU_HAS_THREAD_LOCAL 1
+#  elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && !defined(__STDC_NO_THREADS__)
+#    define MU_THREAD_LOCAL _Thread_local
+#    define MU_HAS_THREAD_LOCAL 1
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define MU_THREAD_LOCAL __thread
+#    define MU_HAS_THREAD_LOCAL 1
+#  elif defined(_MSC_VER)
+#    define MU_THREAD_LOCAL __declspec(thread)
+#    define MU_HAS_THREAD_LOCAL 1
+#  else
+#    define MU_THREAD_LOCAL
+#    define MU_HAS_THREAD_LOCAL 0
+#  endif
+#endif
+
 /*
  * MU_DEBUG_BREAK() emits a native breakpoint instruction instead of a
  * generic trap, so debuggers stop at the call site with SIGTRAP. It also acts
@@ -212,6 +232,10 @@
  *   the whole library.
  * -------------------------------------------------------------------------- */
 
+#ifndef MU_CACHE_LINE_SIZE
+#  define MU_CACHE_LINE_SIZE 64u
+#endif
+
 #ifndef MU_MALLOC
 #  define MU_MALLOC(sz)          malloc(sz)
 #endif
@@ -226,6 +250,57 @@
 
 #ifndef MU_FREE
 #  define MU_FREE(ptr)           free(ptr)
+#endif
+
+/* Cache-line / arbitrary power-of-two aligned heap allocation routed through
+ * MU_MALLOC / MU_FREE so single-point allocator overrides cover everything. */
+MU_INLINE void* mu_aligned_alloc(size_t size, size_t alignment)
+{
+    if (alignment == 0u || (alignment & (alignment - 1u)) != 0u)
+        return NULL;
+
+    size_t eff_align = (alignment < sizeof(void*)) ? sizeof(void*) : alignment;
+    size_t body_size = (size == 0u) ? 1u : size;
+    size_t overhead  = sizeof(void*) + (eff_align - 1u);
+    if (body_size > SIZE_MAX - overhead)
+        return NULL;
+
+    void* raw = MU_MALLOC(body_size + overhead);
+    if (!raw)
+        return NULL;
+
+    uintptr_t start   = (uintptr_t)raw + (uintptr_t)sizeof(void*);
+    uintptr_t mask    = (uintptr_t)eff_align - 1u;
+    uintptr_t aligned = (start + mask) & ~mask;
+    uintptr_t slot    = aligned - (uintptr_t)sizeof(void*);
+    memcpy((void*)slot, &raw, sizeof(raw));
+    return (void*)aligned;
+}
+
+MU_INLINE void mu_aligned_free(void* ptr)
+{
+    if (!ptr)
+        return;
+    uintptr_t slot = (uintptr_t)ptr - (uintptr_t)sizeof(void*);
+    void*     raw  = NULL;
+    memcpy(&raw, (const void*)slot, sizeof(raw));
+    MU_FREE(raw);
+}
+
+#ifndef MU_ALIGNED_MALLOC
+#  define MU_ALIGNED_MALLOC(sz, align) mu_aligned_alloc((sz), (align))
+#endif
+
+#ifndef MU_ALIGNED_FREE
+#  define MU_ALIGNED_FREE(ptr)         mu_aligned_free(ptr)
+#endif
+
+#ifndef MU_CACHE_ALIGNED_MALLOC
+#  define MU_CACHE_ALIGNED_MALLOC(sz)  MU_ALIGNED_MALLOC((sz), MU_CACHE_LINE_SIZE)
+#endif
+
+#ifndef MU_CACHE_ALIGNED_FREE
+#  define MU_CACHE_ALIGNED_FREE(ptr)   MU_ALIGNED_FREE(ptr)
 #endif
 
 #ifndef MU_MEMSET

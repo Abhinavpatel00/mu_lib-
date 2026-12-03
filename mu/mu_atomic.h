@@ -114,6 +114,15 @@ MU_INLINE void mu_atomic_fence_release(void)
 #endif
 }
 
+MU_INLINE void mu_atomic_fence_seq_cst(void)
+{
+#if defined(MU_ATOMIC_GNU)
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#elif defined(MU_ATOMIC_MSVC)
+    MemoryBarrier();
+#endif
+}
+
 /* --------------------------------------------------------------------------
  * 32-bit atomics
  * -------------------------------------------------------------------------- */

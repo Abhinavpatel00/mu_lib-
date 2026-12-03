@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+MU_BEGIN_EXTERN_C
+
 #define MU_PROFILE_CAPACITY 256
 #define MU_PROFILE_NAME_LEN 64
 #define MU_PROFILE_FUNCTION_LEN 96
@@ -40,3 +42,5 @@ void mu_profile_reset(void);
     for (MuProfileScope _mu_scope = mu_profile_begin(__func__, name); \
          _mu_scope.active; \
          mu_profile_end(&_mu_scope))
+
+MU_END_EXTERN_C

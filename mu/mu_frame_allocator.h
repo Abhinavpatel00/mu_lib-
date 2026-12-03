@@ -69,6 +69,36 @@ MU_INLINE bool mu_frame_arena_init(mu_frame_arena* a, uint64_t capacity_bytes)
     return true;
 }
 
+/* Allocate the backing buffer aligned to `alignment` (power of two, defaults to
+   MU_CACHE_LINE_SIZE when 0) via MU_ALIGNED_MALLOC so cache-line-aligned
+   requests can use the entire capacity without base-alignment waste. */
+MU_INLINE bool mu_frame_arena_init_aligned(mu_frame_arena* a, uint64_t capacity_bytes, uint32_t alignment)
+{
+    MU_ASSERT(a);
+    if (alignment == 0u)
+        alignment = MU_CACHE_LINE_SIZE;
+    a->base     = NULL;
+    a->capacity = capacity_bytes;
+    a->used     = 0;
+    a->peak     = 0;
+    a->owned    = 2u;
+
+    if ((alignment & (alignment - 1u)) != 0u || capacity_bytes > (uint64_t)SIZE_MAX)
+    {
+        a->capacity = 0;
+        a->owned    = 0;
+        return false;
+    }
+    a->base = (uint8_t*)MU_ALIGNED_MALLOC(capacity_bytes ? (size_t)capacity_bytes : 1u, (size_t)alignment);
+    if (!a->base)
+    {
+        a->capacity = 0;
+        a->owned    = 0;
+        return false;
+    }
+    return true;
+}
+
 MU_INLINE bool mu_frame_arena_init_static(mu_frame_arena* a, void* memory, uint64_t capacity_bytes)
 {
     MU_ASSERT(a);
@@ -84,7 +114,9 @@ MU_INLINE void mu_frame_arena_destroy(mu_frame_arena* a)
 {
     if (!a)
         return;
-    if (a->owned)
+    if (a->owned == 2u)
+        MU_ALIGNED_FREE(a->base);
+    else if (a->owned)
         MU_FREE(a->base);
     a->base     = NULL;
     a->capacity = 0;
@@ -171,6 +203,26 @@ MU_INLINE bool mu_frame_allocator_init(mu_frame_allocator* f, uint64_t bytes_per
     for (uint32_t i = 0; i < f->depth; ++i)
     {
         if (!mu_frame_arena_init(&f->lanes[i], bytes_per_lane))
+        {
+            for (uint32_t j = 0; j < i; ++j)
+                mu_frame_arena_destroy(&f->lanes[j]);
+            f->owned = 0;
+            return false;
+        }
+    }
+    return true;
+}
+
+MU_INLINE bool mu_frame_allocator_init_aligned(mu_frame_allocator* f, uint64_t bytes_per_lane, uint32_t alignment)
+{
+    MU_ASSERT(f);
+    f->depth   = MU_FRAME_ALLOCATOR_DEPTH;
+    f->current = 0;
+    f->owned   = 1u;
+
+    for (uint32_t i = 0; i < f->depth; ++i)
+    {
+        if (!mu_frame_arena_init_aligned(&f->lanes[i], bytes_per_lane, alignment))
         {
             for (uint32_t j = 0; j < i; ++j)
                 mu_frame_arena_destroy(&f->lanes[j]);

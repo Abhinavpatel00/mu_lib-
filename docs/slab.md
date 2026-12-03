@@ -68,6 +68,10 @@ Each item:
 bool mu_slab_parent_init(mu_slab_parent* parent,
                          size_t elem_size,
                          uint32_t items_per_page);
+bool mu_slab_parent_init_aligned(mu_slab_parent* parent,
+                                 size_t elem_size,
+                                 uint32_t items_per_page,
+                                 size_t alignment);
 void mu_slab_parent_destroy(mu_slab_parent* parent);
 
 bool mu_slab_child_init(mu_slab_child* child, mu_slab_parent* parent);
@@ -91,11 +95,13 @@ child pulls from the parent at once.
 
 ## Threading model
 
-- A `mu_slab_child` is **not thread-safe**. One thread at a time per child.
-- Different children are independent. They meet only under the parent
-  spinlock when refilling, returning blocks, or shutting down.
-- `mu_slab_free_shared` may be called from any thread. Use it for objects
-  retired by IO threads, job threads without a child, or deferred cleanup.
+- A `mu_slab_child` is cache-line aligned (`MU_CACHE_LINE_SIZE`) and **not thread-safe**.
+  One thread at a time per child.
+- Different children are independent (`malloc` / `free` fast paths never touch the
+  parent). When `local_count` exceeds `2 * batch`, excess blocks flush locklessly
+  in batches onto `parent->remote_free` so one thread cannot hoard idle slabs.
+- `mu_slab_free_shared` pushes onto `parent->remote_free` with a lock-free CAS
+  from any thread (no parent spinlock acquired on free).
 - `mu_slab_parent_destroy` must not race with any child. Destroy children
   first, then the parent.
 

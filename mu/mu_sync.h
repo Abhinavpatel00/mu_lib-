@@ -14,7 +14,7 @@ No allocation. All functions MU_INLINE.
 ===============================================================================
 */
 
-#include "mu/mu_atomic.h"
+#include "mu_atomic.h"
 
 #include <stddef.h>
 #include <stdint.h>
