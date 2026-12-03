@@ -1272,6 +1272,346 @@ Example: registry binding for prefab blocks by kind.
     mu_ecs_resource_registry_free(&reg);
 */
 
+/* =============================
+   Paged Sparse Pool (EnTT-style 1024-entry lazy sparse pages)
+   ============================= */
+
+#define MU_ECS_PAGE_SHIFT 10u
+#define MU_ECS_PAGE_SIZE  (1u << MU_ECS_PAGE_SHIFT)
+#define MU_ECS_PAGE_MASK  (MU_ECS_PAGE_SIZE - 1u)
+
+typedef struct mu_ecs_paged_pool {
+    uint32_t       elem_size;
+    uint32_t       size;
+    uint32_t       capacity;
+    mu_ecs_entity* entities;
+    uint8_t*       data;
+    uint32_t**     pages;
+    uint32_t       page_cap;
+} mu_ecs_paged_pool;
+
+MU_INLINE void mu_ecs_paged_pool_init(mu_ecs_paged_pool* p, uint32_t elem_size) {
+    MU_ASSERT(p);
+    MU_MEMSET(p, 0, sizeof(*p));
+    p->elem_size = elem_size;
+}
+
+MU_INLINE void mu_ecs_paged_pool_free(mu_ecs_paged_pool* p) {
+    if (!p) return;
+    MU_CACHE_ALIGNED_FREE(p->entities);
+    MU_CACHE_ALIGNED_FREE(p->data);
+    for (uint32_t i = 0u; i < p->page_cap; ++i) {
+        MU_CACHE_ALIGNED_FREE(p->pages[i]);
+    }
+    MU_FREE(p->pages);
+    MU_MEMSET(p, 0, sizeof(*p));
+}
+
+MU_INLINE bool mu_ecs_paged_pool_reserve(mu_ecs_paged_pool* p, uint32_t cap) {
+    if (cap <= p->capacity) return true;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(p->capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > SIZE_MAX / sizeof(mu_ecs_entity) ||
+        (p->elem_size && (size_t)new_cap > SIZE_MAX / (size_t)p->elem_size)) {
+        return false;
+    }
+#endif
+    mu_ecs_entity* next_entities = (mu_ecs_entity*)MU_CACHE_ALIGNED_MALLOC(
+        (size_t)new_cap * sizeof(mu_ecs_entity));
+    if (!next_entities) return false;
+    uint8_t* next_data = NULL;
+    if (p->elem_size > 0u) {
+        next_data = (uint8_t*)MU_CACHE_ALIGNED_MALLOC((size_t)new_cap * (size_t)p->elem_size);
+        if (!next_data) {
+            MU_CACHE_ALIGNED_FREE(next_entities);
+            return false;
+        }
+    }
+    if (p->size > 0u) {
+        MU_MEMCPY(next_entities, p->entities, (size_t)p->size * sizeof(mu_ecs_entity));
+        if (p->elem_size > 0u) {
+            MU_MEMCPY(next_data, p->data, (size_t)p->size * (size_t)p->elem_size);
+        }
+    }
+    MU_CACHE_ALIGNED_FREE(p->entities);
+    MU_CACHE_ALIGNED_FREE(p->data);
+    p->entities = next_entities;
+    p->data     = next_data;
+    p->capacity = new_cap;
+    return true;
+}
+
+MU_INLINE uint32_t* mu_ecs_paged__ensure_page(mu_ecs_paged_pool* p, uint32_t page_idx) {
+    if (page_idx >= p->page_cap) {
+        uint32_t need = page_idx + 1u;
+        uint32_t new_cap = mu_ecs__grow_pow2_u32(p->page_cap, 16u, need);
+        if (!new_cap) new_cap = need;
+        uint32_t** next_pages = (uint32_t**)MU_REALLOC(
+            p->pages, (size_t)new_cap * sizeof(uint32_t*));
+        if (!next_pages) return NULL;
+        for (uint32_t i = p->page_cap; i < new_cap; ++i) next_pages[i] = NULL;
+        p->pages    = next_pages;
+        p->page_cap = new_cap;
+    }
+    if (!p->pages[page_idx]) {
+        uint32_t* pg = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(
+            (size_t)MU_ECS_PAGE_SIZE * sizeof(uint32_t));
+        if (!pg) return NULL;
+        for (uint32_t i = 0u; i < MU_ECS_PAGE_SIZE; ++i) pg[i] = UINT32_MAX;
+        p->pages[page_idx] = pg;
+    }
+    return p->pages[page_idx];
+}
+
+MU_INLINE int mu_ecs_paged_pool_has(const mu_ecs_paged_pool* p, mu_ecs_entity e) {
+    uint32_t idx = mu_ecs_entity_index(e);
+    uint32_t pg  = idx >> MU_ECS_PAGE_SHIFT;
+    if (!p || pg >= p->page_cap || !p->pages[pg]) return 0;
+    uint32_t dense = p->pages[pg][idx & MU_ECS_PAGE_MASK];
+    if (dense >= p->size) return 0;
+    return p->entities[dense].id == e.id;
+}
+
+MU_INLINE void* mu_ecs_paged_pool_get(const mu_ecs_paged_pool* p, mu_ecs_entity e) {
+    uint32_t idx = mu_ecs_entity_index(e);
+    uint32_t pg  = idx >> MU_ECS_PAGE_SHIFT;
+    if (!p || pg >= p->page_cap || !p->pages[pg]) return NULL;
+    uint32_t dense = p->pages[pg][idx & MU_ECS_PAGE_MASK];
+    if (dense >= p->size || p->entities[dense].id != e.id) return NULL;
+    return (p->elem_size > 0u) ? (void*)(p->data + (size_t)dense * p->elem_size)
+                               : (void*)&p->entities[dense];
+}
+
+MU_INLINE void* mu_ecs_paged_pool_add(mu_ecs_paged_pool* p, mu_ecs_entity e) {
+    uint32_t  idx  = mu_ecs_entity_index(e);
+    uint32_t  pg_i = idx >> MU_ECS_PAGE_SHIFT;
+    uint32_t* pg   = mu_ecs_paged__ensure_page(p, pg_i);
+    if (!pg) return NULL;
+
+    uint32_t slot  = idx & MU_ECS_PAGE_MASK;
+    uint32_t dense = pg[slot];
+    if (dense < p->size && p->entities[dense].id == e.id) {
+        return (p->elem_size > 0u) ? (void*)(p->data + (size_t)dense * p->elem_size)
+                                   : (void*)&p->entities[dense];
+    }
+    if (!mu_ecs_paged_pool_reserve(p, p->size + 1u)) return NULL;
+    dense = p->size++;
+    p->entities[dense] = e;
+    pg[slot]           = dense;
+    if (p->elem_size > 0u) {
+        void* dst = p->data + (size_t)dense * p->elem_size;
+        MU_MEMSET(dst, 0, p->elem_size);
+        return dst;
+    }
+    return &p->entities[dense];
+}
+
+MU_INLINE void mu_ecs_paged_pool_remove(mu_ecs_paged_pool* p, mu_ecs_entity e) {
+    uint32_t idx = mu_ecs_entity_index(e);
+    uint32_t pg  = idx >> MU_ECS_PAGE_SHIFT;
+    if (!p || pg >= p->page_cap || !p->pages[pg]) return;
+    uint32_t slot  = idx & MU_ECS_PAGE_MASK;
+    uint32_t dense = p->pages[pg][slot];
+    if (dense >= p->size || p->entities[dense].id != e.id) return;
+
+    uint32_t last = --p->size;
+    if (dense != last) {
+        mu_ecs_entity moved   = p->entities[last];
+        p->entities[dense]    = moved;
+        if (p->elem_size > 0u) {
+            MU_MEMCPY(p->data + (size_t)dense * p->elem_size,
+                      p->data + (size_t)last * p->elem_size,
+                      p->elem_size);
+        }
+        uint32_t midx = mu_ecs_entity_index(moved);
+        p->pages[midx >> MU_ECS_PAGE_SHIFT][midx & MU_ECS_PAGE_MASK] = dense;
+    }
+    p->pages[pg][slot] = UINT32_MAX;
+}
+
+/* =============================
+   64B-Aligned SoA Archetype Table
+   ============================= */
+
+#define MU_ECS_ARCH_MAX_COLS 16u
+
+typedef struct mu_ecs_archetype {
+    uint32_t       col_count;
+    uint32_t       col_sizes[MU_ECS_ARCH_MAX_COLS];
+    uint32_t       size;
+    uint32_t       capacity;
+    uint8_t*       slab;
+    mu_ecs_entity* entities;
+    void*          cols[MU_ECS_ARCH_MAX_COLS];
+    uint32_t**     pages;
+    uint32_t       page_cap;
+} mu_ecs_archetype;
+
+MU_FORCE_INLINE size_t mu_ecs__align64(size_t n) {
+    return (n + 63u) & ~(size_t)63u;
+}
+
+MU_INLINE bool mu_ecs_archetype_reserve(mu_ecs_archetype* a, uint32_t cap) {
+    MU_ASSERT(a && a->col_count > 0u && a->col_count <= MU_ECS_ARCH_MAX_COLS);
+    if (cap <= a->capacity) return true;
+    uint32_t new_cap = mu_ecs__grow_pow2_u32(a->capacity, 64u, cap);
+    if (!new_cap) new_cap = cap;
+
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)new_cap > (SIZE_MAX - 63u) / sizeof(mu_ecs_entity)) return false;
+#endif
+    size_t ent_span = mu_ecs__align64((size_t)new_cap * sizeof(mu_ecs_entity));
+    size_t total    = ent_span;
+    size_t offsets[MU_ECS_ARCH_MAX_COLS];
+    for (uint32_t c = 0u; c < a->col_count; ++c) {
+        size_t es = (size_t)a->col_sizes[c];
+        if ((size_t)new_cap > (SIZE_MAX - 63u) / es) return false;
+        size_t span = mu_ecs__align64((size_t)new_cap * es);
+        if (span > SIZE_MAX - total) return false;
+        offsets[c] = total;
+        total += span;
+    }
+
+    uint8_t* next_slab = (uint8_t*)MU_CACHE_ALIGNED_MALLOC(total);
+    if (!next_slab) return false;
+
+    if (a->slab && a->size > 0u) {
+        MU_MEMCPY(next_slab, a->entities, (size_t)a->size * sizeof(mu_ecs_entity));
+        for (uint32_t c = 0u; c < a->col_count; ++c) {
+            MU_MEMCPY(next_slab + offsets[c], a->cols[c],
+                      (size_t)a->size * (size_t)a->col_sizes[c]);
+        }
+    }
+    MU_CACHE_ALIGNED_FREE(a->slab);
+    a->slab     = next_slab;
+    a->entities = (mu_ecs_entity*)(void*)next_slab;
+    for (uint32_t c = 0u; c < a->col_count; ++c) {
+        a->cols[c] = next_slab + offsets[c];
+    }
+    a->capacity = new_cap;
+    return true;
+}
+
+MU_INLINE bool mu_ecs_archetype_init(
+    mu_ecs_archetype* a, const uint32_t* col_sizes, uint32_t col_count, uint32_t initial_cap) {
+    MU_ASSERT(a);
+    if (!col_sizes || col_count == 0u || col_count > MU_ECS_ARCH_MAX_COLS) return false;
+    MU_MEMSET(a, 0, sizeof(*a));
+    for (uint32_t c = 0u; c < col_count; ++c) {
+        if (col_sizes[c] == 0u) return false;
+        a->col_sizes[c] = col_sizes[c];
+    }
+    a->col_count = col_count;
+    return mu_ecs_archetype_reserve(a, (initial_cap < 64u) ? 64u : initial_cap);
+}
+
+MU_INLINE void mu_ecs_archetype_free(mu_ecs_archetype* a) {
+    if (!a) return;
+    MU_CACHE_ALIGNED_FREE(a->slab);
+    for (uint32_t i = 0u; i < a->page_cap; ++i) {
+        MU_CACHE_ALIGNED_FREE(a->pages[i]);
+    }
+    MU_FREE(a->pages);
+    MU_MEMSET(a, 0, sizeof(*a));
+}
+
+MU_INLINE uint32_t* mu_ecs_arch__ensure_page(mu_ecs_archetype* a, uint32_t page_idx) {
+    if (page_idx >= a->page_cap) {
+        uint32_t   need    = page_idx + 1u;
+        uint32_t   new_cap = mu_ecs__grow_pow2_u32(a->page_cap, 16u, need);
+        if (!new_cap) new_cap = need;
+        uint32_t** next_pages = (uint32_t**)MU_REALLOC(
+            a->pages, (size_t)new_cap * sizeof(uint32_t*));
+        if (!next_pages) return NULL;
+        for (uint32_t i = a->page_cap; i < new_cap; ++i) next_pages[i] = NULL;
+        a->pages    = next_pages;
+        a->page_cap = new_cap;
+    }
+    if (!a->pages[page_idx]) {
+        uint32_t* pg = (uint32_t*)MU_CACHE_ALIGNED_MALLOC(
+            (size_t)MU_ECS_PAGE_SIZE * sizeof(uint32_t));
+        if (!pg) return NULL;
+        for (uint32_t i = 0u; i < MU_ECS_PAGE_SIZE; ++i) pg[i] = UINT32_MAX;
+        a->pages[page_idx] = pg;
+    }
+    return a->pages[page_idx];
+}
+
+MU_INLINE uint32_t mu_ecs_archetype_row(const mu_ecs_archetype* a, mu_ecs_entity e) {
+    uint32_t idx = mu_ecs_entity_index(e);
+    uint32_t pg  = idx >> MU_ECS_PAGE_SHIFT;
+    if (!a || pg >= a->page_cap || !a->pages[pg]) return UINT32_MAX;
+    uint32_t row = a->pages[pg][idx & MU_ECS_PAGE_MASK];
+    if (row >= a->size || a->entities[row].id != e.id) return UINT32_MAX;
+    return row;
+}
+
+MU_INLINE int mu_ecs_archetype_has(const mu_ecs_archetype* a, mu_ecs_entity e) {
+    return mu_ecs_archetype_row(a, e) != UINT32_MAX;
+}
+
+MU_INLINE uint32_t mu_ecs_archetype_add(
+    mu_ecs_archetype* a, mu_ecs_entity e, const void* const* init_cols) {
+    MU_ASSERT(a);
+    uint32_t  idx  = mu_ecs_entity_index(e);
+    uint32_t  pg_i = idx >> MU_ECS_PAGE_SHIFT;
+    uint32_t* pg   = mu_ecs_arch__ensure_page(a, pg_i);
+    if (!pg) return UINT32_MAX;
+
+    uint32_t slot = idx & MU_ECS_PAGE_MASK;
+    uint32_t row  = pg[slot];
+    if (row < a->size && a->entities[row].id == e.id) return row;
+
+    if (!mu_ecs_archetype_reserve(a, a->size + 1u)) return UINT32_MAX;
+    row = a->size++;
+    a->entities[row] = e;
+    pg[slot]         = row;
+    for (uint32_t c = 0u; c < a->col_count; ++c) {
+        uint32_t es  = a->col_sizes[c];
+        uint8_t* dst = (uint8_t*)a->cols[c] + (size_t)row * (size_t)es;
+        if (init_cols && init_cols[c])
+            MU_MEMCPY(dst, init_cols[c], es);
+        else
+            MU_MEMSET(dst, 0, es);
+    }
+    return row;
+}
+
+MU_INLINE void mu_ecs_archetype_remove(mu_ecs_archetype* a, mu_ecs_entity e) {
+    uint32_t idx = mu_ecs_entity_index(e);
+    uint32_t pg  = idx >> MU_ECS_PAGE_SHIFT;
+    if (!a || pg >= a->page_cap || !a->pages[pg]) return;
+    uint32_t slot = idx & MU_ECS_PAGE_MASK;
+    uint32_t row  = a->pages[pg][slot];
+    if (row >= a->size || a->entities[row].id != e.id) return;
+
+    uint32_t last = --a->size;
+    if (row != last) {
+        mu_ecs_entity moved = a->entities[last];
+        a->entities[row]    = moved;
+        for (uint32_t c = 0u; c < a->col_count; ++c) {
+            uint32_t es   = a->col_sizes[c];
+            uint8_t* base = (uint8_t*)a->cols[c];
+            MU_MEMCPY(base + (size_t)row * (size_t)es,
+                      base + (size_t)last * (size_t)es, es);
+        }
+        uint32_t midx = mu_ecs_entity_index(moved);
+        a->pages[midx >> MU_ECS_PAGE_SHIFT][midx & MU_ECS_PAGE_MASK] = row;
+    }
+    a->pages[pg][slot] = UINT32_MAX;
+}
+
+MU_FORCE_INLINE void* mu_ecs_archetype_col(mu_ecs_archetype* a, uint32_t col_idx) {
+    MU_ASSERT(a && col_idx < a->col_count);
+    return a->cols[col_idx];
+}
+
+MU_FORCE_INLINE const void* mu_ecs_archetype_col_const(const mu_ecs_archetype* a, uint32_t col_idx) {
+    MU_ASSERT(a && col_idx < a->col_count);
+    return a->cols[col_idx];
+}
+
 #ifdef __cplusplus
 }
 #endif

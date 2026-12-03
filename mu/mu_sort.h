@@ -127,67 +127,152 @@ MU_INLINE void mu_radix_sort_u32_scratch(
     MU_ASSERT(tmp_keys != NULL);
     MU_ASSERT(payload == NULL || tmp_payload != NULL);
 
-    /* 1. Single sequential pass builds all 4 byte histograms (4 KB in L1d). */
-    uint32_t hist[4][256];
-    MU_MEMSET(hist, 0, sizeof(hist));
-
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        uint32_t k = keys[i];
-        ++hist[0][(k      ) & 0xffu];
-        ++hist[1][(k >>  8) & 0xffu];
-        ++hist[2][(k >> 16) & 0xffu];
-        ++hist[3][(k >> 24) & 0xffu];
-    }
-
     uint32_t* src_k = keys;
     uint32_t* dst_k = tmp_keys;
     uint32_t* src_p = payload;
     uint32_t* dst_p = tmp_payload;
     uint32_t  k0    = keys[0];
 
-    for (uint32_t pass = 0; pass < 4u; ++pass)
+    if (n >= 4096u)
     {
-        uint32_t shift = pass * 8u;
-        uint32_t b0    = (k0 >> shift) & 0xffu;
+        /* 11 + 11 + 10-bit 3-pass LSD radix (20 KB histogram fits inside 48 KB L1d,
+           cutting full-range 32-bit DRAM passes by 25% vs 4x8-bit). */
+        uint32_t h0[2048];
+        uint32_t h1[2048];
+        uint32_t h2[1024];
+        MU_MEMSET(h0, 0, sizeof(h0));
+        MU_MEMSET(h1, 0, sizeof(h1));
+        MU_MEMSET(h2, 0, sizeof(h2));
 
-        /* Skip uniform byte pass in O(1)! */
-        if (hist[pass][b0] == n)
-            continue;
-
-        uint32_t* count = hist[pass];
-        uint32_t  sum   = 0;
-        for (uint32_t d = 0; d < 256u; ++d)
+        uint32_t i = 0u;
+        for (; i + 1u < n; i += 2u)
         {
-            uint32_t c = count[d];
-            count[d]   = sum;
-            sum += c;
+            uint32_t a = keys[i];
+            uint32_t b = keys[i + 1u];
+            ++h0[a & 0x7ffu];
+            ++h1[(a >> 11) & 0x7ffu];
+            ++h2[a >> 22];
+            ++h0[b & 0x7ffu];
+            ++h1[(b >> 11) & 0x7ffu];
+            ++h2[b >> 22];
+        }
+        if (i < n)
+        {
+            uint32_t a = keys[i];
+            ++h0[a & 0x7ffu];
+            ++h1[(a >> 11) & 0x7ffu];
+            ++h2[a >> 22];
         }
 
-        if (src_p)
+        uint32_t* const hists[3]   = { h0, h1, h2 };
+        const uint32_t  sizes[3]   = { 2048u, 2048u, 1024u };
+        const uint32_t  shifts[3]  = { 0u, 11u, 22u };
+        const uint32_t  masks[3]   = { 0x7ffu, 0x7ffu, 0x3ffu };
+
+        for (uint32_t pass = 0; pass < 3u; ++pass)
         {
-            for (uint32_t i = 0; i < n; ++i)
+            uint32_t  shift = shifts[pass];
+            uint32_t  mask  = masks[pass];
+            uint32_t* count = hists[pass];
+            uint32_t  b0    = (k0 >> shift) & mask;
+            if (count[b0] == n)
+                continue;
+
+            uint32_t sz  = sizes[pass];
+            uint32_t sum = 0u;
+            for (uint32_t d = 0u; d < sz; ++d)
             {
-                uint32_t k  = src_k[i];
-                uint32_t at = count[(k >> shift) & 0xffu]++;
-                dst_k[at]   = k;
-                dst_p[at]   = src_p[i];
+                uint32_t c = count[d];
+                count[d]   = sum;
+                sum += c;
             }
-            MU_SWAP(uint32_t*, src_p, dst_p);
-        }
-        else
-        {
-            for (uint32_t i = 0; i < n; ++i)
+
+            if (src_p)
             {
-                uint32_t k  = src_k[i];
-                uint32_t at = count[(k >> shift) & 0xffu]++;
-                dst_k[at]   = k;
+                for (uint32_t j = 0u; j < n; ++j)
+                {
+                    if ((j & 15u) == 0u && j + 16u < n)
+                    {
+                        MU_PREFETCH_READ(&src_k[j + 16u], 1);
+                        MU_PREFETCH_READ(&src_p[j + 16u], 1);
+                    }
+                    uint32_t k  = src_k[j];
+                    uint32_t at = count[(k >> shift) & mask]++;
+                    dst_k[at]   = k;
+                    dst_p[at]   = src_p[j];
+                }
+                MU_SWAP(uint32_t*, src_p, dst_p);
             }
+            else
+            {
+                for (uint32_t j = 0u; j < n; ++j)
+                {
+                    if ((j & 15u) == 0u && j + 16u < n)
+                        MU_PREFETCH_READ(&src_k[j + 16u], 1);
+                    uint32_t k  = src_k[j];
+                    uint32_t at = count[(k >> shift) & mask]++;
+                    dst_k[at]   = k;
+                }
+            }
+            MU_SWAP(uint32_t*, src_k, dst_k);
         }
-        MU_SWAP(uint32_t*, src_k, dst_k);
+    }
+    else
+    {
+        /* Compact 4 KB 8-bit histogram wins for smaller arrays. */
+        uint32_t hist[4][256];
+        MU_MEMSET(hist, 0, sizeof(hist));
+
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            uint32_t k = keys[i];
+            ++hist[0][(k      ) & 0xffu];
+            ++hist[1][(k >>  8) & 0xffu];
+            ++hist[2][(k >> 16) & 0xffu];
+            ++hist[3][(k >> 24) & 0xffu];
+        }
+
+        for (uint32_t pass = 0; pass < 4u; ++pass)
+        {
+            uint32_t shift = pass * 8u;
+            uint32_t b0    = (k0 >> shift) & 0xffu;
+
+            if (hist[pass][b0] == n)
+                continue;
+
+            uint32_t* count = hist[pass];
+            uint32_t  sum   = 0;
+            for (uint32_t d = 0; d < 256u; ++d)
+            {
+                uint32_t c = count[d];
+                count[d]   = sum;
+                sum += c;
+            }
+
+            if (src_p)
+            {
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    uint32_t k  = src_k[i];
+                    uint32_t at = count[(k >> shift) & 0xffu]++;
+                    dst_k[at]   = k;
+                    dst_p[at]   = src_p[i];
+                }
+                MU_SWAP(uint32_t*, src_p, dst_p);
+            }
+            else
+            {
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    uint32_t k  = src_k[i];
+                    uint32_t at = count[(k >> shift) & 0xffu]++;
+                    dst_k[at]   = k;
+                }
+            }
+            MU_SWAP(uint32_t*, src_k, dst_k);
+        }
     }
 
-    /* If an odd number of passes executed, copy result back to caller buffer. */
     if (src_k != keys)
     {
         MU_MEMCPY(keys, src_k, (size_t)n * sizeof(uint32_t));
@@ -258,6 +343,11 @@ MU_INLINE void mu_radix_sort_u64_scratch(
         {
             for (uint32_t i = 0; i < n; ++i)
             {
+                if ((i & 7u) == 0u && i + 8u < n)
+                {
+                    MU_PREFETCH_READ(&src_k[i + 8u], 1);
+                    MU_PREFETCH_READ(&src_p[i + 8u], 1);
+                }
                 uint64_t k  = src_k[i];
                 uint32_t at = count[(uint32_t)((k >> shift) & 0xffull)]++;
                 dst_k[at]   = k;
@@ -269,6 +359,8 @@ MU_INLINE void mu_radix_sort_u64_scratch(
         {
             for (uint32_t i = 0; i < n; ++i)
             {
+                if ((i & 7u) == 0u && i + 8u < n)
+                    MU_PREFETCH_READ(&src_k[i + 8u], 1);
                 uint64_t k  = src_k[i];
                 uint32_t at = count[(uint32_t)((k >> shift) & 0xffull)]++;
                 dst_k[at]   = k;
@@ -437,6 +529,200 @@ MU_INLINE bool mu_radix_sort_f32(float* keys, uint32_t* payload, uint32_t n)
     }
 
     mu_radix_sort_f32_scratch(keys, payload, tmp_k, tmp_p, n);
+
+    MU_FREE(tmp_k);
+    MU_FREE(tmp_p);
+    return true;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Signed Integer & Double (IEEE-754 f64) Radix Sort
+ * -------------------------------------------------------------------------- */
+
+MU_INLINE void mu_radix_sort_i32_scratch(
+    int32_t*  MU_RESTRICT keys,
+    uint32_t* MU_RESTRICT payload,
+    uint32_t* MU_RESTRICT tmp_keys,
+    uint32_t* MU_RESTRICT tmp_payload,
+    uint32_t              n)
+{
+    if (n < 2u)
+        return;
+
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t u;
+        MU_MEMCPY(&u, &keys[i], sizeof(u));
+        tmp_keys[i] = u ^ UINT32_C(0x80000000);
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    typedef uint32_t __attribute__((__may_alias__)) mu_sort__u32_alias_i;
+    mu_sort__u32_alias_i* ukeys = (mu_sort__u32_alias_i*)keys;
+    MU_MEMCPY(ukeys, tmp_keys, (size_t)n * sizeof(uint32_t));
+    mu_radix_sort_u32_scratch((uint32_t*)ukeys, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t u = ukeys[i] ^ UINT32_C(0x80000000);
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#else
+    unsigned char* raw = (unsigned char*)keys;
+    MU_MEMCPY(raw, tmp_keys, (size_t)n * sizeof(uint32_t));
+    mu_radix_sort_u32_scratch((uint32_t*)(void*)raw, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t u;
+        MU_MEMCPY(&u, raw + (size_t)i * sizeof(uint32_t), sizeof(u));
+        u ^= UINT32_C(0x80000000);
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#endif
+}
+
+MU_INLINE bool mu_radix_sort_i32(int32_t* keys, uint32_t* payload, uint32_t n)
+{
+    if (n < 2u)
+        return true;
+
+    uint32_t* tmp_k = (uint32_t*)MU_MALLOC((size_t)n * sizeof(uint32_t));
+    uint32_t* tmp_p = payload ? (uint32_t*)MU_MALLOC((size_t)n * sizeof(uint32_t)) : NULL;
+    if (!tmp_k || (payload && !tmp_p))
+    {
+        MU_FREE(tmp_k);
+        MU_FREE(tmp_p);
+        return false;
+    }
+
+    mu_radix_sort_i32_scratch(keys, payload, tmp_k, tmp_p, n);
+
+    MU_FREE(tmp_k);
+    MU_FREE(tmp_p);
+    return true;
+}
+
+MU_INLINE void mu_radix_sort_i64_scratch(
+    int64_t*  MU_RESTRICT keys,
+    uint32_t* MU_RESTRICT payload,
+    uint64_t* MU_RESTRICT tmp_keys,
+    uint32_t* MU_RESTRICT tmp_payload,
+    uint32_t              n)
+{
+    if (n < 2u)
+        return;
+
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t u;
+        MU_MEMCPY(&u, &keys[i], sizeof(u));
+        tmp_keys[i] = u ^ UINT64_C(0x8000000000000000);
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    typedef uint64_t __attribute__((__may_alias__)) mu_sort__u64_alias_i;
+    mu_sort__u64_alias_i* ukeys = (mu_sort__u64_alias_i*)keys;
+    MU_MEMCPY(ukeys, tmp_keys, (size_t)n * sizeof(uint64_t));
+    mu_radix_sort_u64_scratch((uint64_t*)ukeys, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t u = ukeys[i] ^ UINT64_C(0x8000000000000000);
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#else
+    unsigned char* raw = (unsigned char*)keys;
+    MU_MEMCPY(raw, tmp_keys, (size_t)n * sizeof(uint64_t));
+    mu_radix_sort_u64_scratch((uint64_t*)(void*)raw, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t u;
+        MU_MEMCPY(&u, raw + (size_t)i * sizeof(uint64_t), sizeof(u));
+        u ^= UINT64_C(0x8000000000000000);
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#endif
+}
+
+MU_INLINE bool mu_radix_sort_i64(int64_t* keys, uint32_t* payload, uint32_t n)
+{
+    if (n < 2u)
+        return true;
+
+    uint64_t* tmp_k = (uint64_t*)MU_MALLOC((size_t)n * sizeof(uint64_t));
+    uint32_t* tmp_p = payload ? (uint32_t*)MU_MALLOC((size_t)n * sizeof(uint32_t)) : NULL;
+    if (!tmp_k || (payload && !tmp_p))
+    {
+        MU_FREE(tmp_k);
+        MU_FREE(tmp_p);
+        return false;
+    }
+
+    mu_radix_sort_i64_scratch(keys, payload, tmp_k, tmp_p, n);
+
+    MU_FREE(tmp_k);
+    MU_FREE(tmp_p);
+    return true;
+}
+
+MU_INLINE void mu_radix_sort_f64_scratch(
+    double*   MU_RESTRICT keys,
+    uint32_t* MU_RESTRICT payload,
+    uint64_t* MU_RESTRICT tmp_keys,
+    uint32_t* MU_RESTRICT tmp_payload,
+    uint32_t              n)
+{
+    if (n < 2u)
+        return;
+
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t u;
+        MU_MEMCPY(&u, &keys[i], sizeof(u));
+        uint64_t mask = (uint64_t)(-(int64_t)(u >> 63)) | UINT64_C(0x8000000000000000);
+        tmp_keys[i]   = u ^ mask;
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    typedef uint64_t __attribute__((__may_alias__)) mu_sort__u64_alias_d;
+    mu_sort__u64_alias_d* ukeys = (mu_sort__u64_alias_d*)keys;
+    MU_MEMCPY(ukeys, tmp_keys, (size_t)n * sizeof(uint64_t));
+    mu_radix_sort_u64_scratch((uint64_t*)ukeys, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t k    = ukeys[i];
+        uint64_t mask = ((k >> 63) - 1ull) | UINT64_C(0x8000000000000000);
+        uint64_t u    = k ^ mask;
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#else
+    unsigned char* raw = (unsigned char*)keys;
+    MU_MEMCPY(raw, tmp_keys, (size_t)n * sizeof(uint64_t));
+    mu_radix_sort_u64_scratch((uint64_t*)(void*)raw, payload, tmp_keys, tmp_payload, n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint64_t k;
+        MU_MEMCPY(&k, raw + (size_t)i * sizeof(uint64_t), sizeof(k));
+        uint64_t mask = ((k >> 63) - 1ull) | UINT64_C(0x8000000000000000);
+        uint64_t u    = k ^ mask;
+        MU_MEMCPY(&keys[i], &u, sizeof(u));
+    }
+#endif
+}
+
+MU_INLINE bool mu_radix_sort_f64(double* keys, uint32_t* payload, uint32_t n)
+{
+    if (n < 2u)
+        return true;
+
+    uint64_t* tmp_k = (uint64_t*)MU_MALLOC((size_t)n * sizeof(uint64_t));
+    uint32_t* tmp_p = payload ? (uint32_t*)MU_MALLOC((size_t)n * sizeof(uint32_t)) : NULL;
+    if (!tmp_k || (payload && !tmp_p))
+    {
+        MU_FREE(tmp_k);
+        MU_FREE(tmp_p);
+        return false;
+    }
+
+    mu_radix_sort_f64_scratch(keys, payload, tmp_k, tmp_p, n);
 
     MU_FREE(tmp_k);
     MU_FREE(tmp_p);

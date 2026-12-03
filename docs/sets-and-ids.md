@@ -294,7 +294,8 @@ stays visible and `largest_continuous_range` is always exact.
 
 High-performance SwissTable open-addressed maps and sets live in `mu_hash_table.h`
 (`mu_ht_*`, `MU_HT_DEFINE_MAP` / `MU_HT_DEFINE_SET`) and `mu_swiss_map.h`
-(`mu_swiss_map` + SoA `mu_dense_map`). Standalone minimalist `mu_hash64` lives in
+(`mu_swiss_map`, `mu_swiss_set` + SoA `mu_dense_map`, 64B cache-aligned with
+lookup prefetching). Standalone minimalist `mu_hash64` lives in
 `mu_min_containers.h` ([containers.md](containers.md)), and static-key `mu_phf`
 minimal perfect hash lives in `mu_perfect_hash.h`.
 
@@ -524,3 +525,19 @@ mu_chunked_u32_array_clear(&pool, &arr); /* chunks return to the pool  */
 - Typical use: per-entity children lists, per-node edge lists, tagged
   buckets — many small lists with big aggregate churn, without one-alloc-per-
   list overhead.
+
+---
+
+## Phase 3 Data-Oriented Containers
+
+- **`mu/mu_bplus_tree.h` (`mu_bplus_tree`)**: 256B (4-cache-line) node-pool
+  B+ tree (`uint64_t -> uint64_t`, order 15/16) with leaf `prev`/`next` cursor
+  links for cache-local ordered range scans without pointer-chasing malloc.
+- **`mu/mu_stable_vec.h` (`mu_stable_vec`)**: Exponential `64 << k` aligned
+  chunk-directory vector resolving `index -> ptr` via BSR/CLZ without integer
+  division or element relocation on growth.
+- **`mu/mu_handle_pool.h` (`mu_handle_pool`)**: 64-bit generational resource
+  handles (`gen >= 1 | slot`) with FIFO quarantine freelist and dense packed
+  iteration.
+- **`mu/mu_columnar.h` (`mu_col_table`)**: Up to 16 typed 64B-aligned SoA
+  columns in one contiguous slab with `mu_simd` reductions and filter kernels.

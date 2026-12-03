@@ -12,7 +12,7 @@ Everything is `static inline`; config macros and allocation hooks come first:
 #define MU_ECS_ENTITY_GENERATION_BITS 8u    /* staleness guard width     */
 #define MU_ECS_INLINE_MASK_WORDS      0u    /* inline component masks    */
 
-#define MU_ECS_MALLOC / MU_ECS_FREE / MU_ECS_REALLOC  /* override as needed */
+#define MU_MALLOC / MU_FREE / MU_REALLOC / MU_CACHE_ALIGNED_MALLOC  /* override as needed */
 ```
 
 Entity handles pack `(index, generation)` into 32 bits: 22-bit index,
@@ -223,21 +223,32 @@ mu_ecs_world_free(&w);
 
 ```c
 mu_ecs_world w;
-mu_ecs_world_init(&w);
+mu_ecs_world_init(&w, 32);
 
 mu_ecs_pool pool;
 mu_ecs_pool_init(&pool, sizeof(Velocity));
-mu_ecs_resource_registry_set_pool(&w.registry, KIND_VELOCITY, &pool);
 
-mu_ecs_entity entities[128];
-mu_ecs_prefab_spawn(&w, &velocity_prefab, entities, 128);
-
-for(uint32_t i = 0; i < mu_ecs_pool_has ? : 0; ++i)
+for(uint32_t i = 0; i < pool.size; ++i)
 {
     /* iterate pool dense storage for system updates */
 }
 
+mu_ecs_pool_free(&pool);
 mu_ecs_world_free(&w);
+```
+
+---
+
+## Paged sparse pools (`mu_ecs_paged_pool`) & SoA archetypes (`mu_ecs_archetype`)
+
+- **`mu_ecs_paged_pool`**: EnTT-style 1024-entry lazy sparse pages (`4 KB` per
+  populated ID band via `idx >> 10`) paired with cache-line-aligned dense
+  `entities[]` / `data[]` arrays. Avoids `O(max_entity_index)` memory waste for
+  sparse or high-index entity populations.
+- **`mu_ecs_archetype`**: Single 64B-aligned SoA slab storing up to 16 typed
+  component columns (`mu_ecs_archetype_col`) alongside paged sparse
+  entity-to-row indirection, enabling zero-indirection SIMD multi-component
+  scans with O(1) swap-remove.
 ```
 
 ### Design notes

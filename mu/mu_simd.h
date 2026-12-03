@@ -40,6 +40,9 @@
  * general-purpose wrapper nobody can optimise through.
  * -------------------------------------------------------------------------- */
 
+#if defined(__AVX2__)
+#  define MU_SIMD_AVX2 1
+#endif
 #if defined(__AVX__)
 #  define MU_SIMD_AVX  1
 #  define MU_SIMD_SSE2 1
@@ -1011,4 +1014,534 @@ MU_INLINE void mu_f32x8_transpose8(mu_f32x8 r[8])
         r[i] = mu_f32x8_set(t[0][i], t[1][i], t[2][i], t[3][i],
                             t[4][i], t[5][i], t[6][i], t[7][i]);
 #endif
+}
+
+/* ========================================================================== *
+ * 3. Portable 4-wide & 8-wide 32-bit Integer SIMD (`mu_i32x4`, `mu_i32x8`)
+ * ========================================================================== */
+
+typedef union mu_i32x4
+{
+    int32_t  m[4];
+    uint32_t u[4];
+#if defined(MU_SIMD_SSE2)
+    __m128i v;
+#elif defined(MU_SIMD_NEON)
+    int32x4_t v;
+#endif
+} mu_i32x4;
+
+MU_INLINE mu_i32x4 mu_i32x4_zero(void)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_setzero_si128();
+#elif defined(MU_SIMD_NEON)
+    r.v = vdupq_n_s32(0);
+#else
+    r.m[0] = r.m[1] = r.m[2] = r.m[3] = 0;
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_set1(int32_t s)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_set1_epi32(s);
+#elif defined(MU_SIMD_NEON)
+    r.v = vdupq_n_s32(s);
+#else
+    r.m[0] = r.m[1] = r.m[2] = r.m[3] = s;
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_set(int32_t a, int32_t b, int32_t c, int32_t d)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_setr_epi32(a, b, c, d);
+#else
+    r.m[0] = a; r.m[1] = b; r.m[2] = c; r.m[3] = d;
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_load(const int32_t* p)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_loadu_si128((const __m128i*)p);
+#elif defined(MU_SIMD_NEON)
+    r.v = vld1q_s32(p);
+#else
+    MU_MEMCPY(r.m, p, sizeof(r.m));
+#endif
+    return r;
+}
+
+MU_INLINE void mu_i32x4_store(int32_t* p, mu_i32x4 a)
+{
+#if defined(MU_SIMD_SSE2)
+    _mm_storeu_si128((__m128i*)p, a.v);
+#elif defined(MU_SIMD_NEON)
+    vst1q_s32(p, a.v);
+#else
+    MU_MEMCPY(p, a.m, sizeof(a.m));
+#endif
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_add(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_add_epi32(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vaddq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = a.u[i] + b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_sub(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_sub_epi32(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vsubq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = a.u[i] - b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_cmpeq(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_cmpeq_epi32(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vreinterpretq_s32_u32(vceqq_s32(a.v, b.v));
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = (a.m[i] == b.m[i]) ? UINT32_MAX : 0u;
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_cmpgt(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_cmpgt_epi32(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vreinterpretq_s32_u32(vcgtq_s32(a.v, b.v));
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = (a.m[i] > b.m[i]) ? UINT32_MAX : 0u;
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_and(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_and_si128(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vandq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = a.u[i] & b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_or(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_or_si128(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vorrq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = a.u[i] | b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_xor(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(MU_SIMD_SSE2)
+    r.v = _mm_xor_si128(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = veorq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = a.u[i] ^ b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_mul(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(__SSE4_1__)
+    r.v = _mm_mullo_epi32(a.v, b.v);
+#elif defined(MU_SIMD_NEON)
+    r.v = vmulq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.u[i] = a.u[i] * b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE int mu_i32x4_movemask(mu_i32x4 mask)
+{
+#if defined(MU_SIMD_SSE2)
+    return _mm_movemask_ps(_mm_castsi128_ps(mask.v));
+#else
+    int m = 0;
+    for (int i = 0; i < 4; ++i)
+        m |= (int)((mask.u[i] >> 31) << i);
+    return m;
+#endif
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_min(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(__SSE4_1__)
+    r.v = _mm_min_epi32(a.v, b.v);
+#elif defined(MU_SIMD_SSE2)
+    __m128i mask = _mm_cmpgt_epi32(b.v, a.v);
+    r.v = _mm_or_si128(_mm_and_si128(mask, a.v), _mm_andnot_si128(mask, b.v));
+#elif defined(MU_SIMD_NEON)
+    r.v = vminq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.m[i] = (a.m[i] < b.m[i]) ? a.m[i] : b.m[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x4 mu_i32x4_max(mu_i32x4 a, mu_i32x4 b)
+{
+    mu_i32x4 r;
+#if defined(__SSE4_1__)
+    r.v = _mm_max_epi32(a.v, b.v);
+#elif defined(MU_SIMD_SSE2)
+    __m128i mask = _mm_cmpgt_epi32(a.v, b.v);
+    r.v = _mm_or_si128(_mm_and_si128(mask, a.v), _mm_andnot_si128(mask, b.v));
+#elif defined(MU_SIMD_NEON)
+    r.v = vmaxq_s32(a.v, b.v);
+#else
+    for (int i = 0; i < 4; ++i) r.m[i] = (a.m[i] > b.m[i]) ? a.m[i] : b.m[i];
+#endif
+    return r;
+}
+
+typedef union mu_i32x8
+{
+    int32_t  m[8];
+    uint32_t u[8];
+    struct { mu_i32x4 lo, hi; } half;
+#if defined(MU_SIMD_AVX2)
+    __m256i v;
+#endif
+} mu_i32x8;
+
+MU_INLINE mu_i32x8 mu_i32x8_zero(void)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_setzero_si256();
+#else
+    r.half.lo = mu_i32x4_zero();
+    r.half.hi = mu_i32x4_zero();
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_set1(int32_t s)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_set1_epi32(s);
+#else
+    r.half.lo = mu_i32x4_set1(s);
+    r.half.hi = mu_i32x4_set1(s);
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_load(const int32_t* p)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_loadu_si256((const __m256i*)p);
+#else
+    r.half.lo = mu_i32x4_load(p);
+    r.half.hi = mu_i32x4_load(p + 4);
+#endif
+    return r;
+}
+
+MU_INLINE void mu_i32x8_store(int32_t* p, mu_i32x8 a)
+{
+#if defined(MU_SIMD_AVX2)
+    _mm256_storeu_si256((__m256i*)p, a.v);
+#else
+    mu_i32x4_store(p, a.half.lo);
+    mu_i32x4_store(p + 4, a.half.hi);
+#endif
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_add(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_add_epi32(a.v, b.v);
+#else
+    r.half.lo = mu_i32x4_add(a.half.lo, b.half.lo);
+    r.half.hi = mu_i32x4_add(a.half.hi, b.half.hi);
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_sub(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_sub_epi32(a.v, b.v);
+#else
+    r.half.lo = mu_i32x4_sub(a.half.lo, b.half.lo);
+    r.half.hi = mu_i32x4_sub(a.half.hi, b.half.hi);
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_mul(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_mullo_epi32(a.v, b.v);
+#else
+    for (int i = 0; i < 8; ++i) r.u[i] = a.u[i] * b.u[i];
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_min(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_min_epi32(a.v, b.v);
+#else
+    r.half.lo = mu_i32x4_min(a.half.lo, b.half.lo);
+    r.half.hi = mu_i32x4_min(a.half.hi, b.half.hi);
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_max(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_max_epi32(a.v, b.v);
+#else
+    r.half.lo = mu_i32x4_max(a.half.lo, b.half.lo);
+    r.half.hi = mu_i32x4_max(a.half.hi, b.half.hi);
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_cmpeq(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_cmpeq_epi32(a.v, b.v);
+#else
+    r.half.lo = mu_i32x4_cmpeq(a.half.lo, b.half.lo);
+    r.half.hi = mu_i32x4_cmpeq(a.half.hi, b.half.hi);
+#endif
+    return r;
+}
+
+MU_INLINE mu_i32x8 mu_i32x8_cmpgt(mu_i32x8 a, mu_i32x8 b)
+{
+    mu_i32x8 r;
+#if defined(MU_SIMD_AVX2)
+    r.v = _mm256_cmpgt_epi32(a.v, b.v);
+#else
+    r.half.lo = mu_i32x4_cmpgt(a.half.lo, b.half.lo);
+    r.half.hi = mu_i32x4_cmpgt(a.half.hi, b.half.hi);
+#endif
+    return r;
+}
+
+MU_INLINE int mu_i32x8_movemask(mu_i32x8 mask)
+{
+#if defined(MU_SIMD_AVX2)
+    return _mm256_movemask_ps(_mm256_castsi256_ps(mask.v));
+#else
+    int m = 0;
+    for (int i = 0; i < 8; ++i)
+        m |= (int)((mask.u[i] >> 31) << i);
+    return m;
+#endif
+}
+
+/* ========================================================================== *
+ * 4. Vectorized Contiguous Array Kernels (Reductions & Prefix Scan)
+ * ========================================================================== */
+
+MU_INLINE float mu_simd_sum_f32(const float* a, uint32_t n)
+{
+    if (!a || n == 0u)
+        return 0.0f;
+
+    mu_f32x8 s0 = mu_f32x8_zero();
+    mu_f32x8 s1 = mu_f32x8_zero();
+    mu_f32x8 s2 = mu_f32x8_zero();
+    mu_f32x8 s3 = mu_f32x8_zero();
+
+    uint32_t i = 0u;
+    for (; i + 32u <= n; i += 32u)
+    {
+        s0 = mu_f32x8_add(s0, mu_f32x8_load(a + i));
+        s1 = mu_f32x8_add(s1, mu_f32x8_load(a + i + 8u));
+        s2 = mu_f32x8_add(s2, mu_f32x8_load(a + i + 16u));
+        s3 = mu_f32x8_add(s3, mu_f32x8_load(a + i + 24u));
+    }
+    s0 = mu_f32x8_add(mu_f32x8_add(s0, s1), mu_f32x8_add(s2, s3));
+    for (; i + 8u <= n; i += 8u)
+        s0 = mu_f32x8_add(s0, mu_f32x8_load(a + i));
+
+    float total = mu_f32x8_hadd(s0);
+    for (; i < n; ++i)
+        total += a[i];
+    return total;
+}
+
+MU_INLINE float mu_simd_dot_f32(const float* MU_RESTRICT a, const float* MU_RESTRICT b, uint32_t n)
+{
+    if (!a || !b || n == 0u)
+        return 0.0f;
+
+    mu_f32x8 s0 = mu_f32x8_zero();
+    mu_f32x8 s1 = mu_f32x8_zero();
+    uint32_t i  = 0u;
+    for (; i + 16u <= n; i += 16u)
+    {
+        s0 = mu_f32x8_fmadd(mu_f32x8_load(a + i), mu_f32x8_load(b + i), s0);
+        s1 = mu_f32x8_fmadd(mu_f32x8_load(a + i + 8u), mu_f32x8_load(b + i + 8u), s1);
+    }
+    s0 = mu_f32x8_add(s0, s1);
+    for (; i + 8u <= n; i += 8u)
+        s0 = mu_f32x8_fmadd(mu_f32x8_load(a + i), mu_f32x8_load(b + i), s0);
+
+    float total = mu_f32x8_hadd(s0);
+    for (; i < n; ++i)
+        total += a[i] * b[i];
+    return total;
+}
+
+MU_INLINE void mu_simd_minmax_f32(const float* a, uint32_t n, float* out_min, float* out_max)
+{
+    if (!a || n == 0u)
+        return;
+
+    float lo = a[0];
+    float hi = a[0];
+    mu_f32x8 vmin = mu_f32x8_set1(lo);
+    mu_f32x8 vmax = mu_f32x8_set1(hi);
+
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u)
+    {
+        mu_f32x8 v = mu_f32x8_load(a + i);
+        vmin = mu_f32x8_min(vmin, v);
+        vmax = mu_f32x8_max(vmax, v);
+    }
+    for (int lane = 0; lane < 8; ++lane)
+    {
+        if (vmin.m[lane] < lo) lo = vmin.m[lane];
+        if (vmax.m[lane] > hi) hi = vmax.m[lane];
+    }
+    for (; i < n; ++i)
+    {
+        if (a[i] < lo) lo = a[i];
+        if (a[i] > hi) hi = a[i];
+    }
+    if (out_min) *out_min = lo;
+    if (out_max) *out_max = hi;
+}
+
+/* Vectorized sequential inclusive or exclusive prefix sum (`out` may alias `in`). */
+MU_INLINE uint32_t mu_simd_prefix_sum_u32(
+    const uint32_t* in, uint32_t* out, uint32_t n, bool inclusive)
+{
+    if (!in || !out || n == 0u)
+        return 0u;
+
+    uint32_t carry = 0u;
+    uint32_t i     = 0u;
+
+#if defined(MU_SIMD_AVX2)
+    for (; i + 8u <= n; i += 8u)
+    {
+        __m256i x = _mm256_loadu_si256((const __m256i*)(in + i));
+        /* Hillis-Steele intra-128b lane scan */
+        __m256i s = _mm256_add_epi32(x, _mm256_slli_si256(x, 4));
+        s = _mm256_add_epi32(s, _mm256_slli_si256(s, 8));
+        /* Propagate lane 3 into upper 128b lane */
+        __m256i lo_sum = _mm256_permute4x64_epi64(s, 0x55); /* broadcast dwords 2,3 */
+        __m256i upper  = _mm256_blend_epi32(_mm256_setzero_si256(),
+                                            _mm256_shuffle_epi32(lo_sum, 0xFF), 0xF0);
+        s = _mm256_add_epi32(s, upper);
+        __m256i inc = _mm256_add_epi32(s, _mm256_set1_epi32((int32_t)carry));
+        carry = (uint32_t)_mm256_extract_epi32(inc, 7);
+
+        if (inclusive)
+        {
+            _mm256_storeu_si256((__m256i*)(out + i), inc);
+        }
+        else
+        {
+            __m256i exc = _mm256_sub_epi32(inc, x);
+            _mm256_storeu_si256((__m256i*)(out + i), exc);
+        }
+    }
+#elif defined(MU_SIMD_SSE2)
+    for (; i + 4u <= n; i += 4u)
+    {
+        __m128i x = _mm_loadu_si128((const __m128i*)(in + i));
+        __m128i s = _mm_add_epi32(x, _mm_slli_si128(x, 4));
+        s = _mm_add_epi32(s, _mm_slli_si128(s, 8));
+        __m128i inc = _mm_add_epi32(s, _mm_set1_epi32((int32_t)carry));
+        uint32_t lanes[4];
+        _mm_storeu_si128((__m128i*)lanes, inc);
+        carry = lanes[3];
+        if (inclusive)
+            _mm_storeu_si128((__m128i*)(out + i), inc);
+        else
+            _mm_storeu_si128((__m128i*)(out + i), _mm_sub_epi32(inc, x));
+    }
+#endif
+
+    for (; i < n; ++i)
+    {
+        uint32_t v = in[i];
+        if (inclusive)
+        {
+            carry += v;
+            out[i] = carry;
+        }
+        else
+        {
+            out[i] = carry;
+            carry += v;
+        }
+    }
+    return carry;
 }
