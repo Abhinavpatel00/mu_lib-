@@ -172,7 +172,7 @@ for(uint32_t i = 0; i < set.count; ++i)
   not preserved (it never is in a sparse set).
 - Capacity is fixed at init (max value + 1); sparse array is allocated for
   the whole range up front. For huge ID spaces use `mu_bulk_storage`
-  handles or `mu_hash32` instead.
+  handles or `mu_ht_u64` / `mu_swiss_map` instead.
 
 ---
 
@@ -290,81 +290,75 @@ stays visible and `largest_continuous_range` is always exact.
 
 ---
 
-## Hash tables (u64 key → value)
+## Hash tables (`mu_hash_table.h` & `mu_swiss_map.h`)
 
-Two fixed-capacity linear-probing tables live in `mu_hash_table.h`, the
-tombstoning `mu_hash64` in `mu_min_containers.h`
-([containers.md](containers.md)), and the static-key `mu_phf` minimal perfect
-hash in `mu_perfect_hash.h`.
+High-performance SwissTable open-addressed maps and sets live in `mu_hash_table.h`
+(`mu_ht_*`, `MU_HT_DEFINE_MAP` / `MU_HT_DEFINE_SET`) and `mu_swiss_map.h`
+(`mu_swiss_map` + SoA `mu_dense_map`). Standalone minimalist `mu_hash64` lives in
+`mu_min_containers.h` ([containers.md](containers.md)), and static-key `mu_phf`
+minimal perfect hash lives in `mu_perfect_hash.h`.
 
-### `hash_t` — quick u64→u64 (header-only, no asserts)
+### `mu_ht_*` (`mu_hash_table.h`) — generic & built-in SwissTable maps and sets
 
-```c
-hash_t h;
-hash_init(&h, 1024);
-hash_put(&h, key, value);
-uint64_t v = hash_get(&h, key, default_value);
-hash_free(&h);
-```
+- **7-bit H2 metadata fingerprints + triangular probing** via SSE2 (16-wide),
+  ARM NEON (16-wide), or portable 64-bit SWAR (8-wide; force via `MU_HT_NO_SIMD`).
+- **Up to 87.5% (7/8) load factor** with tombstone-free fast deletion via
+  `was_never_full`.
+- **Single contiguous heap allocation** (`ctrl + keys + vals`), zero allocation
+  on `init`, and arbitrary keys (including `0` and `UINT64_MAX`).
+- **Built-in wyhash-inspired 64-bit hashing** (`mu_hash_u64`, `mu_hash_u32`,
+  `mu_hash_i64`, `mu_hash_ptr`, `mu_hash_bytes`, `mu_hash_str`) + per-table seed.
+- **Custom allocators** (`mu_ht_alloc` with `ctx` and sized `free`) and
+  optional destructor hooks (`MU_HT_DEFINE_MAP_EX` / `MU_HT_DEFINE_SET_EX`).
 
-Minimal: no count tracking, no removal, no resize — keys must never equal
-`HASH_EMPTY` (0). Keys are mixed with a Murmur3-style finalizer
-(`hash_u64`) before indexing.
-
-### `mu_hash32_t` — owning u64→u32, fixed capacity
-
-The "honest" version: allocates its arrays, tracks `count`, supports
-removal, returns success/failure instead of magic 0s.
-
-```c
-mu_hash32_t h;
-mu_hash32_init(&h, 1024);            /* false on OOM              */
-mu_hash32_set(&h, key, value);       /* insert or overwrite       */
-uint32_t out;
-mu_hash32_get(&h, key, &out);        /* true/false — no magic 0   */
-mu_hash32_contains(&h, key);
-mu_hash32_remove(&h, key);           /* backshift repair          */
-mu_hash32_count(&h); mu_hash32_capacity(&h); mu_hash32_empty(&h);
-mu_hash32_clear(&h);
-mu_hash32_destroy(&h);
-```
-
-- Keys must not equal `MU_HASH_UNUSED` (`0xFFFFFFFFFFFFFFFF`).
-- `set` asserts `count < capacity` — full tables are a capacity-planning
-  bug, not a resize trigger.
-- **Removal uses backshift repair**: after blanking a slot, the rest of the
-  cluster is reinserted so later lookups can't be broken by a hole:
-
-```
-Before:            remove K1 naively:     after repair:
-[K1][K2][K3][--]   [--][K2][K3][--]       [K2][K3][--][--]
-                   lookup(K3) fails!
-```
-
-### `mu_hash32_static_t` — non-owning, caller-provided memory
+Built-in types (disable with `#define MU_HT_NO_BUILTINS`):
+- Maps: `mu_ht_u64` (`u64 -> u64`), `mu_ht_i64` (`i64 -> i64`), `mu_ht_u32`
+  (`u32 -> u32`), `mu_ht_u64_u32` (`u64 -> u32`), `mu_ht_ptr` (`const void* -> void*`),
+  `mu_ht_str` (`const char* -> void*`).
+- Sets: `mu_ht_u64_set` (`u64`), `mu_ht_str_set` (`const char*`).
 
 ```c
-uint64_t keys[256]; uint32_t vals[256];
-mu_hash32_static_t h;
-mu_hash32_static_init(&h, keys, vals, 256);
-mu_hash32_static_set(&h, key, value);
-uint32_t v = mu_hash32_static_get(&h, key);   /* 0 if missing */
-mu_hash32_static_clear(&h);
+/* Built-in string -> void* map */
+mu_ht_str_t map;
+mu_ht_str_init(&map);
+mu_ht_str_put(&map, "answer", (void*)(uintptr_t)42);
+void** val = mu_ht_str_get(&map, "answer");
+mu_ht_str_del(&map, "answer");
+mu_ht_str_destroy(&map);
+
+/* Typed generic map */
+static inline uint64_t my_hash(int k, uint64_t seed) { return mu_hash_u64((uint64_t)k, seed); }
+static inline bool my_eq(int a, int b) { return a == b; }
+MU_HT_DEFINE_MAP(my_imap, int, double, my_hash, my_eq)
+
+my_imap_t imap;
+my_imap_init(&imap);
+my_imap_entry_t e = my_imap_entry(&imap, 7); /* single-lookup insert-if-absent */
+if (e.inserted) *e.val = 3.14;
+MU_HT_FOREACH(&imap, i) {
+    if (imap.keys[i] < 0) my_imap_del_at(&imap, i);
+}
+my_imap_destroy(&imap);
 ```
 
-Zero allocation, no growth, no removal. Ideal for hot-path resource lookup
-(texture_id, mesh_id) where malloc is a sin and capacity is known.
-Note: `get` returns 0 for missing keys — don't store 0 as a meaningful value.
+### `mu_swiss_map` & `mu_dense_map` (`mu_swiss_map.h`)
+
+- `mu_swiss_map`: `uint64_t -> uint64_t` SwissTable supporting both single
+  contiguous owned allocation (`mu_swiss_map_init`) and caller-owned static
+  buffers (`mu_swiss_map_init_static`).
+- `mu_dense_map`: `uint64_t -> uint64_t` `ankerl::unordered_dense`-style map
+  with contiguous `keys[0..count)` / `values[0..count)` for branchless linear
+  iteration and O(1) swap-erase.
 
 ### Which one
 
 | Need | Use |
 |---|---|
-| One-shot scratch map | `hash_t` |
-| General owned map, deletions | `mu_hash32_t` |
-| Fixed memory, hottest path | `mu_hash32_static_t` |
-| u64 values, tombstones, rehash | `mu_hash64` (min_containers) |
-| Static keys, O(1) perfect lookup | `mu_phf` (perfect_hash) |
+| General typed map / set, strings, destructors, allocators | `mu_ht_*` / `MU_HT_DEFINE_MAP` (`mu_hash_table.h`) |
+| Fixed caller-owned buffer, `u64 -> u64` | `mu_swiss_map_init_static` (`mu_swiss_map.h`) |
+| Dense SoA `u64 -> u64` iteration + lookup | `mu_dense_map` (`mu_swiss_map.h`) |
+| Minimal standalone header without `mu.h` | `mu_hash64` (`mu_min_containers.h`) |
+| Static keys, O(1) perfect lookup | `mu_phf` (`mu_perfect_hash.h`) |
 
 ### `mu_phf` — runtime u64 minimal perfect hash
 
@@ -401,9 +395,9 @@ mu_phf_destroy(&phf);
 - `mu_phf_count`, `mu_phf_bucket_count`, `mu_phf_seed`, and `mu_phf_empty`
   expose metadata.
 
-Use this instead of `mu_hash64` when the key set is known at load time and
+Use this instead of `mu_ht_u64` / `mu_swiss_map` when the key set is known at load time and
 lookup speed or memory predictability matters. For mutable maps, byte keys,
-or iteration, use `mu_hash64` / `mu_hash32_t`.
+or iteration, use `mu_ht_*` (`mu_hash_table.h`) or `mu_dense_map` (`mu_swiss_map.h`).
 
 ---
 

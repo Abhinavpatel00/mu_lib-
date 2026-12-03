@@ -1,585 +1,1045 @@
-
 #pragma once
+#ifndef MU_HASH_TABLE_H
+#define MU_HASH_TABLE_H
+
+/*
+ * mu_hash_table.h — High-Performance SwissTable Hash Table & Set for mylib
+ *
+ * Features:
+ *   - SwissTable open-addressing with 7-bit H2 metadata fingerprints & triangular probing
+ *   - SIMD group probing (x86 SSE2, ARM NEON) with portable 64-bit SWAR fallback
+ *   - Up to 87.5% (7/8) load factor with tombstone-free fast deletion via was_never_full
+ *   - Single contiguous heap allocation (ctrl + keys + vals) with zero allocation on init
+ *   - Built-in wyhash/rapidhash-inspired 64-bit hashing + per-table seed (HashDoS resistant)
+ *   - Type-safe generic macro instantiation for Maps and Sets (MU_HT_DEFINE_MAP / MU_HT_DEFINE_SET)
+ *   - Optional key/value destructor hooks (MU_HT_DEFINE_MAP_EX / MU_HT_DEFINE_SET_EX)
+ *   - Single-lookup Entry API (insert-if-absent), safe deletion during iteration, cloning
+ *   - Custom allocator interface with context pointer & sized-free (arena/slab friendly)
+ *   - Ready-to-use built-in types (mu_ht_u64, mu_ht_i64, mu_ht_u32, mu_ht_u64_u32,
+ *     mu_ht_ptr, mu_ht_str, mu_ht_u64_set, mu_ht_str_set)
+ *
+ * Configuration macros (define before including mu_hash_table.h / mu.h):
+ *   MU_HT_NO_SIMD      - Disable SSE2/NEON and force portable 64-bit SWAR probing
+ *   MU_HT_NO_BUILTINS  - Do not instantiate built-in mu_ht_* map/set types
+ *   MU_HT_SEED         - Fixed default seed expression (overrides ASLR stack seeding)
+ */
 
 #include "mu_common.h"
 
-typedef struct
-{
-    uint32_t  capacity;
-    uint32_t  count;
-    uint64_t* keys;
-    uint64_t* values;
-} hash_t;
+#if !defined(MU_HT_NO_SIMD) && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))))
+#  include <emmintrin.h>
+#  define MU_HT_USE_SSE2    1
+#  define MU_HT_GROUP_WIDTH 16u
+#elif !defined(MU_HT_NO_SIMD) && (defined(__ARM_NEON) || defined(__aarch64__))
+#  include <arm_neon.h>
+#  define MU_HT_USE_NEON    1
+#  define MU_HT_GROUP_WIDTH 16u
+#else
+#  define MU_HT_USE_SWAR    1
+#  define MU_HT_GROUP_WIDTH 8u
+#endif
 
-#define HASH_EMPTY 0
+MU_BEGIN_EXTERN_C
 
-// ------------------------------------------------------------
-// Simple mix (not crypto, just decent)
-// ------------------------------------------------------------
-MU_INLINE uint64_t hash_u64(uint64_t x)
+/* -------------------------------------------------------------------------- */
+/* Control Bytes & Bitwise Helpers                                            */
+/* -------------------------------------------------------------------------- */
+
+#define MU_HT_CTRL_EMPTY   ((uint8_t)0x80u)
+#define MU_HT_CTRL_DELETED ((uint8_t)0xFEu)
+
+typedef uint32_t mu_ht_mask_t;
+
+MU_INLINE uint32_t mu_ht__ctz32(uint32_t x)
 {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
+    MU_ASSERT(x != 0u);
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(x);
+#else
+    return mu_trailing_zeroes_u32(x);
+#endif
 }
 
-// ------------------------------------------------------------
-MU_INLINE void hash_init(hash_t* h, uint32_t cap)
+MU_INLINE uint32_t mu_ht__clz32(uint32_t x)
 {
-    h->capacity = cap;
-    h->count    = 0;
-    h->keys     = (uint64_t*)MU_CALLOC(cap, sizeof(uint64_t));
-    h->values   = (uint64_t*)MU_CALLOC(cap, sizeof(uint64_t));
+    MU_ASSERT(x != 0u);
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_clz(x);
+#else
+    return mu_leading_zeroes_u32(x);
+#endif
 }
 
-// ------------------------------------------------------------
-MU_INLINE void hash_free(hash_t* h)
+/* -------------------------------------------------------------------------- */
+/* High-Quality 64-bit Hashing (wyhash / rapidhash-inspired)                  */
+/* -------------------------------------------------------------------------- */
+
+MU_INLINE uint64_t mu_hash__mum(uint64_t a, uint64_t b)
 {
-    MU_FREE(h->keys);
-    MU_FREE(h->values);
+#if defined(__SIZEOF_INT128__)
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+    uint64_t ha  = a >> 32, hb = b >> 32;
+    uint64_t la  = (uint32_t)a, lb = (uint32_t)b;
+    uint64_t rh  = ha * hb;
+    uint64_t rm0 = ha * lb;
+    uint64_t rm1 = hb * la;
+    uint64_t rl  = la * lb;
+    uint64_t t   = rl + (rm0 << 32);
+    uint64_t c   = t < rl ? 1ULL : 0ULL;
+    uint64_t lo  = t + (rm1 << 32);
+    c           += lo < t ? 1ULL : 0ULL;
+    uint64_t hi  = rh + (rm0 >> 32) + (rm1 >> 32) + c;
+    return lo ^ hi;
+#endif
 }
 
-// ------------------------------------------------------------
-// Linear probing
-//
-// index = hash % capacity
-// if collision → move forward
-//
-// Worst case: O(n)
-// Average: O(1)
-// ------------------------------------------------------------
-// ------------------------------------------------------------
-// Division-free initial bucket + branchless linear-probe step
-// (Daniel Lemire fastrange32 — zero hardware `div` instructions!)
-// ------------------------------------------------------------
-MU_INLINE uint32_t mu_hash_index_fast(uint64_t h, uint32_t cap)
+MU_INLINE uint64_t mu_hash__read64(const uint8_t *p)
 {
-    if ((cap & (cap - 1u)) == 0u)
-        return (uint32_t)h & (cap - 1u);
-    return (uint32_t)(((uint64_t)(uint32_t)(h ^ (h >> 32)) * (uint64_t)cap) >> 32);
+    uint64_t v;
+    MU_MEMCPY(&v, p, sizeof(v));
+    return v;
 }
 
-MU_INLINE uint32_t mu_hash_step_next(uint32_t i, uint32_t cap)
+MU_INLINE uint64_t mu_hash__read32(const uint8_t *p)
 {
-    ++i;
-    return (i == cap) ? 0u : i;
+    uint32_t v;
+    MU_MEMCPY(&v, p, sizeof(v));
+    return (uint64_t)v;
 }
 
-MU_INLINE uint32_t hash_find_slot(hash_t* h, uint64_t key)
+MU_INLINE uint64_t mu_hash_u64(uint64_t x, uint64_t seed)
 {
-    uint32_t cap = h->capacity;
-    uint32_t i   = mu_hash_index_fast(hash_u64(key), cap);
-
-    while(h->keys[i] != HASH_EMPTY && h->keys[i] != key)
-    {
-        i = mu_hash_step_next(i, cap);
-    }
-
-    return i;
+    return mu_hash__mum(x ^ (seed ^ UINT64_C(0xa0761d6478bd642f)), UINT64_C(0xe7037ed1a0b428db));
 }
 
-// ------------------------------------------------------------
-MU_INLINE void hash_put(hash_t* h, uint64_t key, uint64_t value)
+MU_INLINE uint64_t mu_hash_u32(uint32_t x, uint64_t seed)
 {
-    uint32_t i = hash_find_slot(h, key);
-
-    if(h->keys[i] == HASH_EMPTY)
-    {
-        h->count++;
-    }
-
-    h->keys[i]   = key;
-    h->values[i] = value;
+    return mu_hash_u64((uint64_t)x, seed);
 }
 
-// ------------------------------------------------------------
-MU_INLINE uint64_t hash_get(hash_t* h, uint64_t key, uint64_t def)
+MU_INLINE uint64_t mu_hash_i64(int64_t x, uint64_t seed)
 {
-    uint32_t i = hash_find_slot(h, key);
-
-    if(h->keys[i] == HASH_EMPTY)
-        return def;
-
-    return h->values[i];
+    return mu_hash_u64((uint64_t)x, seed);
 }
 
-
-
-/*
-    ┌──────────────────────────────────────────────┐
-    │              mu_hash32_static                │
-    └──────────────────────────────────────────────┘
-// taken  from our  machinery blog
-    A fixed-size hash table with:
-    - open addressing (linear probing)
-    - no allocations (you provide memory)
-    - no resizing (your problem, not mine)
-    - O(1) average lookup (until you mess up load factor)
-
-    Ideal for:
-    - resource lookup (texture_id, mesh_id)
-    - entity → component index mapping
-    - hot-path systems where malloc = sin
-
-    Not ideal for:
-    - dynamic growth
-    - deletion-heavy workloads
-    - people who don't understand capacity planning
-*/
-
-
-/*
-    Sentinel value representing EMPTY slot
-
-    ASCII:
-        keys: [FFFF][FFFF][FFFF] → all unused
-
-    Why 0xFF?
-    Because memset can blast it fast.
-*/
-#define MU_HASH_UNUSED 0xffffffffffffffffULL
-
-
-typedef struct mu_hash32_static_t
+MU_INLINE uint64_t mu_hash_ptr(const void *p, uint64_t seed)
 {
-    uint64_t* keys;    // hashed keys
-    uint32_t* values;  // associated values
-    uint32_t  n;       // capacity (fixed)
-
-    /*
-        MEMORY MODEL:
-
-        keys:   [k0][k1][k2][k3]...[kn]
-        values: [v0][v1][v2][v3]...[vn]
-
-    */
-
-} mu_hash32_static_t;
-
-
-/*
-    Initialize with user-provided memory
-
-    You allocate memory → we just hook into it
-*/
-MU_INLINE void mu_hash32_static_init(mu_hash32_static_t* h, uint64_t* keys, uint32_t* values, uint32_t n)
-{
-    h->keys   = keys;
-    h->values = values;
-    h->n      = n;
-
-    /*
-        Immediately clear → mark all as unused
-    */
-    MU_MEMSET(h->keys, 0xFF, sizeof(uint64_t) * n);
+    return mu_hash_u64((uint64_t)(uintptr_t)p, seed);
 }
 
-
-/*
-    Clear table (reset all keys)
-
-    ASCII before:
-        [K1][K2][K3]
-
-    after:
-        [--][--][--]
-*/
-MU_INLINE void mu_hash32_static_clear(mu_hash32_static_t* h)
+MU_INLINE uint64_t mu_hash_bytes(const void *key, size_t len, uint64_t seed)
 {
-    MU_MEMSET(h->keys, 0xFF, sizeof(uint64_t) * h->n);
-}
-
-
-/*
-    Insert or overwrite key → value
-
-    Core idea:
-        i = hash % n
-
-        if occupied → probe forward
-
-    ASCII collision chain:
-
-        index:  0   1   2   3
-                K1  K2  --  --
-
-        insert K3:
-            → 0 busy
-            → 1 busy
-            → 2 empty → place
-*/
-MU_INLINE void mu_hash32_static_set(mu_hash32_static_t* h, uint64_t key, uint32_t value)
-{
-    uint32_t n = h->n;
-    uint32_t i = mu_hash_index_fast(hash_u64(key), n);
-
-    while(h->keys[i] != key && h->keys[i] != MU_HASH_UNUSED)
-    {
-        i = mu_hash_step_next(i, n);
-    }
-
-    h->keys[i]   = key;
-    h->values[i] = value;
-}
-
-MU_INLINE uint32_t mu_hash32_static_get(const mu_hash32_static_t* h, uint64_t key)
-{
-    uint32_t n = h->n;
-    uint32_t i = mu_hash_index_fast(hash_u64(key), n);
-
-    while(h->keys[i] != key && h->keys[i] != MU_HASH_UNUSED)
-    {
-        i = mu_hash_step_next(i, n);
-    }
-
-    return (h->keys[i] == MU_HASH_UNUSED) ? 0 : h->values[i];
-}
-
-
-/*
-    ============================================================================
-        mu_hash32.h
-    ============================================================================
-
-    Fixed-capacity owning hash table.
-    Open addressing + linear probing.
-    Heap-owned storage.
-    No resizing.
-    No allocator gymnastics.
-    No "static" lie in the name.
-    Just a small honest hash table for systems that need ownership.
-
-    Good for:
-        - asset caches
-        - resource lookup
-        - registries
-        - path -> handle maps
-
-    Not good for:
-        - unbounded growth
-        - deletion-heavy abuse
-        - people who think "fixed capacity" is a suggestion
-
-    ---------------------------------------------------------------------------
-    Mental Model
-    ---------------------------------------------------------------------------
-
-        hash(key) % capacity
-              |
-              v
-        ┌─────┬─────┬─────┬─────┬─────┐
-        │  -- │ K17 │ K42 │  -- │  -- │
-        └─────┴─────┴─────┴─────┴─────┘
-                  ^
-                  found slot
-
-        collision?
-            walk right until:
-                - same key   -> overwrite
-                - empty slot -> insert
-
-    ---------------------------------------------------------------------------
-    Memory Model
-    ---------------------------------------------------------------------------
-
-        mu_hash32_t
-        ├── keys   -> [k0][k1][k2][k3]...[kn]
-        ├── values -> [v0][v1][v2][v3]...[vn]
-        ├── n      -> fixed capacity
-        └── count  -> used slots
-
-        Table owns keys/values.
-        Caller owns table struct.
-        Civilization barely holds.
-*/
-
-#include "mu_common.h"
-#include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
-
-#define MU_HASH_UNUSED 0xffffffffffffffffULL
-
-typedef struct mu_hash32_t
-{
-    uint64_t* keys;
-    uint32_t* values;
-    uint32_t  n;
-    uint32_t  count;
-} mu_hash32_t;
-
-/* ============================================================================
-   Internal Helpers
-   ============================================================================ */
-
-/*
-    Simple 64-bit mix.
-    Not crypto.
-    Not magical.
-    Just enough to stop your keys clustering like idiots.
-*/
-MU_INLINE uint64_t mu_hash64_mix(uint64_t x)
-{
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-
-/*
-    Find slot for key.
-
-    Returns:
-        - matching key slot
-        - or first empty slot
-
-    ASCII:
-
-        index = hash(key) % n
-
-        [--][--][K1][K2][--]
-                ^
-              start
-
-        if occupied:
-            probe right until match or empty
-*/
-MU_INLINE uint32_t mu_hash32_find_slot(const mu_hash32_t* h, uint64_t key)
-{
-    uint32_t n = h->n;
-    uint32_t i = mu_hash_index_fast(mu_hash64_mix(key), n);
-
-    while(h->keys[i] != key && h->keys[i] != MU_HASH_UNUSED)
-        i = mu_hash_step_next(i, n);
-
-    return i;
-}
-
-/* ============================================================================
-   Lifetime
-   ============================================================================ */
-
-/*
-    Allocate and initialize table.
-
-    Layout after init:
-
-        keys   = [--][--][--][--]
-        values = [??][??][??][??]
-        count  = 0
-*/
-MU_INLINE bool mu_hash32_init(mu_hash32_t* h, uint32_t capacity)
-{
-    MU_ASSERT(h);
-    MU_ASSERT(capacity > 0);
-
-    h->keys   = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * capacity);
-    h->values = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * capacity);
-    h->n      = capacity;
-    h->count  = 0;
-
-    if(!h->keys || !h->values)
-    {
-        MU_FREE(h->keys);
-        MU_FREE(h->values);
-        MU_MEMSET(h, 0, sizeof(*h));
-        return false;
-    }
-
-    MU_MEMSET(h->keys, 0xFF, sizeof(uint64_t) * capacity);
-    return true;
-}
-
-/*
-    Destroy owned memory.
-
-    Caller still owns the struct.
-    We just gut it cleanly.
-*/
-MU_INLINE void mu_hash32_destroy(mu_hash32_t* h)
-{
-    MU_ASSERT(h);
-
-    MU_FREE(h->keys);
-    MU_FREE(h->values);
-
-    MU_MEMSET(h, 0, sizeof(*h));
-}
-
-/*
-    Clear table contents, keep capacity.
-
-    Before:
-        [K1][K2][K3][--]
-
-    After:
-        [--][--][--][--]
-*/
-MU_INLINE void mu_hash32_clear(mu_hash32_t* h)
-{
-    MU_ASSERT(h);
-    MU_ASSERT(h->keys);
-
-    MU_MEMSET(h->keys, 0xFF, sizeof(uint64_t) * h->n);
-    h->count = 0;
-}
-
-/* ============================================================================
-   Queries
-   ============================================================================ */
-
-MU_INLINE bool mu_hash32_empty(const mu_hash32_t* h)
-{
-    return h->count == 0;
-}
-
-MU_INLINE uint32_t mu_hash32_count(const mu_hash32_t* h)
-{
-    return h->count;
-}
-
-MU_INLINE uint32_t mu_hash32_capacity(const mu_hash32_t* h)
-{
-    return h->n;
-}
-
-/* ============================================================================
-   Insert / Lookup
-   ============================================================================ */
-
-/*
-    Insert or overwrite.
-
-    If key exists:
-        overwrite value
-
-    If key is new:
-        insert and increment count
-
-    No resize.
-    If full, that's your bug.
-*/
-MU_INLINE void mu_hash32_set(mu_hash32_t* h, uint64_t key, uint32_t value)
-{
-    MU_ASSERT(h);
-    MU_ASSERT(key != MU_HASH_UNUSED);
-    MU_ASSERT(h->count < h->n); /* full table = your capacity planning sucked */
-
-    uint32_t i = mu_hash32_find_slot(h, key);
-
-    if(h->keys[i] == MU_HASH_UNUSED)
-        h->count++;
-
-    h->keys[i]   = key;
-    h->values[i] = value;
-}
-
-/*
-    Lookup key.
-
-    Returns:
-        true  -> found, writes out_value
-        false -> not found
-
-    This avoids the "0 means maybe missing maybe valid" nonsense.
-*/
-MU_INLINE bool mu_hash32_get(const mu_hash32_t* h, uint64_t key, uint32_t* out_value)
-{
-    MU_ASSERT(h);
-    MU_ASSERT(out_value);
-
-    uint32_t i = mu_hash32_find_slot(h, key);
-
-    if(h->keys[i] == MU_HASH_UNUSED)
-        return false;
-
-    *out_value = h->values[i];
-    return true;
-}
-
-MU_INLINE bool mu_hash32_contains(const mu_hash32_t* h, uint64_t key)
-{
-    uint32_t ignored;
-    return mu_hash32_get(h, key, &ignored);
-}
-
-/* ============================================================================
-   Removal
-   ============================================================================ */
-
-/*
-    Remove key using backshift repair.
-
-    Why repair?
-    Because linear probing creates clusters.
-
-    If you just blank a slot:
-
-        [K1][K2][K3][--]
-
-    remove K1 naively:
-
-        [--][K2][K3][--]
-
-    lookup(K3):
-        starts at K1 slot
-        sees empty
-        wrongly concludes "not found"
-
-    Brilliant. Broken.
-
-    So after deletion we reinsert the cluster tail.
-
-    Before:
-        [K1][K2][K3][--]
-
-    remove K1:
-        [--][K2][K3][--]
-
-    repair:
-        remove K2 -> reinsert
-        remove K3 -> reinsert
-
-    After:
-        [K2][K3][--][--]
-*/
-MU_INLINE void mu_hash32_remove(mu_hash32_t* h, uint64_t key)
-{
-    MU_ASSERT(h);
-
-    uint32_t n = h->n;
-    uint32_t i = mu_hash32_find_slot(h, key);
-
-    if(h->keys[i] == MU_HASH_UNUSED)
-        return; /* not found */
-
-    h->count--;
-
-    /* Knuth Algorithm R single-pass backward-shift deletion (0 re-insertions): */
-    uint32_t j = i;
-    for(;;)
-    {
-        j = mu_hash_step_next(j, n);
-        uint64_t rkey = h->keys[j];
-        if(rkey == MU_HASH_UNUSED)
-            break;
-
-        uint32_t nat = mu_hash_index_fast(mu_hash64_mix(rkey), n);
-        /* Move entry at j back to hole i iff nat does NOT lie cyclically in (i, j]: */
-        bool in_range = (i <= j) ? (nat > i && nat <= j) : (nat > i || nat <= j);
-        if(!in_range)
-        {
-            h->keys[i]   = rkey;
-            h->values[i] = h->values[j];
-            i = j;
+    const uint8_t *p  = (const uint8_t *)key;
+    const uint64_t s0 = UINT64_C(0xa0761d6478bd642f);
+    const uint64_t s1 = UINT64_C(0xe7037ed1a0b428db);
+    const uint64_t s2 = UINT64_C(0x8ebc6af09c88c6e3);
+    const uint64_t s3 = UINT64_C(0x589965cc75374cc3);
+    seed ^= mu_hash__mum(seed ^ s0, s1);
+
+    uint64_t a = 0, b = 0;
+    if (MU_LIKELY(len <= 16u)) {
+        if (MU_LIKELY(len >= 4u)) {
+            a = (mu_hash__read32(p) << 32) | mu_hash__read32(p + ((len >> 3) << 2));
+            b = (mu_hash__read32(p + len - 4u) << 32) | mu_hash__read32(p + len - 4u - ((len >> 3) << 2));
+        } else if (MU_LIKELY(len > 0u)) {
+            a = ((uint64_t)p[0] << 16) | ((uint64_t)p[len >> 1] << 8) | (uint64_t)p[len - 1u];
+            b = 0;
         }
+    } else {
+        size_t i = len;
+        if (MU_UNLIKELY(i > 48u)) {
+            uint64_t see1 = seed, see2 = seed;
+            do {
+                seed = mu_hash__mum(mu_hash__read64(p)      ^ s1, mu_hash__read64(p + 8u)  ^ seed);
+                see1 = mu_hash__mum(mu_hash__read64(p + 16u) ^ s2, mu_hash__read64(p + 24u) ^ see1);
+                see2 = mu_hash__mum(mu_hash__read64(p + 32u) ^ s3, mu_hash__read64(p + 40u) ^ see2);
+                p += 48u;
+                i -= 48u;
+            } while (MU_LIKELY(i > 48u));
+            seed ^= see1 ^ see2;
+        }
+        while (MU_UNLIKELY(i > 16u)) {
+            seed = mu_hash__mum(mu_hash__read64(p) ^ s1, mu_hash__read64(p + 8u) ^ seed);
+            i -= 16u;
+            p += 16u;
+        }
+        a = mu_hash__read64(p + i - 16u);
+        b = mu_hash__read64(p + i - 8u);
     }
-    h->keys[i] = MU_HASH_UNUSED;
+    return mu_hash__mum(s1 ^ (uint64_t)len, mu_hash__mum(a ^ s1, b ^ seed));
 }
 
+MU_INLINE uint64_t mu_hash_str(const char *s, uint64_t seed)
+{
+    return s ? mu_hash_bytes(s, strlen(s), seed) : seed;
+}
 
+MU_INLINE uint64_t mu_hash_default_seed(void)
+{
+#ifdef MU_HT_SEED
+    return (uint64_t)(MU_HT_SEED);
+#else
+    uint64_t local_anchor = 0u;
+    return mu_hash_u64((uint64_t)(uintptr_t)&local_anchor, UINT64_C(0x9e3779b97f4a7c15));
+#endif
+}
+
+/* -------------------------------------------------------------------------- */
+/* Custom Allocator Interface                                                 */
+/* -------------------------------------------------------------------------- */
+
+typedef struct mu_ht_alloc
+{
+    void *(*alloc)(size_t size, void *ctx);
+    void  (*free)(void *ptr, size_t size, void *ctx);
+    void  *ctx;
+} mu_ht_alloc;
+
+MU_INLINE void *mu_ht__default_alloc(size_t size, void *ctx)
+{
+    MU_UNUSED(ctx);
+    return MU_MALLOC(size);
+}
+
+MU_INLINE void mu_ht__default_free(void *ptr, size_t size, void *ctx)
+{
+    MU_UNUSED(size);
+    MU_UNUSED(ctx);
+    MU_FREE(ptr);
+}
+
+MU_INLINE mu_ht_alloc mu_ht_default_allocator(void)
+{
+    mu_ht_alloc a;
+    a.alloc = mu_ht__default_alloc;
+    a.free  = mu_ht__default_free;
+    a.ctx   = NULL;
+    return a;
+}
+
+/* -------------------------------------------------------------------------- */
+/* SwissTable Group Operations (SSE2 / NEON / 64-bit SWAR)                    */
+/* -------------------------------------------------------------------------- */
+
+MU_INLINE uint8_t mu_ht__h2(uint64_t hash)
+{
+    return (uint8_t)((hash >> 57) & 0x7Fu);
+}
+
+MU_INLINE size_t mu_ht__h1(uint64_t hash)
+{
+    return (size_t)hash;
+}
+
+MU_INLINE size_t mu_ht__cap_to_growth(size_t cap)
+{
+    return cap - (cap >> 3); /* 7/8 = 87.5% max load factor */
+}
+
+MU_INLINE bool mu_ht__ctrl_is_full(uint8_t c)
+{
+    return (c & 0x80u) == 0u;
+}
+
+#if defined(MU_HT_USE_SSE2)
+
+typedef __m128i mu_ht__group_t;
+
+MU_INLINE mu_ht__group_t mu_ht__group_load(const uint8_t *ctrl)
+{
+    return _mm_loadu_si128((const __m128i *)ctrl);
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match(mu_ht__group_t g, uint8_t h2)
+{
+    __m128i needle = _mm_set1_epi8((char)h2);
+    return (mu_ht_mask_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, needle));
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match_empty(mu_ht__group_t g)
+{
+    __m128i empty = _mm_set1_epi8((char)MU_HT_CTRL_EMPTY);
+    return (mu_ht_mask_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, empty));
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match_empty_or_deleted(mu_ht__group_t g)
+{
+    return (mu_ht_mask_t)_mm_movemask_epi8(g);
+}
+
+#elif defined(MU_HT_USE_NEON)
+
+typedef uint8x16_t mu_ht__group_t;
+
+MU_INLINE mu_ht__group_t mu_ht__group_load(const uint8_t *ctrl)
+{
+    return vld1q_u8(ctrl);
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__neon_movemask(uint8x16_t cmp)
+{
+    const uint8x16_t bit_mask = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+    };
+    uint8x16_t minput = vandq_u8(cmp, bit_mask);
+    uint8x8_t lo = vget_low_u8(minput);
+    uint8x8_t hi = vget_high_u8(minput);
+    uint8x8_t paired = vpadd_u8(lo, hi);
+    paired = vpadd_u8(paired, paired);
+    paired = vpadd_u8(paired, paired);
+    return (mu_ht_mask_t)vget_lane_u16(vreinterpret_u16_u8(paired), 0);
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match(mu_ht__group_t g, uint8_t h2)
+{
+    return mu_ht__neon_movemask(vceqq_u8(g, vdupq_n_u8(h2)));
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match_empty(mu_ht__group_t g)
+{
+    return mu_ht__neon_movemask(vceqq_u8(g, vdupq_n_u8(MU_HT_CTRL_EMPTY)));
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match_empty_or_deleted(mu_ht__group_t g)
+{
+    return mu_ht__neon_movemask(vcgeq_u8(g, vdupq_n_u8(0x80u)));
+}
+
+#else /* MU_HT_USE_SWAR (portable 64-bit) */
+
+typedef uint64_t mu_ht__group_t;
+
+MU_INLINE mu_ht__group_t mu_ht__group_load(const uint8_t *ctrl)
+{
+    uint64_t g;
+    MU_MEMCPY(&g, ctrl, sizeof(g));
+    return g;
+}
+
+MU_INLINE uint64_t mu_ht__swar_match_byte(uint64_t g, uint8_t b)
+{
+    uint64_t x = g ^ (UINT64_C(0x0101010101010101) * (uint64_t)b);
+    return (x - UINT64_C(0x0101010101010101)) & ~x & UINT64_C(0x8080808080808080);
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__swar_compress(uint64_t m)
+{
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    uint64_t bits = 0;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        if ((m >> (56u - i * 8u)) & 0x80u)
+            bits |= (UINT64_C(1) << i);
+    }
+    return (mu_ht_mask_t)bits;
+#else
+    /* Packs the MSB of bytes 0..7 into bits 56..63 without carries across lanes */
+    return (mu_ht_mask_t)((m * UINT64_C(0x0002040810204081)) >> 56);
+#endif
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match(mu_ht__group_t g, uint8_t h2)
+{
+    return mu_ht__swar_compress(mu_ht__swar_match_byte(g, h2));
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match_empty(mu_ht__group_t g)
+{
+    /* 0x80 has bit7=1 and bit1=0; 0xFE/0xFF have bit7=1 and bit1=1 */
+    return mu_ht__swar_compress(g & (~g << 6) & UINT64_C(0x8080808080808080));
+}
+
+MU_INLINE mu_ht_mask_t mu_ht__group_match_empty_or_deleted(mu_ht__group_t g)
+{
+    return mu_ht__swar_compress(g & UINT64_C(0x8080808080808080));
+}
+
+#endif
+
+MU_INLINE uint32_t mu_ht__mask_next(mu_ht_mask_t *m)
+{
+    uint32_t idx = mu_ht__ctz32(*m);
+    *m &= (*m - 1u);
+    return idx;
+}
+
+/* Set ctrl[idx] and mirror into ctrl[idx + cap] when idx < MU_HT_GROUP_WIDTH for wrap-free loads. */
+MU_INLINE void mu_ht__set_ctrl(uint8_t *ctrl, size_t cap, size_t idx, uint8_t val)
+{
+    ctrl[idx] = val;
+    if (idx < MU_HT_GROUP_WIDTH)
+        ctrl[idx + cap] = val;
+}
+
+/* Returns true iff no MU_HT_GROUP_WIDTH window containing `idx` was ever completely non-EMPTY. */
+MU_INLINE bool mu_ht__was_never_full(const uint8_t *ctrl, size_t cap, size_t idx)
+{
+    size_t mask     = cap - 1u;
+    size_t before   = (idx - MU_HT_GROUP_WIDTH) & mask;
+    mu_ht_mask_t ea = mu_ht__group_match_empty(mu_ht__group_load(ctrl + idx));
+    mu_ht_mask_t eb = mu_ht__group_match_empty(mu_ht__group_load(ctrl + before));
+    if (ea == 0u || eb == 0u)
+        return false;
+    uint32_t after_dist = mu_ht__ctz32(ea);
+    uint32_t msb        = 31u - mu_ht__clz32(eb);
+    return after_dist <= msb;
+}
+
+MU_INLINE size_t mu_ht__align_up(size_t n, size_t align)
+{
+    return (n + align - 1u) & ~(align - 1u);
+}
+
+#define MU_HT__NOOP_DROP(x) ((void)(x))
+
+/* Safe against dangling-else when used as the body of an outer `if`. */
+#define MU_HT_FOREACH(table_ptr, idx_var)                                           \
+    for (size_t idx_var = 0; idx_var < (table_ptr)->cap; ++idx_var)                 \
+        if (!mu_ht__ctrl_is_full((table_ptr)->ctrl[idx_var])) continue; else
+
+/* -------------------------------------------------------------------------- */
+/* Generic Map Instantiation Macro                                            */
+/* -------------------------------------------------------------------------- */
+
+#define MU_HT_DEFINE_MAP(PREFIX, KEY_T, VAL_T, HASH_FN, EQ_FN)                      \
+    MU_HT_DEFINE_MAP_EX(PREFIX, KEY_T, VAL_T, HASH_FN, EQ_FN, MU_HT__NOOP_DROP, MU_HT__NOOP_DROP)
+
+#define MU_HT_DEFINE_MAP_EX(PREFIX, KEY_T, VAL_T, HASH_FN, EQ_FN, KEY_DROP_FN, VAL_DROP_FN) \
+                                                                                    \
+typedef struct PREFIX##_t {                                                         \
+    uint8_t    *ctrl;                                                               \
+    KEY_T      *keys;                                                               \
+    VAL_T      *vals;                                                               \
+    size_t      len;                                                                \
+    size_t      cap;                                                                \
+    size_t      growth_left;                                                        \
+    uint64_t    seed;                                                               \
+    mu_ht_alloc alloc;                                                              \
+} PREFIX##_t;                                                                       \
+                                                                                    \
+typedef struct PREFIX##_entry_t {                                                   \
+    KEY_T *key;                                                                     \
+    VAL_T *val;                                                                     \
+    size_t index;                                                                   \
+    bool   inserted;                                                                \
+} PREFIX##_entry_t;                                                                 \
+                                                                                    \
+MU_INLINE void PREFIX##_init_with(PREFIX##_t *t, uint64_t seed, mu_ht_alloc alloc)  \
+{                                                                                   \
+    t->ctrl        = NULL;                                                          \
+    t->keys        = NULL;                                                          \
+    t->vals        = NULL;                                                          \
+    t->len         = 0;                                                             \
+    t->cap         = 0;                                                             \
+    t->growth_left = 0;                                                             \
+    t->seed        = seed;                                                          \
+    t->alloc       = alloc.alloc ? alloc : mu_ht_default_allocator();               \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_init(PREFIX##_t *t)                                         \
+{                                                                                   \
+    PREFIX##_init_with(t, mu_hash_default_seed(), mu_ht_default_allocator());       \
+}                                                                                   \
+                                                                                    \
+MU_INLINE size_t PREFIX##__layout(size_t cap, size_t *out_keys_off, size_t *out_vals_off) \
+{                                                                                   \
+    size_t ctrl_bytes = mu_ht__align_up(cap + MU_HT_GROUP_WIDTH, 16u);              \
+    size_t keys_off   = ctrl_bytes;                                                 \
+    if (cap > (SIZE_MAX - keys_off) / sizeof(KEY_T)) return 0u;                     \
+    size_t keys_end   = keys_off + cap * sizeof(KEY_T);                             \
+    size_t vals_off   = mu_ht__align_up(keys_end, 16u);                             \
+    if (vals_off < keys_end || cap > (SIZE_MAX - vals_off) / sizeof(VAL_T)) return 0u; \
+    if (out_keys_off) *out_keys_off = keys_off;                                     \
+    if (out_vals_off) *out_vals_off = vals_off;                                     \
+    return vals_off + cap * sizeof(VAL_T);                                          \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_destroy(PREFIX##_t *t)                                      \
+{                                                                                   \
+    if (!t) return;                                                                 \
+    if (t->ctrl) {                                                                  \
+        for (size_t i = 0; i < t->cap; ++i) {                                       \
+            if (mu_ht__ctrl_is_full(t->ctrl[i])) {                                  \
+                KEY_DROP_FN(t->keys[i]);                                            \
+                VAL_DROP_FN(t->vals[i]);                                            \
+            }                                                                       \
+        }                                                                           \
+        if (t->alloc.alloc) {                                                       \
+            if (t->alloc.free)                                                      \
+                t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL, NULL), t->alloc.ctx); \
+        } else {                                                                    \
+            MU_FREE(t->ctrl);                                                       \
+        }                                                                           \
+    }                                                                               \
+    t->ctrl        = NULL;                                                          \
+    t->keys        = NULL;                                                          \
+    t->vals        = NULL;                                                          \
+    t->len         = 0;                                                             \
+    t->cap         = 0;                                                             \
+    t->growth_left = 0;                                                             \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_clear(PREFIX##_t *t)                                        \
+{                                                                                   \
+    if (!t || !t->ctrl) return;                                                     \
+    for (size_t i = 0; i < t->cap; ++i) {                                           \
+        if (mu_ht__ctrl_is_full(t->ctrl[i])) {                                      \
+            KEY_DROP_FN(t->keys[i]);                                                \
+            VAL_DROP_FN(t->vals[i]);                                                \
+        }                                                                           \
+    }                                                                               \
+    MU_MEMSET(t->ctrl, MU_HT_CTRL_EMPTY, t->cap + MU_HT_GROUP_WIDTH);               \
+    t->len         = 0;                                                             \
+    t->growth_left = mu_ht__cap_to_growth(t->cap);                                  \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##__rehash(PREFIX##_t *t, size_t new_cap)                      \
+{                                                                                   \
+    MU_ASSERT((new_cap & (new_cap - 1u)) == 0u);                                    \
+    MU_ASSERT(new_cap >= MU_HT_GROUP_WIDTH);                                        \
+    size_t keys_off = 0, vals_off = 0;                                              \
+    size_t total    = PREFIX##__layout(new_cap, &keys_off, &vals_off);              \
+    if (MU_UNLIKELY(total == 0u)) return false;                                     \
+    mu_ht_alloc alloc = t->alloc.alloc ? t->alloc : mu_ht_default_allocator();      \
+    uint8_t *mem = (uint8_t *)alloc.alloc(total, alloc.ctx);                        \
+    if (MU_UNLIKELY(!mem)) return false;                                            \
+    uint8_t *new_ctrl = mem;                                                        \
+    KEY_T   *new_keys = (KEY_T *)(mem + keys_off);                                  \
+    VAL_T   *new_vals = (VAL_T *)(mem + vals_off);                                  \
+    MU_MEMSET(new_ctrl, MU_HT_CTRL_EMPTY, new_cap + MU_HT_GROUP_WIDTH);             \
+    size_t mask = new_cap - 1u;                                                     \
+    if (t->ctrl) {                                                                  \
+        if (t->len > 0u) {                                                          \
+            for (size_t i = 0; i < t->cap; ++i) {                                   \
+                if (!mu_ht__ctrl_is_full(t->ctrl[i])) continue;                     \
+                uint64_t h  = (uint64_t)(HASH_FN(t->keys[i], t->seed));             \
+                uint8_t  h2 = mu_ht__h2(h);                                         \
+                size_t   pos = mu_ht__h1(h) & mask;                                 \
+                size_t   step = 0;                                                  \
+                for (;;) {                                                          \
+                    mu_ht__group_t g = mu_ht__group_load(new_ctrl + pos);           \
+                    mu_ht_mask_t   m = mu_ht__group_match_empty(g);                 \
+                    if (m) {                                                        \
+                        size_t dst = (pos + mu_ht__mask_next(&m)) & mask;           \
+                        mu_ht__set_ctrl(new_ctrl, new_cap, dst, h2);                \
+                        new_keys[dst] = t->keys[i];                                 \
+                        new_vals[dst] = t->vals[i];                                 \
+                        break;                                                      \
+                    }                                                               \
+                    step += MU_HT_GROUP_WIDTH;                                      \
+                    pos   = (pos + step) & mask;                                    \
+                }                                                                   \
+            }                                                                       \
+        }                                                                           \
+        if (t->alloc.alloc) {                                                       \
+            if (t->alloc.free)                                                      \
+                t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL, NULL), t->alloc.ctx); \
+        } else {                                                                    \
+            MU_FREE(t->ctrl);                                                       \
+        }                                                                           \
+    }                                                                               \
+    t->ctrl        = new_ctrl;                                                      \
+    t->keys        = new_keys;                                                      \
+    t->vals        = new_vals;                                                      \
+    t->cap         = new_cap;                                                       \
+    t->growth_left = mu_ht__cap_to_growth(new_cap) - t->len;                        \
+    return true;                                                                    \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_reserve(PREFIX##_t *t, size_t min_entries)                  \
+{                                                                                   \
+    if (min_entries == 0u) return true;                                             \
+    if (min_entries > (SIZE_MAX / 8u)) return false;                                \
+    size_t needed = (min_entries * 8u + 6u) / 7u;                                   \
+    size_t cap    = MU_HT_GROUP_WIDTH;                                              \
+    while (cap < needed) {                                                          \
+        if (cap > (SIZE_MAX >> 1u)) return false;                                   \
+        cap <<= 1u;                                                                 \
+    }                                                                               \
+    if (cap <= t->cap) {                                                            \
+        size_t rem = (min_entries > t->len) ? (min_entries - t->len) : 0u;          \
+        if (t->growth_left >= rem) return true;                                     \
+        return PREFIX##__rehash(t, t->cap);                                         \
+    }                                                                               \
+    return PREFIX##__rehash(t, cap);                                                \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_shrink(PREFIX##_t *t)                                       \
+{                                                                                   \
+    if (t->len == 0u) {                                                             \
+        PREFIX##_destroy(t);                                                        \
+        return true;                                                                \
+    }                                                                               \
+    size_t needed = (t->len * 8u + 6u) / 7u;                                        \
+    size_t cap    = MU_HT_GROUP_WIDTH;                                              \
+    while (cap < needed) cap <<= 1u;                                                \
+    if (cap >= t->cap) return true;                                                 \
+    return PREFIX##__rehash(t, cap);                                                \
+}                                                                                   \
+                                                                                    \
+MU_INLINE size_t PREFIX##__find_index(const PREFIX##_t *t, KEY_T key, uint64_t h)   \
+{                                                                                   \
+    if (MU_UNLIKELY(t->len == 0u)) return (size_t)-1;                               \
+    uint8_t h2   = mu_ht__h2(h);                                                    \
+    size_t  mask = t->cap - 1u;                                                     \
+    size_t  pos  = mu_ht__h1(h) & mask;                                             \
+    size_t  step = 0;                                                               \
+    for (;;) {                                                                      \
+        mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
+        while (m) {                                                                 \
+            size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
+            if (MU_LIKELY(EQ_FN(t->keys[idx], key))) return idx;                    \
+        }                                                                           \
+        if (MU_LIKELY(mu_ht__group_match_empty(g) != 0u)) return (size_t)-1;        \
+        step += MU_HT_GROUP_WIDTH;                                                  \
+        pos   = (pos + step) & mask;                                                \
+    }                                                                               \
+}                                                                                   \
+                                                                                    \
+MU_INLINE VAL_T *PREFIX##_get(const PREFIX##_t *t, KEY_T key)                       \
+{                                                                                   \
+    if (MU_UNLIKELY(!t || t->len == 0u)) return NULL;                               \
+    uint64_t h   = (uint64_t)(HASH_FN(key, t->seed));                               \
+    size_t   idx = PREFIX##__find_index(t, key, h);                                 \
+    return idx != (size_t)-1 ? &t->vals[idx] : NULL;                                \
+}                                                                                   \
+                                                                                    \
+MU_INLINE VAL_T PREFIX##_get_or(const PREFIX##_t *t, KEY_T key, VAL_T fallback)     \
+{                                                                                   \
+    VAL_T *p = PREFIX##_get(t, key);                                                \
+    return p ? *p : fallback;                                                       \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_contains(const PREFIX##_t *t, KEY_T key)                    \
+{                                                                                   \
+    return PREFIX##_get(t, key) != NULL;                                            \
+}                                                                                   \
+                                                                                    \
+MU_INLINE PREFIX##_entry_t PREFIX##_entry(PREFIX##_t *t, KEY_T key)                 \
+{                                                                                   \
+    PREFIX##_entry_t e = { NULL, NULL, (size_t)-1, false };                         \
+    if (MU_UNLIKELY(t->cap == 0u)) {                                                \
+        if (!PREFIX##__rehash(t, MU_HT_GROUP_WIDTH)) return e;                      \
+    }                                                                               \
+    uint64_t h             = (uint64_t)(HASH_FN(key, t->seed));                     \
+    uint8_t  h2            = mu_ht__h2(h);                                          \
+    size_t   mask          = t->cap - 1u;                                           \
+    size_t   pos           = mu_ht__h1(h) & mask;                                   \
+    size_t   step          = 0;                                                     \
+    size_t   first_deleted = (size_t)-1;                                            \
+    for (;;) {                                                                      \
+        mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
+        while (m) {                                                                 \
+            size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
+            if (MU_LIKELY(EQ_FN(t->keys[idx], key))) {                              \
+                e.key      = &t->keys[idx];                                         \
+                e.val      = &t->vals[idx];                                         \
+                e.index    = idx;                                                   \
+                e.inserted = false;                                                 \
+                return e;                                                           \
+            }                                                                       \
+        }                                                                           \
+        if (first_deleted == (size_t)-1) {                                          \
+            mu_ht_mask_t md = mu_ht__group_match_empty_or_deleted(g);               \
+            if (md) first_deleted = (pos + mu_ht__mask_next(&md)) & mask;           \
+        }                                                                           \
+        mu_ht_mask_t me = mu_ht__group_match_empty(g);                              \
+        if (MU_LIKELY(me != 0u)) {                                                  \
+            size_t target    = (first_deleted != (size_t)-1)                        \
+                             ? first_deleted                                        \
+                             : ((pos + mu_ht__mask_next(&me)) & mask);              \
+            bool   was_empty = (t->ctrl[target] == MU_HT_CTRL_EMPTY);               \
+            if (MU_UNLIKELY(t->growth_left == 0u && was_empty)) {                   \
+                bool same_cap = (t->len < (t->cap >> 1u));                          \
+                if (!same_cap && t->cap > (SIZE_MAX >> 1u)) return e;               \
+                size_t next_cap = same_cap ? t->cap : (t->cap << 1u);               \
+                if (!PREFIX##__rehash(t, next_cap)) return e;                       \
+                return PREFIX##_entry(t, key);                                      \
+            }                                                                       \
+            mu_ht__set_ctrl(t->ctrl, t->cap, target, h2);                           \
+            t->keys[target] = key;                                                  \
+            MU_MEMSET(&t->vals[target], 0, sizeof(VAL_T));                          \
+            t->len++;                                                               \
+            if (was_empty) t->growth_left--;                                        \
+            e.key      = &t->keys[target];                                          \
+            e.val      = &t->vals[target];                                          \
+            e.index    = target;                                                    \
+            e.inserted = true;                                                      \
+            return e;                                                               \
+        }                                                                           \
+        step += MU_HT_GROUP_WIDTH;                                                  \
+        pos   = (pos + step) & mask;                                                \
+    }                                                                               \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_put(PREFIX##_t *t, KEY_T key, VAL_T val)                    \
+{                                                                                   \
+    PREFIX##_entry_t e = PREFIX##_entry(t, key);                                    \
+    if (MU_UNLIKELY(!e.val)) return false;                                          \
+    if (!e.inserted) {                                                              \
+        KEY_DROP_FN(*e.key);                                                        \
+        VAL_DROP_FN(*e.val);                                                        \
+        *e.key = key;                                                               \
+    }                                                                               \
+    *e.val = val;                                                                   \
+    return e.inserted;                                                              \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_del_at(PREFIX##_t *t, size_t idx)                           \
+{                                                                                   \
+    MU_ASSERT(t && idx < t->cap && mu_ht__ctrl_is_full(t->ctrl[idx]));              \
+    KEY_DROP_FN(t->keys[idx]);                                                      \
+    VAL_DROP_FN(t->vals[idx]);                                                      \
+    if (mu_ht__was_never_full(t->ctrl, t->cap, idx)) {                              \
+        mu_ht__set_ctrl(t->ctrl, t->cap, idx, MU_HT_CTRL_EMPTY);                    \
+        t->growth_left++;                                                           \
+    } else {                                                                        \
+        mu_ht__set_ctrl(t->ctrl, t->cap, idx, MU_HT_CTRL_DELETED);                  \
+    }                                                                               \
+    t->len--;                                                                       \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_del(PREFIX##_t *t, KEY_T key)                               \
+{                                                                                   \
+    if (MU_UNLIKELY(!t || t->len == 0u)) return false;                              \
+    uint64_t h   = (uint64_t)(HASH_FN(key, t->seed));                               \
+    size_t   idx = PREFIX##__find_index(t, key, h);                                 \
+    if (idx == (size_t)-1) return false;                                            \
+    PREFIX##_del_at(t, idx);                                                        \
+    return true;                                                                    \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_clone(PREFIX##_t *dst, const PREFIX##_t *src)               \
+{                                                                                   \
+    mu_ht_alloc alloc = src->alloc.alloc ? src->alloc : mu_ht_default_allocator();  \
+    PREFIX##_init_with(dst, src->seed, alloc);                                      \
+    if (src->len == 0u) return true;                                                \
+    if (!PREFIX##_reserve(dst, src->len)) return false;                             \
+    for (size_t i = 0; i < src->cap; ++i) {                                         \
+        if (mu_ht__ctrl_is_full(src->ctrl[i])) {                                    \
+            PREFIX##_put(dst, src->keys[i], src->vals[i]);                          \
+        }                                                                           \
+    }                                                                               \
+    return true;                                                                    \
+}                                                                                   \
+                                                                                    \
+MU_INLINE size_t PREFIX##_len(const PREFIX##_t *t) { return t->len; }               \
+MU_INLINE size_t PREFIX##_cap(const PREFIX##_t *t) { return t->cap; }               \
+MU_INLINE double PREFIX##_load_factor(const PREFIX##_t *t)                          \
+{                                                                                   \
+    return t->cap ? (double)t->len / (double)t->cap : 0.0;                          \
+}                                                                                   \
+MU_INLINE size_t PREFIX##_memory_bytes(const PREFIX##_t *t)                         \
+{                                                                                   \
+    return t->cap ? PREFIX##__layout(t->cap, NULL, NULL) : 0u;                      \
+}
+
+/* -------------------------------------------------------------------------- */
+/* Generic Set Instantiation Macro (Zero-Byte Value Overhead)                 */
+/* -------------------------------------------------------------------------- */
+
+#define MU_HT_DEFINE_SET(PREFIX, KEY_T, HASH_FN, EQ_FN)                             \
+    MU_HT_DEFINE_SET_EX(PREFIX, KEY_T, HASH_FN, EQ_FN, MU_HT__NOOP_DROP)
+
+#define MU_HT_DEFINE_SET_EX(PREFIX, KEY_T, HASH_FN, EQ_FN, KEY_DROP_FN)             \
+                                                                                    \
+typedef struct PREFIX##_t {                                                         \
+    uint8_t    *ctrl;                                                               \
+    KEY_T      *keys;                                                               \
+    size_t      len;                                                                \
+    size_t      cap;                                                                \
+    size_t      growth_left;                                                        \
+    uint64_t    seed;                                                               \
+    mu_ht_alloc alloc;                                                              \
+} PREFIX##_t;                                                                       \
+                                                                                    \
+MU_INLINE void PREFIX##_init_with(PREFIX##_t *t, uint64_t seed, mu_ht_alloc alloc)  \
+{                                                                                   \
+    t->ctrl        = NULL;                                                          \
+    t->keys        = NULL;                                                          \
+    t->len         = 0;                                                             \
+    t->cap         = 0;                                                             \
+    t->growth_left = 0;                                                             \
+    t->seed        = seed;                                                          \
+    t->alloc       = alloc.alloc ? alloc : mu_ht_default_allocator();               \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_init(PREFIX##_t *t)                                         \
+{                                                                                   \
+    PREFIX##_init_with(t, mu_hash_default_seed(), mu_ht_default_allocator());       \
+}                                                                                   \
+                                                                                    \
+MU_INLINE size_t PREFIX##__layout(size_t cap, size_t *out_keys_off)                 \
+{                                                                                   \
+    size_t ctrl_bytes = mu_ht__align_up(cap + MU_HT_GROUP_WIDTH, 16u);              \
+    size_t keys_off   = ctrl_bytes;                                                 \
+    if (cap > (SIZE_MAX - keys_off) / sizeof(KEY_T)) return 0u;                     \
+    if (out_keys_off) *out_keys_off = keys_off;                                     \
+    return keys_off + cap * sizeof(KEY_T);                                          \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_destroy(PREFIX##_t *t)                                      \
+{                                                                                   \
+    if (!t) return;                                                                 \
+    if (t->ctrl) {                                                                  \
+        for (size_t i = 0; i < t->cap; ++i) {                                       \
+            if (mu_ht__ctrl_is_full(t->ctrl[i])) KEY_DROP_FN(t->keys[i]);           \
+        }                                                                           \
+        if (t->alloc.alloc) {                                                       \
+            if (t->alloc.free)                                                      \
+                t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL), t->alloc.ctx); \
+        } else {                                                                    \
+            MU_FREE(t->ctrl);                                                       \
+        }                                                                           \
+    }                                                                               \
+    t->ctrl        = NULL;                                                          \
+    t->keys        = NULL;                                                          \
+    t->len         = 0;                                                             \
+    t->cap         = 0;                                                             \
+    t->growth_left = 0;                                                             \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_clear(PREFIX##_t *t)                                        \
+{                                                                                   \
+    if (!t || !t->ctrl) return;                                                     \
+    for (size_t i = 0; i < t->cap; ++i) {                                           \
+        if (mu_ht__ctrl_is_full(t->ctrl[i])) KEY_DROP_FN(t->keys[i]);               \
+    }                                                                               \
+    MU_MEMSET(t->ctrl, MU_HT_CTRL_EMPTY, t->cap + MU_HT_GROUP_WIDTH);               \
+    t->len         = 0;                                                             \
+    t->growth_left = mu_ht__cap_to_growth(t->cap);                                  \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##__rehash(PREFIX##_t *t, size_t new_cap)                      \
+{                                                                                   \
+    MU_ASSERT((new_cap & (new_cap - 1u)) == 0u);                                    \
+    MU_ASSERT(new_cap >= MU_HT_GROUP_WIDTH);                                        \
+    size_t keys_off = 0;                                                            \
+    size_t total    = PREFIX##__layout(new_cap, &keys_off);                         \
+    if (MU_UNLIKELY(total == 0u)) return false;                                     \
+    mu_ht_alloc alloc = t->alloc.alloc ? t->alloc : mu_ht_default_allocator();      \
+    uint8_t *mem = (uint8_t *)alloc.alloc(total, alloc.ctx);                        \
+    if (MU_UNLIKELY(!mem)) return false;                                            \
+    uint8_t *new_ctrl = mem;                                                        \
+    KEY_T   *new_keys = (KEY_T *)(mem + keys_off);                                  \
+    MU_MEMSET(new_ctrl, MU_HT_CTRL_EMPTY, new_cap + MU_HT_GROUP_WIDTH);             \
+    size_t mask = new_cap - 1u;                                                     \
+    if (t->ctrl) {                                                                  \
+        if (t->len > 0u) {                                                          \
+            for (size_t i = 0; i < t->cap; ++i) {                                   \
+                if (!mu_ht__ctrl_is_full(t->ctrl[i])) continue;                     \
+                uint64_t h   = (uint64_t)(HASH_FN(t->keys[i], t->seed));            \
+                uint8_t  h2  = mu_ht__h2(h);                                        \
+                size_t   pos = mu_ht__h1(h) & mask;                                 \
+                size_t   step = 0;                                                  \
+                for (;;) {                                                          \
+                    mu_ht__group_t g = mu_ht__group_load(new_ctrl + pos);           \
+                    mu_ht_mask_t   m = mu_ht__group_match_empty(g);                 \
+                    if (m) {                                                        \
+                        size_t dst = (pos + mu_ht__mask_next(&m)) & mask;           \
+                        mu_ht__set_ctrl(new_ctrl, new_cap, dst, h2);                \
+                        new_keys[dst] = t->keys[i];                                 \
+                        break;                                                      \
+                    }                                                               \
+                    step += MU_HT_GROUP_WIDTH;                                      \
+                    pos   = (pos + step) & mask;                                    \
+                }                                                                   \
+            }                                                                       \
+        }                                                                           \
+        if (t->alloc.alloc) {                                                       \
+            if (t->alloc.free)                                                      \
+                t->alloc.free(t->ctrl, PREFIX##__layout(t->cap, NULL), t->alloc.ctx); \
+        } else {                                                                    \
+            MU_FREE(t->ctrl);                                                       \
+        }                                                                           \
+    }                                                                               \
+    t->ctrl        = new_ctrl;                                                      \
+    t->keys        = new_keys;                                                      \
+    t->cap         = new_cap;                                                       \
+    t->growth_left = mu_ht__cap_to_growth(new_cap) - t->len;                        \
+    return true;                                                                    \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_reserve(PREFIX##_t *t, size_t min_entries)                  \
+{                                                                                   \
+    if (min_entries == 0u) return true;                                             \
+    if (min_entries > (SIZE_MAX / 8u)) return false;                                \
+    size_t needed = (min_entries * 8u + 6u) / 7u;                                   \
+    size_t cap    = MU_HT_GROUP_WIDTH;                                              \
+    while (cap < needed) {                                                          \
+        if (cap > (SIZE_MAX >> 1u)) return false;                                   \
+        cap <<= 1u;                                                                 \
+    }                                                                               \
+    if (cap <= t->cap) {                                                            \
+        size_t rem = (min_entries > t->len) ? (min_entries - t->len) : 0u;          \
+        if (t->growth_left >= rem) return true;                                     \
+        return PREFIX##__rehash(t, t->cap);                                         \
+    }                                                                               \
+    return PREFIX##__rehash(t, cap);                                                \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_shrink(PREFIX##_t *t)                                       \
+{                                                                                   \
+    if (t->len == 0u) {                                                             \
+        PREFIX##_destroy(t);                                                        \
+        return true;                                                                \
+    }                                                                               \
+    size_t needed = (t->len * 8u + 6u) / 7u;                                        \
+    size_t cap    = MU_HT_GROUP_WIDTH;                                              \
+    while (cap < needed) cap <<= 1u;                                                \
+    if (cap >= t->cap) return true;                                                 \
+    return PREFIX##__rehash(t, cap);                                                \
+}                                                                                   \
+                                                                                    \
+MU_INLINE size_t PREFIX##__find_index(const PREFIX##_t *t, KEY_T key, uint64_t h)   \
+{                                                                                   \
+    if (MU_UNLIKELY(t->len == 0u)) return (size_t)-1;                               \
+    uint8_t h2   = mu_ht__h2(h);                                                    \
+    size_t  mask = t->cap - 1u;                                                     \
+    size_t  pos  = mu_ht__h1(h) & mask;                                             \
+    size_t  step = 0;                                                               \
+    for (;;) {                                                                      \
+        mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
+        while (m) {                                                                 \
+            size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
+            if (MU_LIKELY(EQ_FN(t->keys[idx], key))) return idx;                    \
+        }                                                                           \
+        if (MU_LIKELY(mu_ht__group_match_empty(g) != 0u)) return (size_t)-1;        \
+        step += MU_HT_GROUP_WIDTH;                                                  \
+        pos   = (pos + step) & mask;                                                \
+    }                                                                               \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_contains(const PREFIX##_t *t, KEY_T key)                    \
+{                                                                                   \
+    if (MU_UNLIKELY(!t || t->len == 0u)) return false;                              \
+    uint64_t h = (uint64_t)(HASH_FN(key, t->seed));                                 \
+    return PREFIX##__find_index(t, key, h) != (size_t)-1;                           \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_put(PREFIX##_t *t, KEY_T key)                               \
+{                                                                                   \
+    if (MU_UNLIKELY(t->cap == 0u)) {                                                \
+        if (!PREFIX##__rehash(t, MU_HT_GROUP_WIDTH)) return false;                  \
+    }                                                                               \
+    uint64_t h             = (uint64_t)(HASH_FN(key, t->seed));                     \
+    uint8_t  h2            = mu_ht__h2(h);                                          \
+    size_t   mask          = t->cap - 1u;                                           \
+    size_t   pos           = mu_ht__h1(h) & mask;                                   \
+    size_t   step          = 0;                                                     \
+    size_t   first_deleted = (size_t)-1;                                            \
+    for (;;) {                                                                      \
+        mu_ht__group_t g = mu_ht__group_load(t->ctrl + pos);                        \
+        mu_ht_mask_t   m = mu_ht__group_match(g, h2);                               \
+        while (m) {                                                                 \
+            size_t idx = (pos + mu_ht__mask_next(&m)) & mask;                       \
+            if (MU_LIKELY(EQ_FN(t->keys[idx], key))) return false;                  \
+        }                                                                           \
+        if (first_deleted == (size_t)-1) {                                          \
+            mu_ht_mask_t md = mu_ht__group_match_empty_or_deleted(g);               \
+            if (md) first_deleted = (pos + mu_ht__mask_next(&md)) & mask;           \
+        }                                                                           \
+        mu_ht_mask_t me = mu_ht__group_match_empty(g);                              \
+        if (MU_LIKELY(me != 0u)) {                                                  \
+            size_t target    = (first_deleted != (size_t)-1)                        \
+                             ? first_deleted                                        \
+                             : ((pos + mu_ht__mask_next(&me)) & mask);              \
+            bool   was_empty = (t->ctrl[target] == MU_HT_CTRL_EMPTY);               \
+            if (MU_UNLIKELY(t->growth_left == 0u && was_empty)) {                   \
+                bool same_cap = (t->len < (t->cap >> 1u));                          \
+                if (!same_cap && t->cap > (SIZE_MAX >> 1u)) return false;           \
+                size_t next_cap = same_cap ? t->cap : (t->cap << 1u);               \
+                if (!PREFIX##__rehash(t, next_cap)) return false;                   \
+                return PREFIX##_put(t, key);                                        \
+            }                                                                       \
+            mu_ht__set_ctrl(t->ctrl, t->cap, target, h2);                           \
+            t->keys[target] = key;                                                  \
+            t->len++;                                                               \
+            if (was_empty) t->growth_left--;                                        \
+            return true;                                                            \
+        }                                                                           \
+        step += MU_HT_GROUP_WIDTH;                                                  \
+        pos   = (pos + step) & mask;                                                \
+    }                                                                               \
+}                                                                                   \
+                                                                                    \
+MU_INLINE void PREFIX##_del_at(PREFIX##_t *t, size_t idx)                           \
+{                                                                                   \
+    MU_ASSERT(t && idx < t->cap && mu_ht__ctrl_is_full(t->ctrl[idx]));              \
+    KEY_DROP_FN(t->keys[idx]);                                                      \
+    if (mu_ht__was_never_full(t->ctrl, t->cap, idx)) {                              \
+        mu_ht__set_ctrl(t->ctrl, t->cap, idx, MU_HT_CTRL_EMPTY);                    \
+        t->growth_left++;                                                           \
+    } else {                                                                        \
+        mu_ht__set_ctrl(t->ctrl, t->cap, idx, MU_HT_CTRL_DELETED);                  \
+    }                                                                               \
+    t->len--;                                                                       \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_del(PREFIX##_t *t, KEY_T key)                               \
+{                                                                                   \
+    if (MU_UNLIKELY(!t || t->len == 0u)) return false;                              \
+    uint64_t h   = (uint64_t)(HASH_FN(key, t->seed));                               \
+    size_t   idx = PREFIX##__find_index(t, key, h);                                 \
+    if (idx == (size_t)-1) return false;                                            \
+    PREFIX##_del_at(t, idx);                                                        \
+    return true;                                                                    \
+}                                                                                   \
+                                                                                    \
+MU_INLINE bool PREFIX##_clone(PREFIX##_t *dst, const PREFIX##_t *src)               \
+{                                                                                   \
+    mu_ht_alloc alloc = src->alloc.alloc ? src->alloc : mu_ht_default_allocator();  \
+    PREFIX##_init_with(dst, src->seed, alloc);                                      \
+    if (src->len == 0u) return true;                                                \
+    if (!PREFIX##_reserve(dst, src->len)) return false;                             \
+    for (size_t i = 0; i < src->cap; ++i) {                                         \
+        if (mu_ht__ctrl_is_full(src->ctrl[i])) {                                    \
+            PREFIX##_put(dst, src->keys[i]);                                        \
+        }                                                                           \
+    }                                                                               \
+    return true;                                                                    \
+}                                                                                   \
+                                                                                    \
+MU_INLINE size_t PREFIX##_len(const PREFIX##_t *t) { return t->len; }               \
+MU_INLINE size_t PREFIX##_cap(const PREFIX##_t *t) { return t->cap; }               \
+MU_INLINE double PREFIX##_load_factor(const PREFIX##_t *t)                          \
+{                                                                                   \
+    return t->cap ? (double)t->len / (double)t->cap : 0.0;                          \
+}                                                                                   \
+MU_INLINE size_t PREFIX##_memory_bytes(const PREFIX##_t *t)                         \
+{                                                                                   \
+    return t->cap ? PREFIX##__layout(t->cap, NULL) : 0u;                            \
+}
+
+/* -------------------------------------------------------------------------- */
+/* Built-in Common Instantiations                                             */
+/* -------------------------------------------------------------------------- */
+
+#ifndef MU_HT_NO_BUILTINS
+
+MU_INLINE bool mu_ht__eq_u64(uint64_t a, uint64_t b)       { return a == b; }
+MU_INLINE bool mu_ht__eq_i64(int64_t a, int64_t b)         { return a == b; }
+MU_INLINE bool mu_ht__eq_u32(uint32_t a, uint32_t b)       { return a == b; }
+MU_INLINE bool mu_ht__eq_ptr(const void *a, const void *b) { return a == b; }
+MU_INLINE bool mu_ht__eq_str(const char *a, const char *b) { return a == b || (a && b && strcmp(a, b) == 0); }
+
+MU_HT_DEFINE_MAP(mu_ht_u64,     uint64_t,     uint64_t, mu_hash_u64, mu_ht__eq_u64)
+MU_HT_DEFINE_MAP(mu_ht_i64,     int64_t,      int64_t,  mu_hash_i64, mu_ht__eq_i64)
+MU_HT_DEFINE_MAP(mu_ht_u32,     uint32_t,     uint32_t, mu_hash_u32, mu_ht__eq_u32)
+MU_HT_DEFINE_MAP(mu_ht_u64_u32, uint64_t,     uint32_t, mu_hash_u64, mu_ht__eq_u64)
+MU_HT_DEFINE_MAP(mu_ht_ptr,     const void *, void *,   mu_hash_ptr, mu_ht__eq_ptr)
+MU_HT_DEFINE_MAP(mu_ht_str,     const char *, void *,   mu_hash_str, mu_ht__eq_str)
+
+MU_HT_DEFINE_SET(mu_ht_u64_set, uint64_t,     mu_hash_u64, mu_ht__eq_u64)
+MU_HT_DEFINE_SET(mu_ht_str_set, const char *, mu_hash_str, mu_ht__eq_str)
+
+#endif /* MU_HT_NO_BUILTINS */
+
+MU_END_EXTERN_C
+
+#endif /* MU_HASH_TABLE_H */

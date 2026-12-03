@@ -222,8 +222,20 @@ static void run_bitset_proof(FILE *csv)
 }
 
 /* ============================================================================
- * 3. `mu_hash32_t` (Upgraded) & `mu_swiss_map` & `mu_dense_map` vs Legacy `% n`
+ * 3. `mu_ht_u64_u32` (SwissTable) & `mu_swiss_map` & `mu_dense_map` vs Legacy `% n`
  * ============================================================================ */
+
+#define LEGACY_HASH_UNUSED UINT64_C(0xffffffffffffffff)
+
+static inline uint64_t legacy_hash64_mix(uint64_t x)
+{
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33;
+    return x;
+}
 
 typedef struct LegacyHash32 {
     uint64_t *keys;
@@ -236,8 +248,8 @@ static BENCH_NOINLINE uint32_t legacy_hash32_lookup_batch(const LegacyHash32 *h,
     uint32_t sum = 0;
     for (uint32_t k = 0; k < nq; ++k) {
         uint64_t key = q[k];
-        uint32_t i = (uint32_t)(mu_hash64_mix(key) % h->n);
-        while (h->keys[i] != key && h->keys[i] != MU_HASH_UNUSED)
+        uint32_t i = (uint32_t)(legacy_hash64_mix(key) % h->n);
+        while (h->keys[i] != key && h->keys[i] != LEGACY_HASH_UNUSED)
             i = (i + 1u) % h->n;
         if (h->keys[i] == key)
             sum += h->vals[i];
@@ -266,8 +278,9 @@ static void run_hash_and_dense_proof(FILE *csv)
     };
     memset(leg.keys, 0xFF, CAP * sizeof(uint64_t));
 
-    mu_hash32_t upg;
-    mu_hash32_init(&upg, CAP);
+    mu_ht_u64_u32_t ht;
+    mu_ht_u64_u32_init(&ht);
+    mu_ht_u64_u32_reserve(&ht, N);
 
     mu_swiss_map swiss;
     mu_swiss_map_init(&swiss, N);
@@ -277,13 +290,13 @@ static void run_hash_and_dense_proof(FILE *csv)
 
     for (uint32_t i = 0; i < N; ++i) {
         uint64_t k = keys[i];
-        uint32_t slot = (uint32_t)(mu_hash64_mix(k) % leg.n);
-        while (leg.keys[slot] != k && leg.keys[slot] != MU_HASH_UNUSED)
+        uint32_t slot = (uint32_t)(legacy_hash64_mix(k) % leg.n);
+        while (leg.keys[slot] != k && leg.keys[slot] != LEGACY_HASH_UNUSED)
             slot = (slot + 1u) % leg.n;
         leg.keys[slot] = k;
         leg.vals[slot] = i + 1u;
 
-        mu_hash32_set(&upg, k, i + 1u);
+        mu_ht_u64_u32_put(&ht, k, i + 1u);
         mu_swiss_map_set(&swiss, k, i + 1u);
         mu_dense_map_set(&dense, k, i + 1u);
     }
@@ -300,9 +313,11 @@ static void run_hash_and_dense_proof(FILE *csv)
     }
     for (int r = 0; r < 15; ++r) {
         uint64_t t0 = bench_now_ns();
-        uint32_t acc = 0, out = 0;
-        for (uint32_t i = 0; i < NQ; ++i)
-            if (mu_hash32_get(&upg, qs[i], &out)) acc += out;
+        uint32_t acc = 0;
+        for (uint32_t i = 0; i < NQ; ++i) {
+            uint32_t *out = mu_ht_u64_u32_get(&ht, qs[i]);
+            if (out) acc += *out;
+        }
         uint64_t dt = bench_now_ns() - t0;
         s_upg = acc;
         DO_NOT_OPTIMIZE(s_upg);
@@ -355,13 +370,13 @@ static void run_hash_and_dense_proof(FILE *csv)
     if (sum_sp != sum_dn) { fprintf(stderr, "dense iter mismatch!\n"); exit(1); }
 
     printf("  %-44s %8.2f ns/op   (1.00x)\n", "Legacy mu_hash32_t (% cap hardware div)", (double)best_leg / NQ);
-    printf("  %-44s %8.2f ns/op   (%.2fx faster!)\n", "Upgraded mu_hash32_t (fastrange32 + cmov)", (double)best_upg / NQ, (double)best_leg / best_upg);
-    printf("  %-44s %8.2f ns/op   (%.2fx faster!)\n", "New mu_swiss_map (16-way SIMD H2 ctrl)", (double)best_sw / NQ, (double)best_leg / best_sw);
+    printf("  %-44s %8.2f ns/op   (%.2fx faster!)\n", "New mu_ht_u64_u32_t (SwissTable H2+mum)", (double)best_upg / NQ, (double)best_leg / best_upg);
+    printf("  %-44s %8.2f ns/op   (%.2fx faster!)\n", "Upgraded mu_swiss_map (16-way SIMD H2)", (double)best_sw / NQ, (double)best_leg / best_sw);
     printf("  %-44s %8.2f us      -> mu_dense_map %6.2f us (%.2fx faster iter!)\n",
            "Sparse slot iteration (22.5K live / 131K cap)", best_iter_sparse / 1e3, best_iter_dense / 1e3,
            (double)best_iter_sparse / best_iter_dense);
 
-    fprintf(csv, "mylib_upgrade,mu_hash32_fastrange_upgrade,%.3f,%.3f,%.2f\n",
+    fprintf(csv, "mylib_upgrade,mu_ht_u64_u32_swiss_upgrade,%.3f,%.3f,%.2f\n",
             (double)best_leg / NQ, (double)best_upg / NQ, (double)best_leg / best_upg);
     fprintf(csv, "mylib_upgrade,mu_swiss_map_vs_legacy_hash32,%.3f,%.3f,%.2f\n",
             (double)best_leg / NQ, (double)best_sw / NQ, (double)best_leg / best_sw);
@@ -369,7 +384,7 @@ static void run_hash_and_dense_proof(FILE *csv)
             best_iter_sparse / 1e3, best_iter_dense / 1e3, (double)best_iter_sparse / best_iter_dense);
 
     free(leg.keys); free(leg.vals); free(keys); free(qs);
-    mu_hash32_destroy(&upg);
+    mu_ht_u64_u32_destroy(&ht);
     mu_swiss_map_destroy(&swiss);
     mu_dense_map_destroy(&dense);
 }
