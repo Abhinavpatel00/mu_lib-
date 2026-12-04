@@ -176,10 +176,21 @@ MU_INLINE mu_wfc *mu_wfc_create(uint32_t w, uint32_t h, uint32_t dirs, uint32_t 
                                 const float *tile_weights, uint64_t seed)
 {
     mu_wfc  *wf;
-    uint32_t i, t;
+    uint32_t i, t, words;
+    uint64_t cells64;
 
     if (w == 0u || h == 0u || dirs == 0u || tiles == 0u || tiles > MU_WFC_MAX_TILES ||
         tile_weights == NULL)
+        return NULL;
+
+    words   = (tiles + 63u) / 64u;
+    cells64 = (uint64_t)w * (uint64_t)h;
+    /* Guard 32-bit cell/edge counters, qcap = cells + 1u, and size_t byte calculations. */
+    if (cells64 >= (uint64_t)UINT32_MAX ||
+        cells64 > (uint64_t)UINT32_MAX / dirs ||
+        cells64 > (uint64_t)SIZE_MAX / ((size_t)words * 8u) ||
+        (uint64_t)dirs > (uint64_t)SIZE_MAX / (cells64 * 4u) ||
+        (uint64_t)dirs * tiles > (uint64_t)SIZE_MAX / ((size_t)words * 8u))
         return NULL;
 
     wf = (mu_wfc *)calloc(1u, sizeof *wf);
@@ -189,8 +200,8 @@ MU_INLINE mu_wfc *mu_wfc_create(uint32_t w, uint32_t h, uint32_t dirs, uint32_t 
     wf->h     = h;
     wf->dirs  = dirs;
     wf->tiles = tiles;
-    wf->cells = w * h;
-    wf->words = (tiles + 63u) / 64u;
+    wf->cells = (uint32_t)cells64;
+    wf->words = words;
     wf->seed  = seed;
 
     wf->wave      = (uint64_t *)malloc((size_t)wf->cells * wf->words * 8u);
@@ -817,6 +828,9 @@ MU_INLINE uint32_t mu_wfc_extract_patterns(const uint8_t *sample, uint32_t sw, u
 {
     uint32_t x, y, i, k, found = 0;
     uint8_t  tmp[64];
+    uint8_t *store     = patterns;
+    uint32_t store_cap = patterns ? max_tiles : 0u;
+    int      owning    = (patterns == NULL);
 
     if (!sample || sw < n || sh < n || n == 0u || n > 8u) return 0u;
 
@@ -829,52 +843,61 @@ MU_INLINE uint32_t mu_wfc_extract_patterns(const uint8_t *sample, uint32_t sw, u
             for (i = 0; i < n * n; ++i)
                 tmp[i] = sample[(size_t)(y + i / n) * sw + (x + i % n)];
 
-            if (patterns)
+            for (k = 0; k < found; ++k)
             {
-                for (k = 0; k < found; ++k)
-                {
-                    if (!memcmp(patterns + (size_t)k * n * n, tmp, n * n)) { seen = 1; break; }
-                }
-                if (seen)
-                {
-                    if (weights) weights[k] += 1.0f;
-                    continue;
-                }
-                if (found >= max_tiles) return found;        /* truncated */
-                memcpy(patterns + (size_t)found * n * n, tmp, n * n);
-                if (weights) weights[found] = 1.0f;
-                ++found;
+                if (!memcmp(store + (size_t)k * n * n, tmp, n * n)) { seen = 1; break; }
             }
-            else
+            if (seen)
             {
-                /* counting pass: no storage, so dedup against a small local
-                 * table of the patterns seen so far -- bounded by max_tiles,
-                 * which the caller set to the window count */
-                if (found >= max_tiles) continue;
-                ++found;
-                (void)seen;
+                if (weights && !owning) weights[k] += 1.0f;
+                continue;
             }
+            if (!owning)
+            {
+                if (found >= store_cap) return found;        /* truncated */
+            }
+            else if (found >= store_cap)
+            {
+                uint32_t next_cap = store_cap ? ((store_cap <= UINT32_MAX / 2u) ? store_cap * 2u : UINT32_MAX) : 256u;
+                uint8_t *nbuf;
+                if (next_cap <= found || (size_t)next_cap > SIZE_MAX / ((size_t)n * n))
+                {
+                    free(store);
+                    return 0u;
+                }
+                nbuf = (uint8_t *)realloc(store, (size_t)next_cap * n * n);
+                if (!nbuf)
+                {
+                    free(store);
+                    return 0u;
+                }
+                store = nbuf;
+                store_cap = next_cap;
+            }
+            memcpy(store + (size_t)found * n * n, tmp, n * n);
+            if (weights && !owning) weights[found] = 1.0f;
+            ++found;
         }
     }
+    if (owning) free(store);
     return found;
 }
 
-/* Size the caller's buffers: allocates its own scratch, returns the count. */
+/* Size the caller's buffers: deduplicates via extract_patterns and returns the count. */
 MU_INLINE uint32_t mu_wfc_pattern_count(const uint8_t *sample, uint32_t sw, uint32_t sh,
                                         uint32_t n, uint32_t *out_max_tiles)
 {
-    uint32_t windows, tiles;
-    uint8_t *buf;
+    uint64_t win64;
+    uint32_t tiles;
 
     if (!sample || sw < n || sh < n || n == 0u || n > 8u) return 0u;
 
-    windows = (sw - n + 1u) * (sh - n + 1u);      /* upper bound on distinct */
-    buf = (uint8_t *)malloc((size_t)windows * n * n);
-    if (!buf) return 0u;
+    win64 = (uint64_t)(sw - n + 1u) * (uint64_t)(sh - n + 1u); /* upper bound on distinct */
+    if (win64 > (uint64_t)UINT32_MAX) return 0u;
 
-    tiles = mu_wfc_extract_patterns(sample, sw, sh, n, buf, NULL, windows);
-    free(buf);
-    if (out_max_tiles) *out_max_tiles = windows;
+    tiles = mu_wfc_extract_patterns(sample, sw, sh, n, NULL, NULL, 0u);
+    if (!tiles) return 0u;
+    if (out_max_tiles) *out_max_tiles = (uint32_t)win64;
     return tiles;
 }
 

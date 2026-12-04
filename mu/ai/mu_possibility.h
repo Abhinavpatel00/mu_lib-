@@ -38,8 +38,9 @@ typedef enum mu_poss_match
 
 typedef struct mu_possibility_map
 {
-    uint32_t* cells;       /* [width * height] bitmask per cell   */
-    uint8_t*  visited;     /* [width * height] stamp array (flood) */
+    uint32_t* cells;       /* [width * height] bitmask per cell         */
+    uint32_t* visited;     /* [width * height] stamp array (flood)      */
+    int32_t*  queue;       /* [2 * width * height] preallocated (x,y)   */
     uint32_t  width;
     uint32_t  height;
     uint32_t  visit_stamp;
@@ -52,22 +53,32 @@ MU_INLINE bool mu_possibility_map_init(mu_possibility_map* m, uint32_t width,
 {
     MU_ASSERT(m != NULL);
     MU_ASSERT(width > 0u && height > 0u);
+    if (!m || width == 0u || height == 0u)
+        return false;
 
-    size_t ncells = (size_t)width * (size_t)height;
+    uint64_t ncells64 = (uint64_t)width * (uint64_t)height;
+    if (ncells64 > (uint64_t)(SIZE_MAX / (2u * sizeof(int32_t))) ||
+        ncells64 > (uint64_t)(SIZE_MAX / sizeof(uint32_t)))
+        return false;
+
+    size_t ncells = (size_t)ncells64;
     m->cells = (uint32_t*)MU_CALLOC(ncells, sizeof(uint32_t));
-    m->visited = (uint8_t*)MU_CALLOC(ncells, sizeof(uint8_t));
-    if(!m->cells || !m->visited)
+    m->visited = (uint32_t*)MU_CALLOC(ncells, sizeof(uint32_t));
+    m->queue = (int32_t*)MU_MALLOC(ncells * 2u * sizeof(int32_t));
+    if(!m->cells || !m->visited || !m->queue)
     {
         MU_FREE(m->cells);
         MU_FREE(m->visited);
+        MU_FREE(m->queue);
         m->cells = NULL;
         m->visited = NULL;
+        m->queue = NULL;
         return false;
     }
 
     m->width = width;
     m->height = height;
-    m->visit_stamp = 1u;
+    m->visit_stamp = 0u;
     return true;
 }
 
@@ -77,8 +88,10 @@ MU_INLINE void mu_possibility_map_destroy(mu_possibility_map* m)
         return;
     MU_FREE(m->cells);
     MU_FREE(m->visited);
+    MU_FREE(m->queue);
     m->cells = NULL;
     m->visited = NULL;
+    m->queue = NULL;
     m->width = m->height = 0u;
     m->visit_stamp = 0u;
 }
@@ -88,8 +101,8 @@ MU_INLINE void mu_possibility_map_clear(mu_possibility_map* m)
     MU_ASSERT(m != NULL);
     size_t ncells = (size_t)m->width * (size_t)m->height;
     MU_MEMSET(m->cells, 0, ncells * sizeof(uint32_t));
-    MU_MEMSET(m->visited, 0, ncells * sizeof(uint8_t));
-    m->visit_stamp = 1u;
+    MU_MEMSET(m->visited, 0, ncells * sizeof(uint32_t));
+    m->visit_stamp = 0u;
 }
 
 MU_INLINE uint32_t mu_possibility_map_width(const mu_possibility_map* m)
@@ -259,28 +272,27 @@ MU_INLINE uint32_t mu_possibility_map_flood(mu_possibility_map* m,
                                             uint32_t blocker)
 {
     MU_ASSERT(m != NULL);
+    if (!m || !m->cells || !m->visited || !m->queue)
+        return 0u;
+
     uint32_t w = m->width, h = m->height;
     size_t ncells = (size_t)w * (size_t)h;
 
     ++m->visit_stamp;
     if(m->visit_stamp == 0u)
     {
-        /* stamp overflowed; reset visited array */
-        MU_MEMSET(m->visited, 0, ncells * sizeof(uint8_t));
+        MU_MEMSET(m->visited, 0, ncells * sizeof(uint32_t));
         m->visit_stamp = 1u;
     }
+    uint32_t stamp = m->visit_stamp;
 
     static const int32_t dx[4] = {1, -1, 0, 0};
     static const int32_t dy[4] = {0, 0, 1, -1};
 
-    /* Simple array queue of cell indices. */
-    uint32_t* queue = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * ncells);
-    if(!queue)
-        return 0u;
-
+    int32_t* queue = m->queue;
     uint32_t head = 0, tail = 0, filled = 0u;
 
-    /* Enqueue all seed cells. */
+    /* Enqueue all seed cells as (x, y) pairs to avoid / and % per pop. */
     for(uint32_t y = 0; y < h; ++y)
     {
         size_t row = (size_t)y * (size_t)w;
@@ -293,41 +305,40 @@ MU_INLINE uint32_t mu_possibility_map_flood(mu_possibility_map* m,
                                : ((cell & seed_mask) != 0u);
             if(!is_seed)
                 continue;
-            if(m->visited[idx] == m->visit_stamp)
+            if(m->visited[idx] == stamp)
                 continue;
-            m->visited[idx] = m->visit_stamp;
-            queue[tail++] = idx;
+            m->visited[idx] = stamp;
+            queue[tail++] = (int32_t)x;
+            queue[tail++] = (int32_t)y;
         }
     }
 
     while(head < tail)
     {
-        size_t idx = queue[head++];
-        uint32_t x = (uint32_t)(idx % (size_t)w);
-        uint32_t y = (uint32_t)(idx / (size_t)w);
+        int32_t  x   = queue[head++];
+        int32_t  y   = queue[head++];
+        size_t   idx = (size_t)y * (size_t)w + (size_t)x;
 
-        /* Apply the spread mask to this cell. */
         m->cells[idx] |= spread_mask;
         ++filled;
 
         for(int d = 0; d < 4; ++d)
         {
-            int32_t nx = (int32_t)x + dx[d];
-            int32_t ny = (int32_t)y + dy[d];
+            int32_t nx = x + dx[d];
+            int32_t ny = y + dy[d];
             if(nx < 0 || (uint32_t)nx >= w || ny < 0 || (uint32_t)ny >= h)
                 continue;
             size_t nidx = (size_t)ny * (size_t)w + (size_t)nx;
-            if(m->visited[nidx] == m->visit_stamp)
+            if(m->visited[nidx] == stamp)
                 continue;
-            /* Blocker cells stop propagation (they are not visited). */
             if((m->cells[nidx] & blocker) != 0u)
                 continue;
-            m->visited[nidx] = m->visit_stamp;
-            queue[tail++] = nidx;
+            m->visited[nidx] = stamp;
+            queue[tail++] = nx;
+            queue[tail++] = ny;
         }
     }
 
-    MU_FREE(queue);
     return filled;
 }
 

@@ -166,15 +166,17 @@ MU_INLINE void mu_ngram_train(mu_ngram* n, const uint32_t* tokens,
         {
             if(n->context_count >= n->context_cap)
             {
+                if(n->context_cap > UINT32_MAX / 2u)
+                    return;
                 uint32_t nc = n->context_cap * 2u;
                 uint64_t* ck = (uint64_t*)MU_REALLOC(
-                    n->context_keys, sizeof(uint64_t) * nc);
+                    n->context_keys, sizeof(uint64_t) * (size_t)nc);
+                if(ck) n->context_keys = ck;
                 uint32_t* ct = (uint32_t*)MU_REALLOC(
-                    n->context_totals, sizeof(uint32_t) * nc);
+                    n->context_totals, sizeof(uint32_t) * (size_t)nc);
+                if(ct) n->context_totals = ct;
                 if(!ck || !ct)
                     return;
-                n->context_keys = ck;
-                n->context_totals = ct;
                 n->context_cap = nc;
             }
             cidx = n->context_count++;
@@ -198,9 +200,11 @@ MU_INLINE void mu_ngram_train(mu_ngram* n, const uint32_t* tokens,
         {
             if(n->entry_count >= n->entry_cap)
             {
+                if(n->entry_cap > UINT32_MAX / 2u)
+                    return;
                 uint32_t nc = n->entry_cap * 2u;
                 mu_ngram_count_entry* ne = (mu_ngram_count_entry*)MU_REALLOC(
-                    n->entries, sizeof(mu_ngram_count_entry) * nc);
+                    n->entries, sizeof(mu_ngram_count_entry) * (size_t)nc);
                 if(!ne)
                     return;
                 n->entries = ne;

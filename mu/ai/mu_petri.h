@@ -97,6 +97,15 @@ MU_INLINE void mu_petri_clear(mu_petri_net* net)
 {
     MU_ASSERT(net != NULL);
     MU_MEMSET(net->marking, 0, sizeof(uint32_t) * net->place_count);
+    for(uint32_t i = 0; i < net->transition_count; ++i)
+    {
+        MU_FREE(net->transitions[i].pre);
+        MU_FREE(net->transitions[i].post);
+        net->transitions[i].pre = NULL;
+        net->transitions[i].post = NULL;
+        net->transitions[i].pre_count = net->transitions[i].pre_cap = 0u;
+        net->transitions[i].post_count = net->transitions[i].post_cap = 0u;
+    }
     net->transition_count = 0;
 }
 
@@ -296,123 +305,101 @@ MU_INLINE bool mu_petri_reachable(mu_petri_net* net,
         return match;
     }
 
-    /* BFS with fingerprint visited set. */
-    /* Queue of markings stored as u64 fingerprints. */
-    uint64_t* queue = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * 4096u);
-    if(!queue)
+    /* BFS over exact full-width markings with O(1) open-addressed visited set. */
+    uint32_t P = net->place_count;
+    if(P == 0u)
         return false;
-    uint32_t head = 0, tail = 0;
 
-    /* current marking fingerprint */
+    const uint32_t MAX_STATES = 4096u;
+    const uint32_t HT_CAP = 8192u;
+    size_t state_stride = (size_t)P * sizeof(uint32_t);
+    if((size_t)(MAX_STATES + 2u) > SIZE_MAX / state_stride)
+        return false;
+
+    uint32_t* states = (uint32_t*)MU_MALLOC((size_t)(MAX_STATES + 2u) * state_stride);
+    uint32_t* buckets = (uint32_t*)MU_CALLOC(HT_CAP, sizeof(uint32_t));
+    if(!states || !buckets)
     {
-        uint64_t fp = 0;
-        for(uint32_t i = 0; i < net->place_count; ++i)
+        MU_FREE(states);
+        MU_FREE(buckets);
+        return false;
+    }
+
+    uint32_t* saved_root = states + (size_t)MAX_STATES * (size_t)P;
+    uint32_t* before_step = saved_root + (size_t)P;
+    MU_MEMCPY(saved_root, net->marking, state_stride);
+
+    uint32_t head = 0u, tail = 0u;
+    MU_MEMCPY(states, net->marking, state_stride);
+    {
+        uint64_t h = UINT64_C(14695981039346656037);
+        for(uint32_t p = 0; p < P; ++p)
         {
-            uint32_t t = net->marking[i];
-            if(t > 15u) t = 15u; /* saturate */
-            fp |= (uint64_t)t << (i * 4u);
+            h ^= (uint64_t)states[p];
+            h *= UINT64_C(1099511628211);
         }
-        queue[tail++] = fp;
-    }
-
-    /* visited set: simple open addressing over u64 */
-    uint32_t vcap = 4096u;
-    uint64_t* visited = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * vcap);
-    if(!visited)
-    {
-        MU_FREE(queue);
-        return false;
-    }
-    uint32_t vcount = 0;
-
-    /* target fingerprint */
-    uint64_t target_fp = 0;
-    for(uint32_t i = 0; i < net->place_count; ++i)
-    {
-        uint32_t t = target[i];
-        if(t > 15u) t = 15u;
-        target_fp |= (uint64_t)t << (i * 4u);
+        buckets[(uint32_t)h & (HT_CAP - 1u)] = 1u;
+        tail = 1u;
     }
 
     bool found = false;
     while(head < tail && !found)
     {
-        uint64_t cur_fp = queue[head++];
-        if(cur_fp == target_fp)
+        uint32_t cur_id = head++;
+        const uint32_t* cur = states + (size_t)cur_id * (size_t)P;
+        if(memcmp(cur, target, state_stride) == 0)
         {
             found = true;
             break;
         }
-        /* membership check */
-        bool seen = false;
-        for(uint32_t v = 0; v < vcount; ++v)
-        {
-            if(visited[v] == cur_fp)
-            {
-                seen = true;
-                break;
-            }
-        }
-        if(seen)
-            continue;
-        if(vcount >= vcap)
-        {
-            /* grow */
-            uint32_t nc = vcap * 2u;
-            uint64_t* nv = (uint64_t*)MU_REALLOC(visited, sizeof(uint64_t) * nc);
-            if(!nv) break;
-            visited = nv;
-            vcap = nc;
-        }
-        visited[vcount++] = cur_fp;
 
-        /* restore marking from fingerprint */
-        uint32_t saved[16];
-        for(uint32_t i = 0; i < net->place_count; ++i)
-            saved[i] = net->marking[i];
-        for(uint32_t i = 0; i < net->place_count; ++i)
-            net->marking[i] = (uint32_t)((cur_fp >> (i * 4u)) & 0xFu);
-
-        /* expand: fire every enabled transition */
+        MU_MEMCPY(net->marking, cur, state_stride);
         for(uint32_t t = 0; t < net->transition_count && !found; ++t)
         {
-            if(mu_petri_enabled(net, t))
+            if(!mu_petri_enabled(net, t))
+                continue;
+            MU_MEMCPY(before_step, net->marking, state_stride);
+            mu_petri_fire(net, t);
+            if(memcmp(net->marking, target, state_stride) == 0)
             {
-                uint32_t before[16];
-                for(uint32_t i = 0; i < net->place_count; ++i)
-                    before[i] = net->marking[i];
-                mu_petri_fire(net, t);
-                uint64_t nfp = 0;
-                for(uint32_t i = 0; i < net->place_count; ++i)
+                found = true;
+                break;
+            }
+            if(tail < MAX_STATES)
+            {
+                uint64_t h = UINT64_C(14695981039346656037);
+                for(uint32_t p = 0; p < P; ++p)
                 {
-                    uint32_t v = net->marking[i];
-                    if(v > 15u) v = 15u;
-                    nfp |= (uint64_t)v << (i * 4u);
+                    h ^= (uint64_t)net->marking[p];
+                    h *= UINT64_C(1099511628211);
                 }
-                /* push if not visited */
-                bool seen2 = false;
-                for(uint32_t v = 0; v < vcount; ++v)
+                uint32_t slot = (uint32_t)h & (HT_CAP - 1u);
+                bool seen = false;
+                while(buckets[slot] != 0u)
                 {
-                    if(visited[v] == nfp)
+                    uint32_t eid = buckets[slot] - 1u;
+                    if(memcmp(states + (size_t)eid * (size_t)P, net->marking, state_stride) == 0)
                     {
-                        seen2 = true;
+                        seen = true;
                         break;
                     }
+                    slot = (slot + 1u) & (HT_CAP - 1u);
                 }
-                if(!seen2 && tail < 4096u)
-                    queue[tail++] = nfp;
-                /* restore */
-                for(uint32_t i = 0; i < net->place_count; ++i)
-                    net->marking[i] = before[i];
+                if(!seen)
+                {
+                    uint32_t nid = tail++;
+                    MU_MEMCPY(states + (size_t)nid * (size_t)P, net->marking, state_stride);
+                    buckets[slot] = nid + 1u;
+                }
             }
+            MU_MEMCPY(net->marking, before_step, state_stride);
         }
-        /* restore original marking */
-        for(uint32_t i = 0; i < net->place_count; ++i)
-            net->marking[i] = saved[i];
     }
 
-    MU_FREE(queue);
-    MU_FREE(visited);
+    MU_MEMCPY(net->marking, saved_root, state_stride);
+    MU_FREE(states);
+    MU_FREE(buckets);
+    return found;
     return found;
 }
 

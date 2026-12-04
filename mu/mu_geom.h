@@ -140,7 +140,9 @@ MU_INLINE mu_hit mu_ray_aabb(const mu_ray* r, const mu_aabb* b)
     float t_min = -FLT_MAX;
     float t_max =  FLT_MAX;
     int   axis  = -1;
-    int   sign  = 0; /* +1 = entering from min side, -1 = from max side */
+    int   sign  = 0; /* outward normal of entered slab */
+    int   exit_axis = -1;
+    int   exit_sign = 0; /* outward normal of exited slab */
 
     for(int c = 0; c < 3; ++c)
     {
@@ -163,10 +165,14 @@ MU_INLINE mu_hit mu_ray_aabb(const mu_ray* r, const mu_aabb* b)
         {
             t_min = t0;
             axis = c;
-            sign = (d > 0.0f) ? 1 : -1;
+            sign = (d > 0.0f) ? -1 : 1;
         }
         if(t1 < t_max)
+        {
             t_max = t1;
+            exit_axis = c;
+            exit_sign = (d > 0.0f) ? 1 : -1;
+        }
         if(t_min > t_max)
             return h; /* missed */
     }
@@ -186,7 +192,20 @@ MU_INLINE mu_hit mu_ray_aabb(const mu_ray* r, const mu_aabb* b)
     if(t_max < 0.0f)
         return h; /* hit is behind the ray */
 
-    float t = (t_min < 0.0f) ? t_max : t_min;
+    float t;
+    int   hit_axis, hit_sign;
+    if(t_min < 0.0f)
+    {
+        t = t_max;
+        hit_axis = exit_axis;
+        hit_sign = exit_sign;
+    }
+    else
+    {
+        t = t_min;
+        hit_axis = axis;
+        hit_sign = sign;
+    }
     if(t < 0.0f)
         return h;
 
@@ -196,7 +215,8 @@ MU_INLINE mu_hit mu_ray_aabb(const mu_ray* r, const mu_aabb* b)
     h.point[1] = r->origin[1] + r->dir[1] * t;
     h.point[2] = r->origin[2] + r->dir[2] * t;
     h.normal[0] = h.normal[1] = h.normal[2] = 0.0f;
-    h.normal[axis] = (float)sign;
+    if(hit_axis >= 0)
+        h.normal[hit_axis] = (float)hit_sign;
     return h;
 }
 
@@ -211,6 +231,9 @@ MU_INLINE mu_hit mu_ray_sphere(const mu_ray* r, const mu_sphere* s)
     h.t = 0.0f;
     h.normal[0] = h.normal[1] = h.normal[2] = 0.0f;
     h.point[0] = h.point[1] = h.point[2] = 0.0f;
+
+    if(s->radius <= 0.0f)
+        return h;
 
     float oc[3] = { r->origin[0] - s->center[0],
                     r->origin[1] - s->center[1],
@@ -516,19 +539,24 @@ MU_INLINE mu_hit mu_ray_capsule(const mu_ray* r, const mu_capsule* c)
     }
     else
     {
-        /* Ray parallel to cylinder axis: hit iff |w_perp| <= radius,
-         * any t works; the segment endpoints clamp the valid range. */
+        /* Ray parallel to cylinder axis (or zero direction): hit iff |w_perp| <= radius,
+         * valid t range comes from the axial segment bounds. */
         if(cc <= 0.0f)
         {
-            /* The whole ray is within the cylinder radius radially;
-             * valid t range is where the axial position is in [0, seg_len]. */
-            float t_a = -w_parallel / d_parallel;
-            float t_b = (seg_len - w_parallel) / d_parallel;
-            float t_lo = MU_MIN(t_a, t_b);
-            float t_hi = MU_MAX(t_a, t_b);
-            float t_start = MU_MAX(t_lo, 0.0f);
-            if(t_start <= t_hi)
-                MU_GEOM_CONSIDER(t_start);
+            if(fabsf(d_parallel) > 1e-12f)
+            {
+                float t_a = -w_parallel / d_parallel;
+                float t_b = (seg_len - w_parallel) / d_parallel;
+                float t_lo = MU_MIN(t_a, t_b);
+                float t_hi = MU_MAX(t_a, t_b);
+                float t_start = MU_MAX(t_lo, 0.0f);
+                if(t_start <= t_hi)
+                    MU_GEOM_CONSIDER(t_start);
+            }
+            else if(w_parallel >= 0.0f && w_parallel <= seg_len)
+            {
+                MU_GEOM_CONSIDER(0.0f);
+            }
         }
     }
 

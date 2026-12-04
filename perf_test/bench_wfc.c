@@ -434,9 +434,9 @@ static void run_case(const char *name, uint32_t variant, uint32_t grid, uint32_t
     qsort(out->t_mu, REPS, sizeof(double), cmp_double);
 
     {
-        double mean = 0.0, var = 0.0, geo = 0.0, med_n = out->t_naive[REPS / 2], med_m = out->t_mu[REPS / 2];
+        double mean = 0.0, var = 0.0, med_n = out->t_naive[REPS / 2], med_m = out->t_mu[REPS / 2];
 
-        for (i = 0; i < REPS; ++i) { mean += out->t_mu[i]; geo += log(out->t_naive[i] / out->t_mu[i]); }
+        for (i = 0; i < REPS; ++i) mean += out->t_mu[i];
         mean /= REPS;
         for (i = 0; i < REPS; ++i) var += (out->t_mu[i] - mean) * (out->t_mu[i] - mean);
         var /= REPS;

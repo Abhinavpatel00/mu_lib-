@@ -73,15 +73,24 @@ MU_INLINE bool mu_blackboard_init(mu_blackboard* b, uint32_t max_entries)
 {
     MU_ASSERT(b != NULL);
     MU_ASSERT(max_entries > 0u);
+    if (!b || max_entries == 0u || max_entries > 0x40000000u)
+        return false;
 
-    b->slots = (mu_bb_slot*)MU_MALLOC(sizeof(mu_bb_slot) * max_entries);
+    b->slots = (mu_bb_slot*)MU_MALLOC(sizeof(mu_bb_slot) * (size_t)max_entries);
     if(!b->slots)
         return false;
 
     /* map capacity: next pow2 >= max_entries * 2 (load factor < 0.5) */
     uint32_t cap = 8u;
-    while(cap < max_entries * 2u)
+    uint32_t target_cap = max_entries * 2u;
+    while(cap < target_cap && cap < 0x80000000u)
         cap <<= 1;
+    if (cap < target_cap)
+    {
+        MU_FREE(b->slots);
+        b->slots = NULL;
+        return false;
+    }
 
     b->map_keys = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * cap);
     b->map_vals = (int32_t*)MU_MALLOC(sizeof(int32_t) * cap);
@@ -116,6 +125,9 @@ MU_INLINE bool mu_blackboard_init_static(mu_blackboard* b, uint32_t max_entries,
 {
     MU_ASSERT(b != NULL);
     MU_ASSERT(max_entries > 0u && map_cap > 0u);
+    if (!b || !slots || !map_keys || !map_vals ||
+        max_entries == 0u || map_cap < max_entries || (map_cap & (map_cap - 1u)) != 0u)
+        return false;
 
     b->slots = slots;
     b->map_keys = map_keys;
@@ -189,7 +201,7 @@ static void mu_bb_map_insert(mu_blackboard* b, uint32_t key, int32_t slot)
     uint32_t cap = b->map_cap;
     uint32_t mask = cap - 1u;
     uint32_t h = (uint32_t)(hk >> 32);
-    for(uint32_t probe = 0;; ++probe)
+    for(uint32_t probe = 0; probe < cap; ++probe)
     {
         uint32_t idx = (h + probe) & mask;
         if(b->map_vals[idx] < 0 || b->map_keys[idx] == hk)

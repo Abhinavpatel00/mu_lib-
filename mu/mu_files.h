@@ -87,8 +87,9 @@ MU_INLINE uint32_t mu_files_path_normalize(char* MU_RESTRICT out, uint32_t out_c
     if(out_cap < 2u)
         return 2u;
 
-    /* Stack of path component offsets into `path`. */
-    uint32_t comp[1024];
+    /* Stack of path component offsets & lengths into `path`. */
+    uint32_t comp_start[1024];
+    uint32_t comp_len[1024];
     uint32_t comp_count = 0;
     uint32_t i = 0;
 
@@ -116,19 +117,19 @@ MU_INLINE uint32_t mu_files_path_normalize(char* MU_RESTRICT out, uint32_t out_c
                 --comp_count; /* pop */
             continue;
         }
-        comp[comp_count++] = start;
-        /* component length handled via next start; store length implicitly */
-        /* We need lengths too — pack them: use a parallel array would be cleaner,
-         * but to keep this header small we store (start << 16) | len. */
-        comp[comp_count - 1] = (start << 16) | len;
+        if(comp_count >= (uint32_t)MU_ARRAY_COUNT(comp_start))
+            return 0u;
+        comp_start[comp_count] = start;
+        comp_len[comp_count]   = len;
+        ++comp_count;
     }
 
     /* Write out. */
     uint32_t w = 0;
     for(uint32_t c = 0; c < comp_count; ++c)
     {
-        uint32_t start = comp[c] >> 16;
-        uint32_t len   = comp[c] & 0xFFFFu;
+        uint32_t start = comp_start[c];
+        uint32_t len   = comp_len[c];
         if(w > 0u)
             out[w++] = MU_FILES_PATH_SEP;
         if(w + len > out_cap - 1u)
@@ -179,17 +180,14 @@ MU_INLINE uint32_t mu_files_dirname(char* MU_RESTRICT out, uint32_t out_cap,
     uint32_t sep = cut;
     while(sep > 0u && path[sep - 1] != MU_FILES_PATH_SEP)
         --sep;
-    uint32_t len = sep; /* characters [0, sep) */
-    if(len == 0u)
-    {
-        len = 1u; /* "." */
-    }
+    uint32_t len = (sep > 0u) ? sep : 1u; /* "." when no separator */
     uint32_t need = len + 1u;
     if(out_cap < need)
         return need;
-    if(len > 1u)
-        MU_MEMCPY(out, path, len - 1u);
-    out[len - 1u] = '.';
+    if(sep > 0u)
+        MU_MEMCPY(out, path, sep);
+    else
+        out[0] = '.';
     out[len] = '\0';
     return need;
 }
@@ -556,6 +554,8 @@ MU_INLINE bool mu_files_mmap_read(const char* path, mu_files_mmap* MU_RESTRICT o
     if(map == MAP_FAILED)
     {
         close(fd);
+        out->fd = -1;
+        out->size = 0;
         return false;
     }
     out->data = map;

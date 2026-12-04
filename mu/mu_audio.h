@@ -404,14 +404,18 @@ static void mu_audio__mix_loops(mu_audio_context *ctx, float *out, uint32_t n)
         float dl = ctx->voice_gain_delta_l[id], dr = ctx->voice_gain_delta_r[id];
         float tl = ctx->voice_gain_target_l[id], tr = ctx->voice_gain_target_r[id];
         uint32_t ramp = ctx->voice_ramp_remaining[id];
+        if (frames == 0u) { ++v; continue; }
         if (channels == 1u)
         {
             for (uint32_t f = 0; f < n; ++f)
             {
                 if (MU_UNLIKELY(pos >= (float)frames))
-                    pos -= floorf(pos / (float)frames) * (float)frames;
+                    pos = fmodf(pos, (float)frames);
+                if (MU_UNLIKELY(pos < 0.0f || pos >= (float)frames))
+                    pos = 0.0f;
                 uint32_t i0 = (uint32_t)pos;
-                uint32_t i1 = (i0 + 1u == frames) ? 0u : i0 + 1u;
+                if (MU_UNLIKELY(i0 >= frames)) i0 = 0u;
+                uint32_t i1 = (i0 + 1u >= frames) ? 0u : i0 + 1u;
                 float t = pos - (float)i0;
                 float s0 = src[i0], s1 = src[i1];
                 float sample = s0 + (s1 - s0) * t;
@@ -426,9 +430,12 @@ static void mu_audio__mix_loops(mu_audio_context *ctx, float *out, uint32_t n)
             for (uint32_t f = 0; f < n; ++f)
             {
                 if (MU_UNLIKELY(pos >= (float)frames))
-                    pos -= floorf(pos / (float)frames) * (float)frames;
+                    pos = fmodf(pos, (float)frames);
+                if (MU_UNLIKELY(pos < 0.0f || pos >= (float)frames))
+                    pos = 0.0f;
                 uint32_t i0 = (uint32_t)pos;
-                uint32_t i1 = (i0 + 1u == frames) ? 0u : i0 + 1u;
+                if (MU_UNLIKELY(i0 >= frames)) i0 = 0u;
+                uint32_t i1 = (i0 + 1u >= frames) ? 0u : i0 + 1u;
                 float t = pos - (float)i0;
                 size_t p0 = (size_t)i0 * 2u, p1 = (size_t)i1 * 2u;
                 float left = src[p0] + (src[p1] - src[p0]) * t;
@@ -440,7 +447,9 @@ static void mu_audio__mix_loops(mu_audio_context *ctx, float *out, uint32_t n)
             }
         }
         if (pos >= (float)frames)
-            pos -= floorf(pos / (float)frames) * (float)frames;
+            pos = fmodf(pos, (float)frames);
+        if (pos < 0.0f || pos >= (float)frames)
+            pos = 0.0f;
         ctx->voice_cursor_frames[id] = pos;
         ctx->voice_gain_l[id] = gl; ctx->voice_gain_r[id] = gr;
         ctx->voice_ramp_remaining[id] = ramp;

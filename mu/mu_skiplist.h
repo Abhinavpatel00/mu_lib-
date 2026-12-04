@@ -505,8 +505,25 @@ MU_INLINE int mu_sl_remove(mu_skiplist *l, mu_sl_node *node)
 /* Detach everything. Nodes are left untouched; only the pooled blocks return. */
 MU_INLINE void mu_sl_clear(mu_skiplist *l)
 {
-    uint32_t i;
+    mu_sl_node *n = l->head_next[0];
+    uint32_t    i;
 
+    while (n)
+    {
+        mu_sl_node *next = n->next[0];
+
+        if (!n->embedded && n->block)
+        {
+            mu_sl_node *block = (mu_sl_node *)n->block;
+
+            block->level = n->level;
+            mu_sl__block_free(l, block);
+            n->block = NULL;
+            n->next = NULL;
+            n->span = NULL;
+        }
+        n = next;
+    }
     for (i = 0; i < MU_SL_MAX_LEVEL; ++i)
     {
         l->head_next[i] = NULL;

@@ -4356,6 +4356,7 @@ MU_INLINE mu_noise_sample2 mu_noise_dfbm1(mu_noise_fn1 base, float x, uint32_t s
      * difference of the *sum*, which is exact for a C1 field and only costs two
      * extra evaluations, not 2*octaves. */
     mu_noise_sample2 r;
+    if (eps <= 0.0f) eps = 1e-3f;
     r.value = mu_noise_fbm1(base, x, seed, octaves, lacunarity, gain);
     mu_noise_vec2 slope = {
         (mu_noise_fbm1(base, x + eps, seed, octaves, lacunarity, gain) -

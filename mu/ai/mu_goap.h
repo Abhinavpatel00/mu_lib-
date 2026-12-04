@@ -163,7 +163,7 @@ MU_INLINE int mu_goap_plan(const mu_goap_op* ops, int n_ops,
                 rev[len++] = nodes[cur].op;
                 cur = nodes[cur].parent;
             }
-            if (len > max_out) return -1;
+            if (nodes[cur].parent >= 0 || len > max_out) return -1;
             for (i = 0; i < len; ++i)
                 out_ops[i] = rev[len - 1 - i];
             return len;
@@ -179,10 +179,9 @@ MU_INLINE int mu_goap_plan(const mu_goap_op* ops, int n_ops,
             if (!mu_goap_satisfies(&nodes[best].state, &ops[i].pre)) continue;
             next = mu_goap_apply(&nodes[best].state, &ops[i]);
             g = nodes[best].g + ops[i].cost;
-            /* dedup against open nodes */
+            /* dedup against both open and closed nodes (reopen if strictly cheaper) */
             for (j = 0; j < n_nodes; ++j)
             {
-                if (nodes[j].closed) continue;
                 if (mu_goap_equals(&nodes[j].state, &next))
                 {
                     dup = 1;
@@ -192,6 +191,11 @@ MU_INLINE int mu_goap_plan(const mu_goap_op* ops, int n_ops,
                         nodes[j].f = g + (float)mu_goap_h(&next, goal);
                         nodes[j].parent = best;
                         nodes[j].op = i;
+                        if (nodes[j].closed)
+                        {
+                            nodes[j].closed = 0;
+                            --closed_count;
+                        }
                     }
                     break;
                 }
