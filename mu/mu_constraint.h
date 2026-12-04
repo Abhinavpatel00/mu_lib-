@@ -134,15 +134,20 @@ MU_INLINE bool mu_csp_add_var(mu_csp* csp, const uint32_t* values,
     MU_ASSERT(out_var != NULL);
     if(csp->var_count >= csp->var_cap)
         return false;
-    uint32_t vi = csp->var_count++;
-    mu_csp_var* v = &csp->vars[vi];
-    v->values = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * count);
-    v->count = count;
-    v->cap = count;
-    if(count > 0u && v->values == NULL)
+#if SIZE_MAX <= 0xFFFFFFFFULL
+    if((uint64_t)count > (uint64_t)(SIZE_MAX / sizeof(uint32_t)))
+        return false;
+#endif
+    uint32_t* vals = count > 0u ? (uint32_t*)MU_MALLOC(sizeof(uint32_t) * (size_t)count) : NULL;
+    if(count > 0u && vals == NULL)
         return false;
     if(count > 0u)
-        MU_MEMCPY(v->values, values, sizeof(uint32_t) * count);
+        MU_MEMCPY(vals, values, sizeof(uint32_t) * (size_t)count);
+    uint32_t vi = csp->var_count++;
+    mu_csp_var* v = &csp->vars[vi];
+    v->values = vals;
+    v->count = count;
+    v->cap = count;
     *out_var = vi;
     return true;
 }
@@ -157,11 +162,20 @@ MU_INLINE bool mu_csp_add_constraint(mu_csp* csp, uint32_t var_a,
     MU_ASSERT(csp != NULL);
     MU_ASSERT(var_a < csp->var_count && var_b < csp->var_count);
     MU_ASSERT(check != NULL);
+    if(csp->var_constraint_n[var_a] >= csp->max_degree ||
+       (var_a != var_b && csp->var_constraint_n[var_b] >= csp->max_degree))
+        return false;
     if(csp->constraint_count >= csp->constraint_cap)
     {
-        uint32_t nc = csp->constraint_cap * 2u;
+        if(csp->constraint_cap > UINT32_MAX / 2u)
+            return false;
+        uint32_t nc = csp->constraint_cap ? csp->constraint_cap * 2u : 4u;
+#if SIZE_MAX <= 0xFFFFFFFFULL
+        if((uint64_t)nc > (uint64_t)(SIZE_MAX / sizeof(mu_csp_constraint)))
+            return false;
+#endif
         mu_csp_constraint* nc_arr = (mu_csp_constraint*)MU_REALLOC(
-            csp->constraints, sizeof(mu_csp_constraint) * nc);
+            csp->constraints, sizeof(mu_csp_constraint) * (size_t)nc);
         if(!nc_arr)
             return false;
         csp->constraints = nc_arr;
@@ -176,18 +190,15 @@ MU_INLINE bool mu_csp_add_constraint(mu_csp* csp, uint32_t var_a,
     /* record adjacency for both endpoints (avoid duplicate degree bloat) */
     if(var_a != var_b)
     {
-        if(csp->var_constraint_n[var_a] < csp->max_degree)
-            csp->var_constraints[(size_t)var_a * (size_t)csp->max_degree +
-                                 csp->var_constraint_n[var_a]++] = ci;
-        if(csp->var_constraint_n[var_b] < csp->max_degree)
-            csp->var_constraints[(size_t)var_b * (size_t)csp->max_degree +
-                                 csp->var_constraint_n[var_b]++] = ci;
+        csp->var_constraints[(size_t)var_a * (size_t)csp->max_degree +
+                             csp->var_constraint_n[var_a]++] = ci;
+        csp->var_constraints[(size_t)var_b * (size_t)csp->max_degree +
+                             csp->var_constraint_n[var_b]++] = ci;
     }
     else
     {
-        if(csp->var_constraint_n[var_a] < csp->max_degree)
-            csp->var_constraints[(size_t)var_a * (size_t)csp->max_degree +
-                                 csp->var_constraint_n[var_a]++] = ci;
+        csp->var_constraints[(size_t)var_a * (size_t)csp->max_degree +
+                             csp->var_constraint_n[var_a]++] = ci;
     }
     return true;
 }
@@ -252,15 +263,23 @@ static bool mu_csp_forward_check(mu_csp_search* s, uint32_t v, uint32_t val)
                 /* trail the removal for undo */
                 if(s->trail_n == s->trail_cap)
                 {
+                    if(s->trail_cap > UINT32_MAX / 2u)
+                        return false;
                     uint32_t nc = s->trail_cap ? s->trail_cap * 2u : 64u;
+#if SIZE_MAX <= 0xFFFFFFFFULL
+                    if((uint64_t)nc > (uint64_t)(SIZE_MAX / sizeof(uint32_t)))
+                        return false;
+#endif
                     uint32_t* tv = (uint32_t*)MU_REALLOC(
-                        s->trail_var, sizeof(uint32_t) * nc);
+                        s->trail_var, sizeof(uint32_t) * (size_t)nc);
+                    if(tv)
+                        s->trail_var = tv;
                     uint32_t* tv2 = (uint32_t*)MU_REALLOC(
-                        s->trail_val, sizeof(uint32_t) * nc);
+                        s->trail_val, sizeof(uint32_t) * (size_t)nc);
+                    if(tv2)
+                        s->trail_val = tv2;
                     if(!tv || !tv2)
                         return false;
-                    s->trail_var = tv;
-                    s->trail_val = tv2;
                     s->trail_cap = nc;
                 }
                 s->trail_var[s->trail_n] = other;
@@ -342,7 +361,7 @@ static bool mu_csp_search_rec(mu_csp_search* s)
                 csp->var_constraints[(size_t)v * (size_t)max_deg + d];
             const mu_csp_constraint* con = &csp->constraints[ci];
             uint32_t other = (con->var_a == v) ? con->var_b : con->var_a;
-            uint32_t oval = s->assignment[other];
+            uint32_t oval = (other == v) ? val : s->assignment[other];
             if(oval == MU_INVALID_INDEX)
                 continue; /* not assigned yet */
             bool ok;

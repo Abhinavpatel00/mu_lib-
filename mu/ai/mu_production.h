@@ -123,6 +123,8 @@ MU_INLINE void mu_production_clear(mu_production* p)
     MU_ASSERT(p != NULL);
     p->rule_count = 0;
     p->fact_count = 0;
+    if(p->facts && p->fact_cap > 0u)
+        MU_MEMSET(p->facts, 0, sizeof(uint32_t) * (size_t)p->fact_cap);
 }
 
 MU_INLINE uint32_t mu_production_rule_count(const mu_production* p)
@@ -197,6 +199,8 @@ static bool mu_prod_add_fact(mu_production* p, uint32_t fact)
 
 static void mu_prod_del_fact(mu_production* p, uint32_t fact)
 {
+    if(fact == 0u || !p->facts || p->fact_cap == 0u)
+        return;
     uint32_t cap = p->fact_cap;
     uint32_t mask = cap - 1u;
     uint32_t h = mu_prod_hash_fact(fact) & mask;
@@ -207,7 +211,28 @@ static void mu_prod_del_fact(mu_production* p, uint32_t fact)
             return;
         if(p->facts[idx] == fact)
         {
-            p->facts[idx] = 0u;
+            /* Backshift subsequent elements so open-addressed chains stay unbroken. */
+            uint32_t i = idx;
+            for(;;)
+            {
+                p->facts[i] = 0u;
+                uint32_t j = (i + 1u) & mask;
+                while(p->facts[j] != 0u)
+                {
+                    uint32_t home = mu_prod_hash_fact(p->facts[j]) & mask;
+                    bool can_shift = (i < j) ? (home <= i || home > j)
+                                             : (home <= i && home > j);
+                    if(can_shift)
+                    {
+                        p->facts[i] = p->facts[j];
+                        i = j;
+                        break;
+                    }
+                    j = (j + 1u) & mask;
+                }
+                if(p->facts[j] == 0u)
+                    break;
+            }
             --p->fact_count;
             return;
         }

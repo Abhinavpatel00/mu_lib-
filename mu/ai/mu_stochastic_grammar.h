@@ -163,12 +163,16 @@ MU_INLINE bool mu_grammar_add_production(mu_grammar* g, uint32_t lhs,
         s->prods = np;
         s->prod_cap = nc;
     }
-    uint32_t pi = s->prod_count++;
-    s->prods[pi].rhs = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * rhs_count);
-    if(rhs_count > 0u && s->prods[pi].rhs == NULL)
-        return false;
+    uint32_t* rhs_copy = NULL;
     if(rhs_count > 0u)
-        MU_MEMCPY(s->prods[pi].rhs, rhs, sizeof(uint32_t) * rhs_count);
+    {
+        rhs_copy = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * (size_t)rhs_count);
+        if(!rhs_copy)
+            return false;
+        MU_MEMCPY(rhs_copy, rhs, sizeof(uint32_t) * (size_t)rhs_count);
+    }
+    uint32_t pi = s->prod_count++;
+    s->prods[pi].rhs = rhs_copy;
     s->prods[pi].rhs_count = rhs_count;
     s->prods[pi].rhs_cap = rhs_count;
     s->prods[pi].weight = weight;
@@ -195,8 +199,7 @@ MU_INLINE void mu_grammar_normalize(mu_grammar* g)
         float cum = 0.0f;
         for(uint32_t p = 0; p < s->prod_count; ++p)
         {
-            s->prods[p].weight /= total;
-            cum += s->prods[p].weight;
+            cum += s->prods[p].weight / total;
             s->prods[p].cumulative = cum;
         }
         /* clamp last cumulative to exactly 1 to avoid float drift */

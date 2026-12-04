@@ -44,10 +44,12 @@ typedef struct mu_bandit
     float    epsilon;      /* EPS_GREEDY                                   */
     float    discount;     /* DISCOUNTED_UCB: per-pull decay, e.g. 0.999   */
     uint32_t pulls[MU_BANDIT_MAX_ARMS];
+    float    eff_pulls[MU_BANDIT_MAX_ARMS]; /* discounted pull counts        */
     float    reward_sum[MU_BANDIT_MAX_ARMS];
     float    alpha[MU_BANDIT_MAX_ARMS];   /* Beta posterior, Thompson      */
     float    beta_[MU_BANDIT_MAX_ARMS];
     uint32_t total_pulls;
+    float    eff_total_pulls;
 } mu_bandit;
 
 /* ---------- caller-owned rng (xorshift32) ---------- */
@@ -128,9 +130,11 @@ MU_INLINE void mu_bandit_init(mu_bandit* b, mu_bandit_method method,
     {
         b->pulls[i] = 0;
         b->reward_sum[i] = 0.0f;
+        b->eff_pulls[i] = 0.0f;
         b->alpha[i] = 1.0f;
         b->beta_[i] = 1.0f;
     }
+    b->eff_total_pulls = 0.0f;
 }
 
 MU_INLINE void mu_bandit_update(mu_bandit* b, int arm, float reward)
@@ -144,15 +148,18 @@ MU_INLINE void mu_bandit_update(mu_bandit* b, int arm, float reward)
         float d = b->discount;
         for (i = 0; i < b->n_arms; ++i)
         {
-            b->pulls[i] = (uint32_t)((float)b->pulls[i] * d);
+            b->eff_pulls[i] *= d;
             b->reward_sum[i] *= d;
         }
+        b->eff_total_pulls *= d;
     }
     b->pulls[arm] += 1;
+    b->eff_pulls[arm] += 1.0f;
     b->reward_sum[arm] += reward;
     b->alpha[arm] += reward;
     b->beta_[arm] += 1.0f - reward;
     b->total_pulls += 1;
+    b->eff_total_pulls += 1.0f;
 }
 
 /* Choose an arm. `rng` is caller-owned xorshift32 state (advances in place). */
@@ -197,9 +204,16 @@ MU_INLINE int mu_bandit_choose(mu_bandit* b, uint32_t* rng)
         best_score = -1.0f;
         for (i = 0; i < b->n_arms; ++i)
         {
-            float mean = b->reward_sum[i] / (float)b->pulls[i];
-            float bonus = sqrtf(2.0f * logf((float)b->total_pulls + 1.0f) /
-                                (float)b->pulls[i]);
+            float n_i = (b->method == MU_BANDIT_DISCOUNTED_UCB)
+                      ? b->eff_pulls[i]
+                      : (float)b->pulls[i];
+            float n_tot = (b->method == MU_BANDIT_DISCOUNTED_UCB)
+                        ? b->eff_total_pulls
+                        : (float)b->total_pulls;
+            if (n_i < 1e-12f) n_i = 1e-12f;
+            if (n_tot < 1.0f) n_tot = 1.0f;
+            float mean = b->reward_sum[i] / n_i;
+            float bonus = sqrtf(2.0f * logf(n_tot + 1.0f) / n_i);
             float score = mean + bonus;
             if (score > best_score) { best_score = score; best = i; }
         }

@@ -317,10 +317,12 @@ static MU_BENCH__UNUSED double mu_bench__batch(mu_bench_entry *e, uint64_t iters
 static MU_BENCH__UNUSED void mu_bench_run_one(mu_bench_entry *e, double target_ns, int samples,
                              double conf_threshold, int csv, FILE *csvf)
 {
-    uint64_t iters = e->state.iterations_hint ? e->state.iterations_hint : 1u;
+    uint64_t iters;
     double   s[MU_BENCH_MAX_SAMPLES];
     int      n = 0, warm;
 
+    if (e->state_init) e->state_init(&e->state);
+    iters = e->state.iterations_hint ? e->state.iterations_hint : 1u;
     if (e->setup) e->setup(&e->state);
 
     /* Calibrate: grow the batch until one batch takes at least target_ns. */

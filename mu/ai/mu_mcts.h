@@ -217,7 +217,9 @@ static float mu_mcts_ucb1(const mu_mcts_node* parent,
 {
     if(child->visits == 0u)
         return INFINITY;
-    float exploit = child->total_value / (float)child->visits;
+    /* child->total_value stores the child's to_move player score; parent
+     * maximizes its own complementary win expectation in zero-sum search. */
+    float exploit = 1.0f - (child->total_value / (float)child->visits);
     float explore = c * sqrtf(logf((float)parent->visits) /
                               (float)child->visits);
     return exploit + explore;
@@ -300,7 +302,7 @@ MU_INLINE uint32_t mu_mcts_search(mu_mcts* m, void* root_state,
 
         /* ---- expansion ---- */
         mu_mcts_node* leaf = &m->nodes[node];
-        if(!leaf->fully_expanded && leaf->untried_count > 0u)
+        if(!leaf->fully_expanded && leaf->untried_count > 0u && m->node_count < m->node_cap)
         {
             /* pick an untried action */
             uint32_t act = leaf->untried_actions[--leaf->untried_count];
@@ -310,7 +312,7 @@ MU_INLINE uint32_t mu_mcts_search(mu_mcts* m, void* root_state,
             if(!iface->apply(m->state_scratch, act))
             {
                 /* illegal (shouldn't happen); skip expansion */
-                node = MU_INVALID_INDEX; /* force backprop at leaf? */
+                node = MU_INVALID_INDEX;
             }
             else
             {
@@ -329,8 +331,8 @@ MU_INLINE uint32_t mu_mcts_search(mu_mcts* m, void* root_state,
                     cn->untried_count = (ca < 8u) ? ca : 8u;
                     cn->fully_expanded = (cn->untried_count == 0u) ? 1u : 0u;
                     node = child;
+                    current_player = (current_player + 1u) & 1u;
                 }
-                current_player = (current_player + 1u) & 1u;
             }
         }
 

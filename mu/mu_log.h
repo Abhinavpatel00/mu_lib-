@@ -196,9 +196,10 @@ MU_SLOG__UNUSED static log_logger *slog__find_or_create(const char *name)
     log_logger *tbl = slog__table();
     int         n   = slog__n_loggers();
     int         i;
+    const char *src = name ? name : "app";
 
     for (i = 0; i < n; ++i)
-        if (tbl[i].used && strcmp(tbl[i].name, name) == 0)
+        if (tbl[i].used && strcmp(tbl[i].name, src) == 0)
             return &tbl[i];
 
     if (n >= MU_SIMPLE_LOG_MAX_LOGGERS) return NULL;
@@ -210,8 +211,7 @@ MU_SLOG__UNUSED static log_logger *slog__find_or_create(const char *name)
     tbl[n].dump_fn = NULL;   /* use default dump */
     tbl[n].fmt_fn  = NULL;   /* use default fmt */
     {
-        const char *src = name ? name : "app";
-        size_t      len = strlen(src);
+        size_t len = strlen(src);
         if (len >= sizeof tbl[n].name) len = sizeof tbl[n].name - 1;
         memcpy(tbl[n].name, src, len);
         tbl[n].name[len] = '\0';
@@ -353,18 +353,16 @@ MU_SLOG__UNUSED static void slog__default_fmt(void *user,
     (void)line;
     (void)func;
 
-    time_t t = (time_t)(mu_clock_elapsed_ns() / 1000000000ULL);
-    struct tm *tm = localtime(&t);
-    int n = 0;
+    if (!out || cap == 0u) return;
 
-    if (tm)
-        n = snprintf(out, cap, "[%s] %02d:%02d:%02d %s: %s",
-                     slog__level_name(level),
-                     tm->tm_hour, tm->tm_min, tm->tm_sec,
-                     logger, msg ? msg : "");
-    else
-        n = snprintf(out, cap, "[%s] %s: %s",
-                     slog__level_name(level), logger, msg ? msg : "");
+    uint64_t secs = mu_clock_elapsed_ns() / 1000000000ULL;
+    int      hh   = (int)((secs / 3600ULL) % 24ULL);
+    int      mm   = (int)((secs / 60ULL) % 60ULL);
+    int      ss   = (int)(secs % 60ULL);
+    int      n    = snprintf(out, cap, "[%s] %02d:%02d:%02d %s: %s",
+                             slog__level_name(level),
+                             hh, mm, ss,
+                             logger, msg ? msg : "");
 
     if (n < 0) n = 0;
     if ((size_t)n > cap - 1) n = (int)(cap - 1);

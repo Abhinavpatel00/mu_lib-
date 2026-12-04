@@ -178,12 +178,13 @@ MU_INLINE bool mu_lsystem_add_rule(mu_lsystem* l, char symbol,
         l->rules = nr;
         l->rule_cap = nc;
     }
+    char* rep_copy = (char*)MU_MALLOC(sizeof(char) * ((size_t)len + 1u));
+    if(!rep_copy)
+        return false;
+    MU_MEMCPY(rep_copy, replacement, (size_t)len + 1u);
     uint32_t i = l->rule_count++;
     l->rules[i].symbol = symbol;
-    l->rules[i].replacement = (char*)MU_MALLOC(sizeof(char) * (len + 1u));
-    if(!l->rules[i].replacement)
-        return false;
-    MU_MEMCPY(l->rules[i].replacement, replacement, len + 1u);
+    l->rules[i].replacement = rep_copy;
     l->rules[i].replacement_len = len;
     return true;
 }
@@ -228,11 +229,11 @@ MU_INLINE bool mu_lsystem_iterate(mu_lsystem* l)
     for(uint32_t i = 0; i < l->rule_count; ++i)
         if(l->rules[i].replacement_len > max_repl)
             max_repl = l->rules[i].replacement_len;
-    uint32_t needed = l->current_len * (max_repl ? max_repl : 1u);
-    if(needed > l->max_len)
+    uint64_t needed = (uint64_t)l->current_len * (uint64_t)(max_repl ? max_repl : 1u);
+    if(needed > (uint64_t)l->max_len)
         return false;
 
-    char* next = (char*)MU_MALLOC(sizeof(char) * (l->max_len + 1u));
+    char* next = (char*)MU_MALLOC(sizeof(char) * ((size_t)l->max_len + 1u));
     if(!next)
         return false;
 
@@ -246,7 +247,7 @@ MU_INLINE bool mu_lsystem_iterate(mu_lsystem* l)
             if(l->rules[r].symbol == sym)
             {
                 uint32_t rlen = l->rules[r].replacement_len;
-                if(write + rlen > l->max_len)
+                if((uint64_t)write + (uint64_t)rlen > (uint64_t)l->max_len)
                 {
                     MU_FREE(next);
                     return false;

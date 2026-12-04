@@ -48,7 +48,7 @@ MU_BENCH(simplex, s1_deriv)
     uint32_t i;
     MU_BENCH_ITERATE(i) {
         mu_noise_sample2 s = mu_noise_simplex1_deriv((float)i * STEP, 7u);
-        g_sink += s.value + s.gradient.x;
+        g_sink += s.value + s.gradient[0];
     }
 }
 
@@ -57,7 +57,7 @@ MU_BENCH(simplex, s2_deriv)
     uint32_t i;
     MU_BENCH_ITERATE(i) {
         mu_noise_sample2 s = mu_noise_simplex2_deriv((float)i * STEP, (float)i * STEP * 0.7f, 7u);
-        g_sink += s.value + s.gradient.x;
+        g_sink += s.value + s.gradient[0];
     }
 }
 
@@ -98,7 +98,7 @@ MU_BENCH(fbm, dfbm2_5oct)
     uint32_t i;
     MU_BENCH_ITERATE(i) {
         mu_noise_sample2 s = mu_noise_dfbm2(mu_noise_simplex2_deriv, (float)i * STEP, (float)i * STEP * 0.7f, 7u, 5, 2.0f, 0.5f);
-        g_sink += s.value + s.gradient.x;
+        g_sink += s.value + s.gradient[0];
     }
 }
 

@@ -632,8 +632,9 @@ MU_INLINE mu_ga_flat_point2 mu_ga_transform_flat_point2_motor(mu_ga_flat_point2 
     mu_mat3 m;
     mu_ga_motor2_to_xform(m, q);
     mu_vec3 r;
-    mu_ga_mat3_mulv(r, m, (mu_vec3){p.x / p.z, p.y / p.z, 1.0f});
-    return mu_ga_flat_point2_make(r[0] * p.z, r[1] * p.z, p.z);
+    mu_vec3 hv = {p.x, p.y, p.z};
+    mu_ga_mat3_mulv(r, m, hv);
+    return mu_ga_flat_point2_make(r[0], r[1], r[2]);
 }
 
 MU_INLINE mu_ga_line2 mu_ga_transform_line2_motor(mu_ga_line2 g, mu_ga_motor2 q)
@@ -655,8 +656,9 @@ MU_INLINE mu_ga_motor2 mu_ga_motor2_set_xform(mu_mat3 M)
     float m02 = M[6];
     float m12 = M[7];
     mu_ga_motor2 q;
-    if (m00 < 1.0f) {
-        q.z = mu_ga_sqrt(0.5f - m00 * 0.5f);
+    float s2 = 0.5f - m00 * 0.5f;
+    if (s2 > 1e-12f) {
+        q.z = mu_ga_sqrt(s2);
         q.w = m10 * 0.5f / q.z;
 
         m02 *= 0.5f;
@@ -681,7 +683,9 @@ MU_INLINE mu_ga_flector2 mu_ga_flector2_make(float x, float y, float z, float w)
 
 MU_INLINE mu_ga_flector2 mu_ga_flector2_unitize(mu_ga_flector2 f)
 {
-    float inv = mu_ga_inv_sqrt(f.x * f.x + f.y * f.y);
+    float n2 = f.x * f.x + f.y * f.y;
+    if (!(n2 > 1e-24f)) return mu_ga_flector2_make(1.0f, 0.0f, 0.0f, 0.0f);
+    float inv = mu_ga_inv_sqrt(n2);
     return mu_ga_flector2_make(f.x * inv, f.y * inv, f.z * inv, f.w * inv);
 }
 
@@ -790,8 +794,9 @@ MU_INLINE mu_ga_flat_point2 mu_ga_transform_flat_point2_flector(mu_ga_flat_point
     mu_mat3 m;
     mu_ga_flector2_to_xform(m, f);
     mu_vec3 r;
-    mu_ga_mat3_mulv(r, m, (mu_vec3){p.x / p.z, p.y / p.z, 1.0f});
-    return mu_ga_flat_point2_make(r[0] * p.z, r[1] * p.z, p.z);
+    mu_vec3 hv = {p.x, p.y, p.z};
+    mu_ga_mat3_mulv(r, m, hv);
+    return mu_ga_flat_point2_make(r[0], r[1], r[2]);
 }
 
 MU_INLINE mu_ga_line2 mu_ga_transform_line2_flector(mu_ga_line2 g, mu_ga_flector2 f)
@@ -875,7 +880,10 @@ MU_INLINE mu_ga_motor3 mu_ga_motor3_mul(mu_ga_motor3 a, mu_ga_motor3 b)
 
 MU_INLINE mu_ga_motor3 mu_ga_motor3_sqrt(mu_ga_motor3 q)
 {
-    float b = mu_ga_inv_sqrt(q.vw * 2.0f + 2.0f);
+    float d = q.vw * 2.0f + 2.0f;
+    if (!(d > 1e-12f))
+        return mu_ga_motor3_make(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    float b = mu_ga_inv_sqrt(d);
     float a = -q.mw * (b * b);
     return mu_ga_motor3_make(
         q.vx * b,
@@ -1078,10 +1086,12 @@ MU_INLINE void mu_ga_transform_point3_motor(mu_vec3 out, mu_vec3 p, mu_ga_motor3
 
 MU_INLINE mu_ga_flat_point3 mu_ga_transform_flat_point3_motor(mu_ga_flat_point3 p, mu_ga_motor3 q)
 {
-    mu_vec3 ep = {p.x / p.w, p.y / p.w, p.z / p.w};
-    mu_vec3 tp;
-    mu_ga_transform_point3_motor(tp, ep, q);
-    return mu_ga_flat_point3_make(tp[0] * p.w, tp[1] * p.w, tp[2] * p.w, p.w);
+    mu_mat4 m;
+    mu_ga_motor3_to_xform(m, q);
+    mu_vec4 hv = {p.x, p.y, p.z, p.w};
+    mu_vec4 r;
+    mu_ga_mat4_mulv(r, m, hv);
+    return mu_ga_flat_point3_make(r[0], r[1], r[2], r[3]);
 }
 
 MU_INLINE mu_ga_line3 mu_ga_transform_line3_motor(mu_ga_line3 l, mu_ga_motor3 q)
@@ -1308,10 +1318,12 @@ MU_INLINE void mu_ga_transform_point3_flector(mu_vec3 out, mu_vec3 p, mu_ga_flec
 
 MU_INLINE mu_ga_flat_point3 mu_ga_transform_flat_point3_flector(mu_ga_flat_point3 p, mu_ga_flector3 f)
 {
-    mu_vec3 ep = {p.x / p.w, p.y / p.w, p.z / p.w};
-    mu_vec3 tp;
-    mu_ga_transform_point3_flector(tp, ep, f);
-    return mu_ga_flat_point3_make(tp[0] * p.w, tp[1] * p.w, tp[2] * p.w, p.w);
+    mu_mat4 m;
+    mu_ga_flector3_to_xform(m, f);
+    mu_vec4 hv = {p.x, p.y, p.z, p.w};
+    mu_vec4 r;
+    mu_ga_mat4_mulv(r, m, hv);
+    return mu_ga_flat_point3_make(r[0], r[1], r[2], r[3]);
 }
 
 MU_INLINE mu_ga_line3 mu_ga_transform_line3_flector(mu_ga_line3 l, mu_ga_flector3 f)

@@ -74,6 +74,20 @@ MU_INLINE bool mu_grid_init(mu_grid* g, uint32_t tile_w, uint32_t tile_h,
     g->chunk_count = 0;
     g->chunk_cap = max_chunks;
     g->map_count = 0;
+    g->map_cap = 0;
+    g->chunk_cx = NULL;
+    g->chunk_cy = NULL;
+    g->chunk_tiles = NULL;
+    g->map_keys = NULL;
+    g->map_vals = NULL;
+
+    /* Guard against power-of-two capacity wrap and size_t byte overflow. */
+    if(max_chunks == 0u || max_chunks > (1u << 29))
+        return false;
+#if SIZE_MAX <= 0xFFFFFFFFULL
+    if((uint64_t)max_chunks * (uint64_t)MU_GRID_CHUNK_TILES > (uint64_t)(SIZE_MAX / sizeof(uint32_t)))
+        return false;
+#endif
 
     /* Map capacity: next power of two >= max_chunks * 2 (keep load factor < 0.5). */
     uint32_t mc = max_chunks * 2u;
@@ -82,20 +96,20 @@ MU_INLINE bool mu_grid_init(mu_grid* g, uint32_t tile_w, uint32_t tile_h,
         cap <<= 1;
     g->map_cap = cap;
 
-    g->chunk_cx = (int32_t*)MU_MALLOC(sizeof(int32_t) * max_chunks);
-    g->chunk_cy = (int32_t*)MU_MALLOC(sizeof(int32_t) * max_chunks);
-    g->chunk_tiles = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * max_chunks *
-                                          MU_GRID_CHUNK_TILES);
-    g->map_keys = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * cap);
-    g->map_vals = (int32_t*)MU_MALLOC(sizeof(int32_t) * cap);
+    g->chunk_cx = (int32_t*)MU_MALLOC(sizeof(int32_t) * (size_t)max_chunks);
+    g->chunk_cy = (int32_t*)MU_MALLOC(sizeof(int32_t) * (size_t)max_chunks);
+    g->chunk_tiles = (uint32_t*)MU_MALLOC(sizeof(uint32_t) * (size_t)max_chunks *
+                                          (size_t)MU_GRID_CHUNK_TILES);
+    g->map_keys = (uint64_t*)MU_MALLOC(sizeof(uint64_t) * (size_t)cap);
+    g->map_vals = (int32_t*)MU_MALLOC(sizeof(int32_t) * (size_t)cap);
 
     bool ok = g->chunk_cx && g->chunk_cy && g->chunk_tiles &&
               g->map_keys && g->map_vals;
     if(ok)
     {
-        MU_MEMSET(g->map_vals, 0xFF, sizeof(int32_t) * cap); /* -1 = empty */
+        MU_MEMSET(g->map_vals, 0xFF, sizeof(int32_t) * (size_t)cap); /* -1 = empty */
         MU_MEMSET(g->chunk_tiles, 0,
-                  sizeof(uint32_t) * max_chunks * MU_GRID_CHUNK_TILES);
+                  sizeof(uint32_t) * (size_t)max_chunks * (size_t)MU_GRID_CHUNK_TILES);
     }
     else
     {
@@ -115,6 +129,9 @@ MU_INLINE bool mu_grid_init_static(mu_grid* g, uint32_t tile_w, uint32_t tile_h,
     MU_ASSERT(g != NULL);
     MU_ASSERT(tile_w > 0u && tile_h > 0u);
     MU_ASSERT(max_chunks > 0u && map_cap > 0u);
+    if(!g || tile_w == 0u || tile_h == 0u || max_chunks == 0u ||
+       map_cap == 0u || map_cap < max_chunks || (map_cap & (map_cap - 1u)) != 0u)
+        return false;
 
     g->tile_w = tile_w;
     g->tile_h = tile_h;
@@ -128,9 +145,9 @@ MU_INLINE bool mu_grid_init_static(mu_grid* g, uint32_t tile_w, uint32_t tile_h,
     g->chunk_tiles = chunk_tiles;
     g->map_keys = map_keys;
     g->map_vals = map_vals;
-    MU_MEMSET(g->map_vals, 0xFF, sizeof(int32_t) * map_cap);
+    MU_MEMSET(g->map_vals, 0xFF, sizeof(int32_t) * (size_t)map_cap);
     MU_MEMSET(g->chunk_tiles, 0,
-              sizeof(uint32_t) * max_chunks * MU_GRID_CHUNK_TILES);
+              sizeof(uint32_t) * (size_t)max_chunks * (size_t)MU_GRID_CHUNK_TILES);
     return true;
 }
 
@@ -174,11 +191,17 @@ MU_INLINE uint32_t mu_grid_chunk_count(const mu_grid* g) { return g->chunk_count
 MU_INLINE void mu_grid_to_chunk(int32_t tx, int32_t ty, int32_t* cx, int32_t* cy,
                                 int32_t* lx, int32_t* ly)
 {
-    /* Arithmetic shift floors toward negative infinity for negatives. */
-    *cx = tx >> MU_GRID_CHUNK_BITS;
-    *cy = ty >> MU_GRID_CHUNK_BITS;
-    *lx = tx & (int32_t)MU_GRID_CHUNK_MASK;
-    *ly = ty & (int32_t)MU_GRID_CHUNK_MASK;
+    /* Portable floor division toward -infinity without signed right-shift UB. */
+    int32_t flx = (tx >= 0)
+                ? (int32_t)((uint32_t)tx >> MU_GRID_CHUNK_BITS)
+                : -(int32_t)(((uint64_t)(-(int64_t)tx) + MU_GRID_CHUNK_MASK) >> MU_GRID_CHUNK_BITS);
+    int32_t fly = (ty >= 0)
+                ? (int32_t)((uint32_t)ty >> MU_GRID_CHUNK_BITS)
+                : -(int32_t)(((uint64_t)(-(int64_t)ty) + MU_GRID_CHUNK_MASK) >> MU_GRID_CHUNK_BITS);
+    *cx = flx;
+    *cy = fly;
+    *lx = (int32_t)((int64_t)tx - (int64_t)flx * (int64_t)MU_GRID_CHUNK_SIZE);
+    *ly = (int32_t)((int64_t)ty - (int64_t)fly * (int64_t)MU_GRID_CHUNK_SIZE);
 }
 
 /* Find the slot for a chunk, inserting an empty one if missing. Returns slot
@@ -225,7 +248,7 @@ MU_INLINE int32_t mu_grid_locate_slot(mu_grid* g, int32_t cx, int32_t cy,
     uint32_t cap = g->map_cap;
     uint32_t mask = cap - 1u;
     uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 32);
-    for(uint32_t probe = 0;; ++probe)
+    for(uint32_t probe = 0; probe < cap; ++probe)
     {
         uint32_t idx = (h + probe) & mask;
         if(g->map_vals[idx] < 0)
@@ -235,14 +258,15 @@ MU_INLINE int32_t mu_grid_locate_slot(mu_grid* g, int32_t cx, int32_t cy,
             g->map_vals[idx] = (int32_t)slot;
             g->chunk_cx[slot] = cx;
             g->chunk_cy[slot] = cy;
-            MU_MEMSET(g->chunk_tiles + slot * MU_GRID_CHUNK_TILES, 0,
-                      sizeof(uint32_t) * MU_GRID_CHUNK_TILES);
+            MU_MEMSET(g->chunk_tiles + (size_t)slot * (size_t)MU_GRID_CHUNK_TILES, 0,
+                      sizeof(uint32_t) * (size_t)MU_GRID_CHUNK_TILES);
             g->map_count++;
             return (int32_t)slot;
         }
         if(g->map_keys[idx] == key)
             return g->map_vals[idx];
     }
+    return -1;
 }
 
 /* Read a tile id at world tile coordinate (tx, ty). Returns 0 if the chunk is

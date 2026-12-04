@@ -143,8 +143,9 @@ static inline float mu_vec2_length2(const float* v) { return mu_vec2_dot(v,v); }
 static inline float mu_vec2_length(const float* v) { return sqrtf(mu_vec2_length2(v)); }
 static inline void mu_vec2_normalize(float* r, const float* v)
 {
-    float inv = 1.0f / sqrtf(mu_vec2_length2(v));
-    mu_vec2_scale(r, v, inv);
+    float len = sqrtf(mu_vec2_length2(v));
+    if (!(len > 0.0f)) { r[0]=0.0f; r[1]=0.0f; return; }
+    mu_vec2_scale(r, v, 1.0f / len);
 }
 
 /* ====================================================================== *
@@ -194,9 +195,10 @@ static inline float mu_vec3_dot2(const float* a, const float* b)
 }
 static inline void mu_vec3_cross(float* r, const float* a, const float* b)
 {
-    r[0] = a[1]*b[2] - a[2]*b[1];
-    r[1] = a[2]*b[0] - a[0]*b[2];
-    r[2] = a[0]*b[1] - a[1]*b[0];
+    float x = a[1]*b[2] - a[2]*b[1];
+    float y = a[2]*b[0] - a[0]*b[2];
+    float z = a[0]*b[1] - a[1]*b[0];
+    r[0] = x; r[1] = y; r[2] = z;
 }
 
 static inline float mu_vec3_length2(const float* v) { return mu_vec3_dot(v,v); }
@@ -330,10 +332,11 @@ static inline void mu_quat_axis_angle(float* r, const float* axis, float radians
 
 static inline void mu_quat_mul(float* r, const float* a, const float* b)
 {
-    r[0] = a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1];
-    r[1] = a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0];
-    r[2] = a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3];
-    r[3] = a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2];
+    float x = a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1];
+    float y = a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0];
+    float z = a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3];
+    float w = a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2];
+    r[0]=x; r[1]=y; r[2]=z; r[3]=w;
 }
 
 static inline void mu_quat_conjugate(float* r, const float* q) { r[0]=-q[0]; r[1]=-q[1]; r[2]=-q[2]; r[3]=q[3]; }
@@ -341,7 +344,9 @@ static inline float mu_quat_dot(const float* a, const float* b) { return mu_vec4
 
 static inline void mu_quat_normalize(float* r, const float* q)
 {
-    float inv = mu_rsqrt_f32(mu_vec4_dot(q,q));
+    float d = mu_vec4_dot(q,q);
+    if (!(d > 1e-30f)) { r[0]=0.0f; r[1]=0.0f; r[2]=0.0f; r[3]=1.0f; return; }
+    float inv = mu_rsqrt_f32(d);
     mu_vec4_scale(r, q, inv);
 }
 
@@ -360,14 +365,18 @@ static inline void mu_quat_rotate_vec3(float* r, const float* q, const float* v)
 static inline void mu_quat_slerp(float* r, const float* a, const float* b, float t)
 {
     float d = mu_vec4_dot(a, b);
-    float orig[4]; mu_vec4_copy(orig, a);
     float aa[4]; mu_vec4_copy(aa, a);
 
-    if (fabsf(d) >= 1.0f) { mu_vec4_copy(r, a); return; }
     if (d < 0.0f) { mu_vec4_scale(aa, aa, -1.0f); d = -d; }
+    if (d >= 1.0f) { mu_vec4_copy(r, aa); return; }
 
     float sin_theta = sqrtf(1.0f - d*d);
-    if (fabsf(sin_theta) < 0.001f) { mu_vec4_lerp(r, orig, b, t); return; }
+    if (fabsf(sin_theta) < 0.001f) {
+        float tmp[4];
+        mu_vec4_lerp(tmp, aa, b, t);
+        mu_quat_normalize(r, tmp);
+        return;
+    }
 
     float angle = acosf(d);
     float s0 = sinf((1.0f-t)*angle);
@@ -388,8 +397,7 @@ static inline void mu_quat_nlerp(float* r, const float* a, const float* b, float
     mu_vec4_sub(tmp, bb, a);
     mu_vec4_scale(tmp, tmp, t);
     mu_vec4_add(r, a, tmp);
-    float inv = mu_rsqrt_f32(mu_vec4_dot(r,r));
-    mu_vec4_scale(r, r, inv);
+    mu_quat_normalize(r, r);
 }
 
 /* ====================================================================== *
@@ -407,9 +415,10 @@ static inline void mu_mat3_identity(float* r)
 
 static inline void mu_mat3_mulv(float* r, const float* m, const float* v)
 {
-    r[0] = m[0]*v[0] + m[3]*v[1] + m[6]*v[2];
-    r[1] = m[1]*v[0] + m[4]*v[1] + m[7]*v[2];
-    r[2] = m[2]*v[0] + m[5]*v[1] + m[8]*v[2];
+    float x = m[0]*v[0] + m[3]*v[1] + m[6]*v[2];
+    float y = m[1]*v[0] + m[4]*v[1] + m[7]*v[2];
+    float z = m[2]*v[0] + m[5]*v[1] + m[8]*v[2];
+    r[0] = x; r[1] = y; r[2] = z;
 }
 
 static inline void mu_mat3_mul(float* r, const float* a, const float* b)
@@ -446,9 +455,10 @@ static inline void mu_mat3_inverse(float* r, const float* m)
 
 static inline void mu_mat3_transpose(float* r, const float* m)
 {
+    float m1 = m[1], m2 = m[2], m5 = m[5];
     r[0]=m[0]; r[1]=m[3]; r[2]=m[6];
-    r[3]=m[1]; r[4]=m[4]; r[5]=m[7];
-    r[6]=m[2]; r[7]=m[5]; r[8]=m[8];
+    r[3]=m1;   r[4]=m[4]; r[5]=m[7];
+    r[6]=m2;   r[7]=m5;   r[8]=m[8];
 }
 
 static inline void mu_mat3_inverse_transpose(float* r, const float* m)
@@ -632,6 +642,7 @@ static inline void mu_mat4_mul(const float* a, const float* b, float* dst)
 #undef MU__SPLAT_W
 #undef MU__FMA
 #else
+    float tmp[16];
     int j, k;
     for (j = 0; j < 4; j++) {
         float r0=0,r1=0,r2=0,r3=0;
@@ -642,8 +653,9 @@ static inline void mu_mat4_mul(const float* a, const float* b, float* dst)
             r2 += s * a[k*4+2];
             r3 += s * a[k*4+3];
         }
-        dst[j*4+0]=r0; dst[j*4+1]=r1; dst[j*4+2]=r2; dst[j*4+3]=r3;
+        tmp[j*4+0]=r0; tmp[j*4+1]=r1; tmp[j*4+2]=r2; tmp[j*4+3]=r3;
     }
+    memcpy(dst, tmp, sizeof(tmp));
 #endif
 }
 
@@ -663,10 +675,11 @@ static inline void mu_mat4_mulv(float* r, const float* m, const float* v)
     _mm_storeu_ps(r, r0);
 #undef MU__FMA
 #else
-    r[0] = m[0]*v[0]+m[4]*v[1]+m[8]*v[2]+m[12]*v[3];
-    r[1] = m[1]*v[0]+m[5]*v[1]+m[9]*v[2]+m[13]*v[3];
-    r[2] = m[2]*v[0]+m[6]*v[1]+m[10]*v[2]+m[14]*v[3];
-    r[3] = m[3]*v[0]+m[7]*v[1]+m[11]*v[2]+m[15]*v[3];
+    float r0 = m[0]*v[0]+m[4]*v[1]+m[8]*v[2]+m[12]*v[3];
+    float r1 = m[1]*v[0]+m[5]*v[1]+m[9]*v[2]+m[13]*v[3];
+    float r2 = m[2]*v[0]+m[6]*v[1]+m[10]*v[2]+m[14]*v[3];
+    float r3 = m[3]*v[0]+m[7]*v[1]+m[11]*v[2]+m[15]*v[3];
+    r[0]=r0; r[1]=r1; r[2]=r2; r[3]=r3;
 #endif
 }
 
@@ -959,8 +972,11 @@ static inline void mu_mat4_transpose(const float* m, float* dst)
     _mm_storeu_ps(&dst[8],  _mm_movelh_ps(t1,t3));
     _mm_storeu_ps(&dst[12], _mm_movehl_ps(t3,t1));
 #else
-    int i,j;
-    for (i=0;i<4;i++) for (j=0;j<4;j++) dst[j*4+i] = m[i*4+j];
+    float m01=m[1], m02=m[2], m03=m[3], m12=m[6], m13=m[7], m23=m[11];
+    dst[0]=m[0];  dst[5]=m[5];  dst[10]=m[10]; dst[15]=m[15];
+    dst[1]=m[4];  dst[4]=m01;   dst[2]=m[8];   dst[8]=m02;
+    dst[3]=m[12]; dst[12]=m03;  dst[6]=m[9];   dst[9]=m12;
+    dst[7]=m[13]; dst[13]=m13;  dst[11]=m[14]; dst[14]=m23;
 #endif
 }
 
@@ -1095,8 +1111,11 @@ static inline void mu_frustum_from_view_proj(mu_frustum* f, const float* m)
     mu_vec4_sub(f->p[5], r3, r2);  /* far */
 
     for (i = 0; i < 6; i++) {
-        float inv = mu_rsqrt_f32(f->p[i][0]*f->p[i][0]+f->p[i][1]*f->p[i][1]+f->p[i][2]*f->p[i][2]);
-        mu_vec4_scale(f->p[i], f->p[i], inv);
+        float len2 = f->p[i][0]*f->p[i][0]+f->p[i][1]*f->p[i][1]+f->p[i][2]*f->p[i][2];
+        if (len2 > 1e-30f) {
+            float inv = mu_rsqrt_f32(len2);
+            mu_vec4_scale(f->p[i], f->p[i], inv);
+        }
     }
 }
 
@@ -1182,7 +1201,9 @@ static inline void mu_normalize3_soa(
 {
     size_t i;
     for (i=0;i<n;++i) {
-        float inv = mu_rsqrt_f32(xin[i]*xin[i]+yin[i]*yin[i]+zin[i]*zin[i]);
+        float len2 = xin[i]*xin[i]+yin[i]*yin[i]+zin[i]*zin[i];
+        if (!(len2 > 1e-30f)) { xout[i]=yout[i]=zout[i]=0.0f; continue; }
+        float inv = mu_rsqrt_f32(len2);
         xout[i]=xin[i]*inv; yout[i]=yin[i]*inv; zout[i]=zin[i]*inv;
     }
 }

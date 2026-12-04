@@ -35,6 +35,8 @@ typedef struct mu_rd_grid
 {
     float* u;                 /* [width * height] concentration of U    */
     float* v;                 /* [width * height] concentration of V    */
+    float* u_next;            /* preallocated ping-pong buffer for U    */
+    float* v_next;            /* preallocated ping-pong buffer for V    */
     uint32_t width;
     uint32_t height;
 
@@ -52,15 +54,25 @@ MU_INLINE bool mu_rd_init(mu_rd_grid* g, uint32_t width, uint32_t height)
     MU_ASSERT(g != NULL);
     MU_ASSERT(width > 0u && height > 0u);
 
-    size_t ncells = (size_t)width * (size_t)height;
+    uint64_t ncells64 = (uint64_t)width * (uint64_t)height;
+    if(ncells64 == 0u || ncells64 > (uint64_t)(SIZE_MAX / sizeof(float)))
+    {
+        memset(g, 0, sizeof(*g));
+        return false;
+    }
+    size_t ncells = (size_t)ncells64;
     g->u = (float*)MU_CALLOC(ncells, sizeof(float));
     g->v = (float*)MU_CALLOC(ncells, sizeof(float));
-    if(!g->u || !g->v)
+    g->u_next = (float*)MU_MALLOC(sizeof(float) * ncells);
+    g->v_next = (float*)MU_MALLOC(sizeof(float) * ncells);
+    if(!g->u || !g->v || !g->u_next || !g->v_next)
     {
         MU_FREE(g->u);
         MU_FREE(g->v);
-        g->u = NULL;
-        g->v = NULL;
+        MU_FREE(g->u_next);
+        MU_FREE(g->v_next);
+        g->u = g->v = g->u_next = g->v_next = NULL;
+        g->width = g->height = 0u;
         return false;
     }
 
@@ -80,8 +92,9 @@ MU_INLINE void mu_rd_destroy(mu_rd_grid* g)
         return;
     MU_FREE(g->u);
     MU_FREE(g->v);
-    g->u = NULL;
-    g->v = NULL;
+    MU_FREE(g->u_next);
+    MU_FREE(g->v_next);
+    g->u = g->v = g->u_next = g->v_next = NULL;
     g->width = g->height = 0u;
 }
 
@@ -169,73 +182,73 @@ MU_INLINE int32_t mu_rd_wrap_i(int32_t v, int32_t n)
     return v < 0 ? v + (int32_t)n : v;
 }
 
-/* Advance one explicit-Euler step of size g->dt. */
+/* Advance one explicit-Euler step of size g->dt (zero per-step allocation). */
 MU_INLINE void mu_rd_step(mu_rd_grid* g)
 {
     MU_ASSERT(g != NULL);
     uint32_t w = g->width, h = g->height;
-    size_t ncells = (size_t)w * (size_t)h;
-
-    float* un = (float*)MU_MALLOC(sizeof(float) * ncells);
-    float* vn = (float*)MU_MALLOC(sizeof(float) * ncells);
-    if(!un || !vn)
-    {
-        MU_FREE(un);
-        MU_FREE(vn);
+    if(w == 0u || h == 0u || !g->u || !g->v || !g->u_next || !g->v_next)
         return;
-    }
 
-    float Du = g->Du * g->dt;
-    float Dv = g->Dv * g->dt;
-    float F = g->F * g->dt;
-    float k = g->k * g->dt;
+    float* MU_RESTRICT u_cur = g->u;
+    float* MU_RESTRICT v_cur = g->v;
+    float* MU_RESTRICT un = g->u_next;
+    float* MU_RESTRICT vn = g->v_next;
+
+    float dt = g->dt;
+    float Du = g->Du * dt;
+    float Dv = g->Dv * dt;
+    float F  = g->F * dt;
+    float fk = (g->F + g->k) * dt;
 
     for(uint32_t y = 0; y < h; ++y)
     {
         uint32_t ym = y == 0u ? h - 1u : y - 1u;
-        uint32_t yp = (y + 1u) % h;
+        uint32_t yp = (y + 1u == h) ? 0u : y + 1u;
         size_t rowm = (size_t)ym * (size_t)w;
-        size_t row = (size_t)y * (size_t)w;
+        size_t row  = (size_t)y * (size_t)w;
         size_t rowp = (size_t)yp * (size_t)w;
 
         for(uint32_t x = 0; x < w; ++x)
         {
             uint32_t xm = x == 0u ? w - 1u : x - 1u;
-            uint32_t xp = (x + 1u) % w;
+            uint32_t xp = (x + 1u == w) ? 0u : x + 1u;
 
             size_t i = row + (size_t)x;
-            float u = g->u[i];
-            float v = g->v[i];
+            float u = u_cur[i];
+            float v = v_cur[i];
 
-            float ul = g->u[row + (size_t)xm];
-            float ur = g->u[row + (size_t)xp];
-            float ut = g->u[rowm + (size_t)x];
-            float ub = g->u[rowp + (size_t)x];
+            float ul = u_cur[row + (size_t)xm];
+            float ur = u_cur[row + (size_t)xp];
+            float ut = u_cur[rowm + (size_t)x];
+            float ub = u_cur[rowp + (size_t)x];
             float lap_u = ul + ur + ut + ub - 4.0f * u;
 
-            float vl = g->v[row + (size_t)xm];
-            float vr = g->v[row + (size_t)xp];
-            float vt = g->v[rowm + (size_t)x];
-            float vb = g->v[rowp + (size_t)x];
+            float vl = v_cur[row + (size_t)xm];
+            float vr = v_cur[row + (size_t)xp];
+            float vt = v_cur[rowm + (size_t)x];
+            float vb = v_cur[rowp + (size_t)x];
             float lap_v = vl + vr + vt + vb - 4.0f * v;
 
-            float uv2 = u * v * v;
+            float uv2_dt = (u * v * v) * dt;
 
-            un[i] = u + Du * lap_u - uv2 + F * (1.0f - u);
-            vn[i] = v + Dv * lap_v + uv2 - k * v;
+            float nu = u + Du * lap_u - uv2_dt + F * (1.0f - u);
+            float nv = v + Dv * lap_v + uv2_dt - fk * v;
 
-            /* guard against tiny negative drift */
-            if(un[i] < 0.0f) un[i] = 0.0f;
-            if(vn[i] < 0.0f) vn[i] = 0.0f;
-            if(un[i] > 1.0f) un[i] = 1.0f;
-            if(vn[i] > 1.0f) vn[i] = 1.0f;
+            /* flush tiny concentrations (< 1e-12) so v*v*dt never enters subnormals (<1e-38) */
+            if(nu < 1e-12f) nu = 0.0f;
+            if(nv < 1e-12f) nv = 0.0f;
+            if(nu > 1.0f) nu = 1.0f;
+            if(nv > 1.0f) nv = 1.0f;
+            un[i] = nu;
+            vn[i] = nv;
         }
     }
 
-    MU_MEMCPY(g->u, un, sizeof(float) * ncells);
-    MU_MEMCPY(g->v, vn, sizeof(float) * ncells);
-    MU_FREE(un);
-    MU_FREE(vn);
+    g->u = un;
+    g->v = vn;
+    g->u_next = u_cur;
+    g->v_next = v_cur;
 }
 
 /* Advance `n` explicit-Euler steps. */

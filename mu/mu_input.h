@@ -746,6 +746,7 @@ MU_INLINE float mu_input_deadzone_f32(float v, float dead)
 MU_INLINE float mu_input_deadzone_slope_f32(float v, float dead, float min)
 {
     float t = mu_input_deadzone_f32(v, dead);
+    if (t == 0.0f) return 0.0f;
     float a = fabsf(t);
     float shaped = min + (1.0f - min) * a * a;
     return (t < 0.0f) ? -shaped : shaped;
@@ -756,6 +757,8 @@ MU_INLINE void mu_input_deadzone2_f32(float *x, float *y, float dead)
 {
     float len2, len, scale;
 
+    if (dead >= 1.0f) { *x = 0.0f; *y = 0.0f; return; }
+    if (dead < 0.0f) dead = 0.0f;
     len2 = (*x) * (*x) + (*y) * (*y);
     if (len2 <= dead * dead) { *x = 0.0f; *y = 0.0f; return; }
     len = sqrtf(len2);
@@ -927,6 +930,7 @@ typedef struct MuInputActions
     uint64_t down_prev[MU_INPUT_ACTION_WORDS];
     uint64_t pressed[MU_INPUT_ACTION_WORDS];
     uint64_t released[MU_INPUT_ACTION_WORDS];
+    uint64_t ever_pressed[MU_INPUT_ACTION_WORDS];
     float    value[MU_INPUT_MAX_ACTIONS];      /* analog; 1.0 for digital      */
     float    held_time[MU_INPUT_MAX_ACTIONS];  /* seconds held; 0 when up      */
     uint32_t last_pressed_tick[MU_INPUT_MAX_ACTIONS]; /* tick of last press   */
@@ -945,6 +949,7 @@ typedef struct MuInputFrame
     uint64_t pressed[MU_INPUT_ACTION_WORDS];
     uint64_t released[MU_INPUT_ACTION_WORDS];
     uint64_t chord_pressed[MU_INPUT_ACTION_WORDS]; /* bit i = chord i fired  */
+    uint64_t ever_pressed[MU_INPUT_ACTION_WORDS];
     float    value[MU_INPUT_MAX_ACTIONS];
     uint32_t held_ticks[MU_INPUT_MAX_ACTIONS];
     uint32_t last_pressed_tick[MU_INPUT_MAX_ACTIONS];
@@ -967,7 +972,7 @@ MU_INLINE float mu_input_source_value(const MuInputState *s, const MuInputSource
     case MU_INPUT_SRC_PAD_AXIS:
     {
         uint32_t pad = (uint32_t)(src->pad < 0 ? 0 : src->pad);
-        float v = s->pad_axes[pad][src->code] * (float)src->dir;
+        float v = mu_input_pad_axis_value(s, pad, src->code) * (float)src->dir;
         float dead = (src->deadzone == MU_INPUT_DEADZONE_USE_GLOBAL)
                    ? s->deadzone : ((float)src->deadzone / 255.0f);
         uint32_t curve = (uint32_t)((src->flags & MU_INPUT_CURVE_MASK) >> 1);
@@ -1049,7 +1054,11 @@ MU_INLINE void mu_input_resolve(const MuInputState *MU_RESTRICT s,
 
         out->value[action] = value;
         out->held_time[action] = is_down ? out->held_time[action] + dt : 0.0f;
-        if (tapped) out->last_pressed_tick[action] = s->tick;
+        if (tapped)
+        {
+            out->last_pressed_tick[action] = s->tick;
+            out->ever_pressed[action >> 6] |= 1ull << (action & 63u);
+        }
     }
 
     for (w = 0; w < MU_INPUT_ACTION_WORDS; ++w)
@@ -1104,7 +1113,11 @@ MU_INLINE void mu_input_sample_tick(const MuInputState *MU_RESTRICT s,
 
         out->value[action] = value;
         out->held_ticks[action] = is_down ? out->held_ticks[action] + 1u : 0u;
-        if (tapped) out->last_pressed_tick[action] = tick;
+        if (tapped)
+        {
+            out->last_pressed_tick[action] = tick;
+            out->ever_pressed[action >> 6] |= 1ull << (action & 63u);
+        }
     }
 
     for (w = 0; w < MU_INPUT_ACTION_WORDS; ++w)
@@ -1132,8 +1145,10 @@ MU_INLINE void mu_input_sample_tick(const MuInputState *MU_RESTRICT s,
             b_pressed = (bool)((out->pressed[b >> 6] >> (b & 63u)) & 1ull);
             if (a_down && b_down)
             {
-                if (b_pressed && (tick - out->last_pressed_tick[a]) <= win) fire = true;
-                if (a_pressed && (tick - out->last_pressed_tick[b]) <= win) fire = true;
+                bool a_ever = (bool)((out->ever_pressed[a >> 6] >> (a & 63u)) & 1ull);
+                bool b_ever = (bool)((out->ever_pressed[b >> 6] >> (b & 63u)) & 1ull);
+                if (b_pressed && a_ever && (tick - out->last_pressed_tick[a]) <= win) fire = true;
+                if (a_pressed && b_ever && (tick - out->last_pressed_tick[b]) <= win) fire = true;
             }
             if (fire) out->chord_pressed[i >> 6] |= 1ull << (i & 63u);
         }
@@ -1174,6 +1189,7 @@ MU_INLINE bool mu_input_action_buffered(const MuInputActions *a, uint32_t action
                                         uint32_t window_ticks)
 {
     if (action >= MU_INPUT_MAX_ACTIONS) return false;
+    if (!((a->ever_pressed[action >> 6] >> (action & 63u)) & 1ull)) return false;
     return (a->tick - a->last_pressed_tick[action]) <= window_ticks;
 }
 
@@ -1231,6 +1247,7 @@ MU_INLINE float mu_input_frame_value(const MuInputFrame *f, uint32_t action)
 MU_INLINE bool mu_input_buffered(const MuInputFrame *f, uint32_t action, uint32_t window_ticks)
 {
     if (action >= MU_INPUT_MAX_ACTIONS) return false;
+    if (!((f->ever_pressed[action >> 6] >> (action & 63u)) & 1ull)) return false;
     return (f->tick - f->last_pressed_tick[action]) <= window_ticks;
 }
 

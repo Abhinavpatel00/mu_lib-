@@ -155,8 +155,8 @@ typedef struct BENCH_ALIGN(64) {
 static inline void seqlock_write(SeqlockState *s, uint64_t x)
 {
     uint32_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
-    atomic_store_explicit(&s->seq, seq + 1u, memory_order_release); /* odd = writing */
-    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s->seq, seq + 1u, memory_order_relaxed); /* odd = writing */
+    atomic_thread_fence(memory_order_acq_rel);
     atomic_store_explicit(&s->v0, x,      memory_order_relaxed);
     atomic_store_explicit(&s->v1, x + 1u, memory_order_relaxed);
     atomic_store_explicit(&s->v2, x + 2u, memory_order_relaxed);
@@ -178,7 +178,7 @@ static inline Snapshot32 seqlock_read(const SeqlockState *s)
         out.v1 = atomic_load_explicit(&s->v1, memory_order_relaxed);
         out.v2 = atomic_load_explicit(&s->v2, memory_order_relaxed);
         out.v3 = atomic_load_explicit(&s->v3, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
+        atomic_thread_fence(memory_order_acq_rel);
         s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
     } while (s1 != s2);
     return out;
@@ -711,7 +711,7 @@ static void run_mt_fibers(FILE *csv)
 
     /* Allocate 64 KiB fiber stack (exact Naughty Dog ordinary fiber stack size!) */
     uint8_t *stack = bench_alloc_aligned(64, 65536u);
-    uintptr_t sp_top = ((uintptr_t)(stack + 65536u) & ~UINT64_C(15)) - 8u; /* 16B aligned before call -> rsp%16==8 at entry */
+    uintptr_t sp_top = ((uintptr_t)(stack + 65536u) & ~UINT64_C(15)) - 16u; /* after retq pops addr, rsp%16==8 at entry */
     *(uint64_t *)sp_top = (uint64_t)(uintptr_t)fiber_entry_trampoline;
 
     uint64_t fb_ns = UINT64_MAX, fb_cyc = UINT64_MAX;

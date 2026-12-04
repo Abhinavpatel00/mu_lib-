@@ -672,7 +672,7 @@ static void test_astar(void)
 		int density = 10 + (int)(test_rand() % 25u);
 		test_map m = map_new(w, h, 0);
 		mu_rog_search_opts opts = mu_rog_search_opts_default();
-		mu_rog_astar_node* nodes = (mu_rog_astar_node*)malloc(sizeof(mu_rog_astar_node) * (size_t)n);
+		mu_rog_astar_node* nodes = (mu_rog_astar_node*)calloc((size_t)n, sizeof(mu_rog_astar_node));
 		mu_rog_astar_heap_entry* heap =
 			(mu_rog_astar_heap_entry*)malloc(sizeof(mu_rog_astar_heap_entry) * (size_t)n);
 		mu_rog_ivec2* path = (mu_rog_ivec2*)malloc(sizeof(mu_rog_ivec2) * (size_t)n);
@@ -732,7 +732,7 @@ static void test_astar_features(void)
 	int n = w * h;
 	test_map m = map_new(w, h, 0);
 	mu_rog_search_opts opts = mu_rog_search_opts_default();
-	mu_rog_astar_node* nodes = (mu_rog_astar_node*)malloc(sizeof(mu_rog_astar_node) * (size_t)n);
+	mu_rog_astar_node* nodes = (mu_rog_astar_node*)calloc((size_t)n, sizeof(mu_rog_astar_node));
 	mu_rog_astar_heap_entry* heap =
 		(mu_rog_astar_heap_entry*)malloc(sizeof(mu_rog_astar_heap_entry) * (size_t)n);
 	mu_rog_ivec2* path = (mu_rog_ivec2*)malloc(sizeof(mu_rog_ivec2) * (size_t)n);
