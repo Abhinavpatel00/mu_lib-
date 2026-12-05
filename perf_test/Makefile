@@ -70,6 +70,12 @@ alloc-stats-test: test_alloc_stats
 test_alloc_stats: test_alloc_stats.c ../mu/mu_alloc_stats.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_alloc_stats.c
 
+blk-test: test_blk
+	./test_blk
+
+test_blk: test_blk.c ../mu/mu_blk.h ../mu/mu_debug_stomp.h ../mu/mu_vm.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_blk.c
+
 fast-math-test: test_fast_math
 	./test_fast_math
 
