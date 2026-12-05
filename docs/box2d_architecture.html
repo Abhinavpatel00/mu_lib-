@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>How Box2D Works Under the Hood — &amp; How We Beat It</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --code-bg: #0b0f14;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 32px 24px 80px; }
+  h1, h2, h3 { color: #fff; line-height: 1.25; }
+  h1 { font-size: 2rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+  h2 { font-size: 1.45rem; margin-top: 40px; border-left: 4px solid var(--accent); padding-left: 12px; }
+  h3 { font-size: 1.1rem; color: var(--accent); margin-top: 24px; }
+  p, li { color: var(--text); }
+  .muted { color: var(--muted); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 18px 20px; margin: 16px 0;
+  }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 0.78rem; font-weight: 600; vertical-align: middle;
+  }
+  .b-blue { background: rgba(88,166,255,.15); color: var(--accent); border: 1px solid rgba(88,166,255,.35); }
+  .b-green { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid rgba(63,185,80,.35); }
+  .b-amber { background: rgba(210,153,34,.15); color: var(--amber); border: 1px solid rgba(210,153,34,.35); }
+  .b-red { background: rgba(248,81,73,.15); color: var(--red); border: 1px solid rgba(248,81,73,.35); }
+  pre, code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--code-bg); border-radius: 6px;
+  }
+  code { padding: 2px 6px; font-size: 0.9em; color: #c9d1d9; }
+  pre {
+    padding: 14px 16px; overflow-x: auto; border: 1px solid var(--border);
+    font-size: 0.88rem; line-height: 1.5;
+  }
+  .eq {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-left: 3px solid var(--purple);
+    padding: 12px 16px; border-radius: 6px; margin: 12px 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.95rem;
+  }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 0.92rem; }
+  th, td { border: 1px solid var(--border); padding: 10px 12px; text-align: left; }
+  th { background: #1c222b; color: #fff; }
+  tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  svg { width: 100%; height: auto; display: block; margin: 14px 0; }
+  .callout-win { border-left: 4px solid var(--green); }
+  .callout-warn { border-left: 4px solid var(--amber); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>How Box2D Works Under the Hood <span class="badge b-blue">v2.x &amp; v3.x</span></h1>
+<p class="muted">
+  A systems &amp; physics breakdown of Erin Catto's Box2D pipeline—broad-phase, narrow-phase,
+  Sequential Impulses / TGS Soft-Step, graph coloring, SIMD—and the exact places <code>mu_lib</code> can beat it.
+</p>
+
+<h2>1. The Big Picture: One Fixed-Timestep Frame</h2>
+<p>
+  Every rigid-body physics engine solves the same problem: given <code>N</code> bodies with positions,
+  orientations, velocities, and forces, advance by <code>dt</code> (typically <code>1/60s</code>) without bodies
+  tunneling, exploding, or sinking into each other.
+</p>
+
+<svg viewBox="0 0 980 120" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+  </defs>
+  <rect x="8" y="20" width="145" height="68" rx="8" fill="#161b22" stroke="#58a6ff"/>
+  <text x="80" y="48" fill="#fff" font-size="13" font-weight="bold" text-anchor="middle">1. Broad-Phase</text>
+  <text x="80" y="68" fill="#8b949e" font-size="11" text-anchor="middle">Dynamic AABB Tree</text>
+
+  <line x1="153" y1="54" x2="178" y2="54" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr)"/>
+
+  <rect x="180" y="20" width="150" height="68" rx="8" fill="#161b22" stroke="#58a6ff"/>
+  <text x="255" y="48" fill="#fff" font-size="13" font-weight="bold" text-anchor="middle">2. Narrow-Phase</text>
+  <text x="255" y="68" fill="#8b949e" font-size="11" text-anchor="middle">SAT / GJK + Manifold</text>
+
+  <line x1="330" y1="54" x2="355" y2="54" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr)"/>
+
+  <rect x="357" y="20" width="155" height="68" rx="8" fill="#161b22" stroke="#bc8cff"/>
+  <text x="434" y="48" fill="#fff" font-size="13" font-weight="bold" text-anchor="middle">3. Islands &amp; Colors</text>
+  <text x="434" y="68" fill="#8b949e" font-size="11" text-anchor="middle">Sleep + Graph Coloring</text>
+
+  <line x1="512" y1="54" x2="537" y2="54" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr)"/>
+
+  <rect x="539" y="20" width="190" height="68" rx="8" fill="#161b22" stroke="#3fb950"/>
+  <text x="634" y="48" fill="#fff" font-size="13" font-weight="bold" text-anchor="middle">4. TGS / PGS Solver</text>
+  <text x="634" y="68" fill="#8b949e" font-size="11" text-anchor="middle">Substeps + Warm Start</text>
+
+  <line x1="729" y1="54" x2="754" y2="54" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr)"/>
+
+  <rect x="756" y="20" width="212" height="68" rx="8" fill="#161b22" stroke="#d29922"/>
+  <text x="862" y="48" fill="#fff" font-size="13" font-weight="bold" text-anchor="middle">5. Integrate &amp; TOI</text>
+  <text x="862" y="68" fill="#8b949e" font-size="11" text-anchor="middle">Bullet CCD + Refit Tree</text>
+</svg>
+
+<h2>2. Broad-Phase: Dynamic AABB Tree (<code>b2DynamicTree</code>)</h2>
+<div class="card">
+  <p>
+    Checking all <code>N(N-1)/2</code> pairs is <code>O(N^2)</code>. Box2D uses a binary BVH of axis-aligned bounding boxes (<strong>Dynamic AABB Tree</strong>):
+  </p>
+  <ul>
+    <li><strong>Fat AABBs:</strong> Each shape's AABB is enlarged by a margin (e.g., <code>0.1 m</code>) plus a velocity-predicted displacement. If a body moves slightly inside its fat AABB, the tree is <em>not</em> updated.</li>
+    <li><strong>SAH (Surface Area Heuristic) Insertion &amp; Tree Rotations:</strong> Inserts leaves to minimize total perimeter/area of internal nodes, and performs AVL-like tree rotations on refit.</li>
+    <li><strong>Box2D v3 Improvement:</strong> Splits static bodies into a separate tree from dynamic/kinematic bodies so static geometry never pollutes dynamic tree refits.</li>
+  </ul>
+  <p class="muted">
+    <strong>Cost:</strong> <code>O(N log N)</code> tree maintenance &amp; queries. Pointer/index chasing through tree nodes is the main cache bottleneck for uniform-sized scenes.
+  </p>
+</div>
+
+<h2>3. Narrow-Phase &amp; Persistent Contact Manifolds</h2>
+<div class="grid2">
+  <div class="card">
+    <h3>Shape-Pair Collision</h3>
+    <ul>
+      <li><strong>Circle vs. Circle:</strong> Analytic distance check (fastest).</li>
+      <li><strong>Polygon vs. Polygon:</strong> Separating Axis Theorem (SAT) + Sutherland-Hodgman clipping to produce <strong>1 or 2 contact points</strong>.</li>
+      <li><strong>Capsule / Rounded Polygons:</strong> GJK + distance / Voronoi region tests (Box2D v3 uses GJK extensively).</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Manifold &amp; Feature IDs</h3>
+    <p>Each manifold stores up to <strong>2 contact points</strong>:</p>
+    <ul>
+      <li>World/local contact anchors <code>r_A, r_B</code></li>
+      <li>Shared unit <strong>normal</strong> <code>n</code> and separation/penetration</li>
+      <li>Accumulated normal impulse <code>lambda_n</code> &amp; tangent impulse <code>lambda_t</code></li>
+      <li><code>ContactID</code> (edge/vertex indices) so impulses survive across frames for <strong>Warm Starting</strong>.</li>
+    </ul>
+  </div>
+</div>
+
+<h2>4. The Constraint Solver: Sequential Impulses (PGS) &amp; TGS Soft-Step</h2>
+<p>
+  This is the mathematical core of Box2D. Instead of computing global matrix inverses <code>A x = b</code> (<code>O(C^3)</code>),
+  Box2D solves one scalar constraint at a time iteratively (<strong>Projected Gauss-Seidel</strong>, equivalent to Sequential Impulses):
+</p>
+
+<div class="eq">
+Velocity constraint:   C_dot = J * v + b = 0
+Relative velocity at contact p:
+   v_rel = (v_B + omega_B x r_B) - (v_A + omega_A x r_A)
+   v_n   = dot(v_rel, n)
+   v_t   = dot(v_rel, t)
+
+Effective mass (precomputed once per substep):
+   k_n = inv_mA + inv_mB + inv_IA * (r_A x n)^2 + inv_IB * (r_B x n)^2
+   m_eff_n = 1.0 / k_n
+
+Impulse update (clamped = "Projected"):
+   d_lambda_n = -m_eff_n * (v_n + bias)
+   old = lambda_n
+   lambda_n = max(old + d_lambda_n, 0.0)     // contacts push only, never pull!
+   d_lambda_n = lambda_n - old
+
+Coulomb Friction cone:
+   max_f = mu * lambda_n
+   d_lambda_t = -m_eff_t * v_t
+   lambda_t = clamp(old_t + d_lambda_t, -max_f, +max_f)
+</div>
+
+<div class="card callout-win">
+  <h3>Why Box2D v3 Switched from Baumgarte (v2.x) to TGS Soft-Step</h3>
+  <ul>
+    <li><strong>Box2D v2.x:</strong> Ran <code>8</code> velocity iterations + <code>3</code> separate non-linear Gauss-Seidel (NGS) position iterations over one big <code>dt = 1/60</code>. Tall stacks still wobbled unless warm-started heavily, and stiffness depended on iteration count.</li>
+    <li><strong>Box2D v3.x (TGS — Temporal Gauss-Seidel / Soft-Step):</strong> Splits <code>dt</code> into <code>subSteps</code> (typically <code>4</code> substeps of <code>1/240s</code>), integrates velocities &amp; positions <em>every substep</em>, and uses <strong>soft spring-damper constraints</strong> parameterized by frequency <code>hertz</code> and damping ratio <code>zeta</code>:
+      <pre>omega = 2 * pi * hertz
+a1 = 2 * zeta + h * omega
+a2 = h * omega * a1
+biasRate = omega / a1
+impulseScale = 1 / (1 + a2)    // mass-independent softness!</pre>
+      Result: rock-solid stacks, mass-ratio stability (heavy box on light box), and <strong>zero separate position-projection pass</strong>.
+    </li>
+  </ul>
+</div>
+
+<h2>5. Box2D v2.x vs. Box2D v3.x: Data Layout &amp; Parallelism</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Subsystem</th>
+      <th>Box2D v2.x (C++ OOP)</th>
+      <th>Box2D v3.x (C11 DOD)</th>
+      <th>Bottleneck Remaining in v3</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Memory / Bodies</strong></td>
+      <td>Heap-allocated <code>b2Body</code>, <code>b2Fixture</code>, intrusive linked lists</td>
+      <td>Flat ID-indexed arrays, body state split (<code>b2BodyState</code>)</td>
+      <td><code>b2Body</code> still carries general game-engine metadata &amp; shape lists</td>
+    </tr>
+    <tr>
+      <td><strong>Solver Order</strong></td>
+      <td>Serial per island (pointer chasing)</td>
+      <td><strong>Graph Coloring</strong> (24 colors + overflow)</td>
+      <td>Coloring maintenance cost on dynamic contact churn</td>
+    </tr>
+    <tr>
+      <td><strong>SIMD</strong></td>
+      <td>None (scalar)</td>
+      <td><strong>4-wide / 8-wide SIMD</strong> (<code>b2FloatW</code>) on contact blocks</td>
+      <td>Gathers/scatters from general body arrays; 4-wide SSE/NEON default</td>
+    </tr>
+    <tr>
+      <td><strong>Broad-Phase</strong></td>
+      <td>Single <code>b2DynamicTree</code></td>
+      <td>Split Static / Dynamic / Kinematic trees</td>
+      <td>Tree traversal still <code>O(N log N)</code> vs <code>O(N)</code> grid for uniform sizes</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>6. How <code>mu_lib</code> Can Beat Box2D on Performance</h2>
+<div class="card callout-win">
+  <ol>
+    <li><strong>Pure SoA Hot Solver State (28–32 bytes/body):</strong> Keep <code>px, py, cos_a, sin_a, vx, vy, omega, inv_m, inv_i</code> in 64-byte aligned SoA arrays. Zero shape pointers, zero user-data pointers in the solver loop.</li>
+    <li><strong>Homogeneous Shape Tables (Zero <code>switch</code>):</strong> Separate contact generation &amp; solver batches by pair type (<code>circle-circle</code>, <code>capsule-capsule</code>, <code>box-box</code>) so every loop is a branchless SIMD stream.</li>
+    <li><strong><code>O(N)</code> Spatial Hash Broad-Phase for Similar-Sized Bodies:</strong> For scenes with hundreds/thousands of balls/particles/debris, a flat uniform grid / spatial hash (<code>mu_spatial_hash.h</code>) beats a dynamic AABB tree by <strong>2x–5x</strong>.</li>
+    <li><strong>8-Wide AVX2+FMA (x86-64) &amp; 4-Wide NEON (Mobile ARM) Colored Batches:</strong> Pack 8 constraints per <code>b2</code>-style SIMD block (<code>AoSoA8</code>) with pre-colored batches so there are zero serial dependencies inside a batch.</li>
+    <li><strong>XPBD for Soft / Squishy Bodies:</strong> Box2D has <em>no</em> native soft-body solver (you'd have to fake it with a ring of rigid bodies + distance joints, which is slow and jittery). A dedicated <strong>SoA XPBD solver</strong> (<code>mu_xpbd_soft.h</code>) handles squishy balls, cloth, and ropes natively in a fraction of the cost.</li>
+  </ol>
+</div>
+
+<h2>7. Is <code>mu_xpbd_soft.h</code> Good for "Many Squishy Balls on Mobile"?</h2>
+<div class="card callout-warn">
+  <p><strong>Yes — XPBD is the best algorithm for mobile squishy balls</strong>, provided you choose the right particle count per ball:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Ball Representation</th>
+        <th>Particles / Constraints per Ball</th>
+        <th>Mobile Budget (60 fps, 1 ARM core)</th>
+        <th>Visual Feel</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Heavy Mesh (30-vert circle)</strong></td>
+        <td>30 pts, ~90 edges</td>
+        <td>~30–60 balls</td>
+        <td>Overkill for mobile</td>
+      </tr>
+      <tr>
+        <td><strong>8-Rim + 1-Center Ring + Area Constraint</strong> <span class="badge b-green">Recommended</span></td>
+        <td>9 pts, 16 edges, 1 area constraint</td>
+        <td><strong>~250–500+ balls</strong></td>
+        <td>True LocoRoco / JellyCar squishing against walls &amp; corners</td>
+      </tr>
+      <tr>
+        <td><strong>Analytic Soft-Sphere (Deformable Ellipse)</strong></td>
+        <td>1 pt + 2 squash modes</td>
+        <td><strong>~1,500+ balls</strong></td>
+        <td>Fast arcade bounce/squash, no corner-wrapping</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="muted">
+    Note: On mobile ARMv8 (NEON 4-wide), <code>mu_xpbd_soft.h</code> in pure SoA + <code>MU_RESTRICT</code> + <code>O(N)</code> spatial hash for ball-ball collisions runs with zero allocations and predictable frame times.
+  </p>
+</div>
+
+</div>
+</body>
+</html>

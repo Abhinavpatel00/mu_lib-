@@ -43,6 +43,7 @@
 #include "mu/mu_alloc_stats.h"
 #include "mu/mu_blk.h"
 #include "mu/mu_debug_stomp.h"
+#include "mu/mu_scratch.h"
 #include "mu/mu_array.h"
 #include "mu/mu_bitpacking.h"
 #include "mu/mu_bitset.h"
