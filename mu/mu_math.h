@@ -1242,6 +1242,460 @@ static inline size_t mu_frustum_cull_spheres_compact(const mu_frustum* f,
     return count;
 }
 
+static inline float mu_smin_f(float a, float b, float k)
+{
+    if (k <= 0.0f) return a < b ? a : b;
+    float h = 0.5f + 0.5f * (b - a) / k;
+    h = h < 0.0f ? 0.0f : (h > 1.0f ? 1.0f : h);
+    return b + (a - b) * h - k * h * (1.0f - h);
+}
+
+static inline float mu_smax_f(float a, float b, float k)
+{
+    return -mu_smin_f(-a, -b, k);
+}
+
+static inline float mu_sdf_ssub(float a, float b, float k)
+{
+    return mu_smax_f(a, -b, k);
+}
+
+static inline float mu_sdf_round(float d, float r)
+{
+    return d - r;
+}
+
+static inline float mu_sdf_onion(float d, float thickness)
+{
+    return fabsf(d) - thickness;
+}
+
+static inline float mu_sdf2_circle(float px, float py, float cx, float cy, float r)
+{
+    float dx = px - cx, dy = py - cy;
+    return sqrtf(dx * dx + dy * dy) - r;
+}
+
+static inline float mu_sdf2_box(float px, float py, float cx, float cy, float hx, float hy)
+{
+    float dx = fabsf(px - cx) - hx;
+    float dy = fabsf(py - cy) - hy;
+    float ox = dx > 0.0f ? dx : 0.0f;
+    float oy = dy > 0.0f ? dy : 0.0f;
+    float in_d = dx > dy ? dx : dy;
+    return sqrtf(ox * ox + oy * oy) + (in_d < 0.0f ? in_d : 0.0f);
+}
+
+static inline float mu_sdf2_round_box(float px, float py, float cx, float cy, float hx, float hy, float r)
+{
+    return mu_sdf2_box(px, py, cx, cy, hx - r, hy - r) - r;
+}
+
+static inline float mu_sdf2_segment(float px, float py, float ax, float ay, float bx, float by, float r)
+{
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = denom > 1e-12f ? (pax * bax + pay * bay) / denom : 0.0f;
+    h = h < 0.0f ? 0.0f : (h > 1.0f ? 1.0f : h);
+    float dx = pax - bax * h, dy = pay - bay * h;
+    return sqrtf(dx * dx + dy * dy) - r;
+}
+
+/* ---- 2D SDF boolean / chamfer / domain operators ---- */
+
+static inline float mu_sdf2_union(float a, float b)     { return a < b ? a : b; }
+static inline float mu_sdf2_intersect(float a, float b) { return a > b ? a : b; }
+static inline float mu_sdf2_subtract(float a, float b)  { return a > -b ? a : -b; }
+static inline float mu_sdf2_annular(float d, float r)   { return fabsf(d) - r; }
+
+static inline float mu_sdf2_smin_exp(float a, float b, float k)
+{
+    if (k <= 0.0f) return a < b ? a : b;
+    float r = exp2f(-a / k) + exp2f(-b / k);
+    return -k * log2f(r > 1e-30f ? r : 1e-30f);
+}
+
+static inline float mu_sdf2_chamfer_union(float a, float b, float r)
+{
+    float m = a < b ? a : b;
+    float c = (a - r + b) * 0.70710678f;
+    return m < c ? m : c;
+}
+
+static inline float mu_sdf2_chamfer_intersect(float a, float b, float r)
+{
+    float m = a > b ? a : b;
+    float c = (a + r + b) * 0.70710678f;
+    return m > c ? m : c;
+}
+
+static inline float mu_sdf2_chamfer_sub(float a, float b, float r)
+{
+    return mu_sdf2_chamfer_intersect(a, -b, r);
+}
+
+static inline float mu_sdf2_groove(float a, float b, float ra, float rb)
+{
+    float g = fabsf(b) - rb;
+    float c = (a + ra) > g ? (a + ra) : g;
+    return a > -c ? a : -c;
+}
+
+static inline float mu_sdf2_tongue(float a, float b, float ra, float rb)
+{
+    float t = (a - ra) < (fabsf(b) - rb) ? (a - ra) : (fabsf(b) - rb);
+    return a < t ? a : t;
+}
+
+static inline void mu_sdf2_rotate(float px, float py, float angle, float *out_x, float *out_y)
+{
+    float c = cosf(angle), s = sinf(angle);
+    *out_x =  c * px + s * py;
+    *out_y = -s * px + c * py;
+}
+
+static inline float mu_sdf2_repeat(float p, float period)
+{
+    return p - period * roundf(p / period);
+}
+
+static inline float mu_sdf2_repeat_lim(float p, float period, float lim_min, float lim_max)
+{
+    float id = roundf(p / period);
+    id = id < lim_min ? lim_min : (id > lim_max ? lim_max : id);
+    return p - period * id;
+}
+
+static inline void mu_sdf2_elongate(float px, float py, float hx, float hy, float *out_x, float *out_y)
+{
+    float qx = fabsf(px) - hx, qy = fabsf(py) - hy;
+    *out_x = qx > 0.0f ? (px >= 0.0f ? qx : -qx) : 0.0f;
+    *out_y = qy > 0.0f ? (py >= 0.0f ? qy : -qy) : 0.0f;
+}
+
+/* ---- 2D SDF primitives ---- */
+
+static inline float mu_sdf2_plane(float px, float py, float nx, float ny, float d)
+{
+    return px * nx + py * ny + d;
+}
+
+static inline float mu_sdf2_ring(float px, float py, float cx, float cy, float r, float thickness)
+{
+    return fabsf(mu_sdf2_circle(px, py, cx, cy, r)) - thickness;
+}
+
+static inline float mu_sdf2_oriented_box(float px, float py, float ax, float ay, float bx, float by, float half_width)
+{
+    float dx = bx - ax, dy = by - ay;
+    float l = sqrtf(dx * dx + dy * dy);
+    if (l <= 1e-8f) return mu_sdf2_box(px, py, ax, ay, half_width, half_width);
+    float ux = dx / l, uy = dy / l;
+    float mx = px - (ax + bx) * 0.5f, my = py - (ay + by) * 0.5f;
+    float qx = fabsf( mx * ux + my * uy) - l * 0.5f;
+    float qy = fabsf(-mx * uy + my * ux) - half_width;
+    float ox = qx > 0.0f ? qx : 0.0f, oy = qy > 0.0f ? qy : 0.0f;
+    float in_d = qx > qy ? qx : qy;
+    return sqrtf(ox * ox + oy * oy) + (in_d < 0.0f ? in_d : 0.0f);
+}
+
+static inline float mu_sdf2_rhombus(float px, float py, float cx, float cy, float hx, float hy)
+{
+    px = fabsf(px - cx);
+    py = fabsf(py - cy);
+    float bdot = hx * hx + hy * hy;
+    float h = bdot > 1e-12f ? ((hx - 2.0f * px) * hx - (hy - 2.0f * py) * hy) / bdot : 0.0f;
+    h = h < -1.0f ? -1.0f : (h > 1.0f ? 1.0f : h);
+    float qx = px - 0.5f * hx * (1.0f - h);
+    float qy = py - 0.5f * hy * (1.0f + h);
+    float s = (px * hy + py * hx - hx * hy) >= 0.0f ? 1.0f : -1.0f;
+    return sqrtf(qx * qx + qy * qy) * s;
+}
+
+static inline float mu_sdf2_trapezoid(float px, float py, float r1, float r2, float he)
+{
+    float k1x = r2, k1y = he;
+    float k2x = r2 - r1, k2y = 2.0f * he;
+    px = fabsf(px);
+    float cax = px - (px < (py < 0.0f ? r1 : r2) ? px : (py < 0.0f ? r1 : r2));
+    float cay = fabsf(py) - he;
+    float k2_len2 = k2x * k2x + k2y * k2y;
+    float t = k2_len2 > 1e-12f ? ((k1x - px) * k2x + (k1y - py) * k2y) / k2_len2 : 0.0f;
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    float cbx = px - k1x + k2x * t;
+    float cby = py - k1y + k2y * t;
+    float s = (cbx < 0.0f && cay < 0.0f) ? -1.0f : 1.0f;
+    float da = cax * cax + cay * cay;
+    float db = cbx * cbx + cby * cby;
+    return s * sqrtf(da < db ? da : db);
+}
+
+static inline float mu_sdf2_parallelogram(float px, float py, float wi, float he, float sk)
+{
+    float ex = sk, ey = he;
+    if (py < 0.0f) { px = -px; py = -py; }
+    float wx = px - ex, wy = py - ey;
+    wx -= (wx < -wi ? -wi : (wx > wi ? wi : wx));
+    float dx = wx, dy = wy;
+    float d0 = dx * dx + dy * dy;
+    float d1 = -wy;
+    float s = px * ey - py * ex;
+    if (s < 0.0f) { px = -px; py = -py; }
+    float vx = px - wi, vy = py;
+    float e_len2 = ex * ex + ey * ey;
+    float t = e_len2 > 1e-12f ? (vx * ex + vy * ey) / e_len2 : 0.0f;
+    t = t < -1.0f ? -1.0f : (t > 1.0f ? 1.0f : t);
+    vx -= ex * t;
+    vy -= ey * t;
+    float d2 = vx * vx + vy * vy;
+    float d_min = d0 < d2 ? d0 : d2;
+    float sgn = -1.0f;
+    if (d_min < d1 * d1) { sgn = (s > 0.0f ? 1.0f : -1.0f); }
+    else if (d1 > 0.0f) { sgn = 1.0f; d_min = d1 * d1; }
+    return sqrtf(d_min) * (s > 0.0f || d1 > 0.0f ? sgn : -1.0f);
+}
+
+static inline float mu_sdf2_triangle_eq(float px, float py, float r)
+{
+    const float k = 1.73205080757f;
+    px = fabsf(px) - r;
+    py = py + r / k;
+    if (px + k * py > 0.0f) {
+        float nx = (px - k * py) * 0.5f;
+        float ny = (-k * px - py) * 0.5f;
+        px = nx;
+        py = ny;
+    }
+    px -= (px < -2.0f * r ? -2.0f * r : (px > 0.0f ? 0.0f : px));
+    return -sqrtf(px * px + py * py) * (py >= 0.0f ? 1.0f : -1.0f);
+}
+
+static inline float mu_sdf2_triangle_iso(float px, float py, float qx, float qy)
+{
+    px = fabsf(px);
+    float q_len2 = qx * qx + qy * qy;
+    float t1 = q_len2 > 1e-12f ? (px * qx + py * qy) / q_len2 : 0.0f;
+    t1 = t1 < 0.0f ? 0.0f : (t1 > 1.0f ? 1.0f : t1);
+    float ax = px - qx * t1, ay = py - qy * t1;
+    float t2 = qx > 1e-12f ? px / qx : 0.0f;
+    t2 = t2 < 0.0f ? 0.0f : (t2 > 1.0f ? 1.0f : t2);
+    float bx = px - qx * t2, by = py - qy;
+    float da = ax * ax + ay * ay;
+    float db = bx * bx + by * by;
+    float s = qy >= 0.0f ? 1.0f : -1.0f;
+    float dx = px * qy - py * qx;
+    float dy = s * (py - qy);
+    float d = da < db ? da : db;
+    float k = (dx * s > 0.0f ? dx * s : 0.0f);
+    (void)k;
+    return -sqrtf(d) * ((s * (px * qy - py * qx) < 0.0f && dy < 0.0f) ? 1.0f : -1.0f);
+}
+
+static inline float mu_sdf2_triangle(float px, float py, float ax, float ay, float bx, float by, float cx, float cy)
+{
+    float e0x = bx - ax, e0y = by - ay;
+    float e1x = cx - bx, e1y = cy - by;
+    float e2x = ax - cx, e2y = ay - cy;
+    float v0x = px - ax, v0y = py - ay;
+    float v1x = px - bx, v1y = py - by;
+    float v2x = px - cx, v2y = py - cy;
+    float t0 = (v0x * e0x + v0y * e0y) / (e0x * e0x + e0y * e0y + 1e-12f);
+    float t1 = (v1x * e1x + v1y * e1y) / (e1x * e1x + e1y * e1y + 1e-12f);
+    float t2 = (v2x * e2x + v2y * e2y) / (e2x * e2x + e2y * e2y + 1e-12f);
+    t0 = t0 < 0.0f ? 0.0f : (t0 > 1.0f ? 1.0f : t0);
+    t1 = t1 < 0.0f ? 0.0f : (t1 > 1.0f ? 1.0f : t1);
+    t2 = t2 < 0.0f ? 0.0f : (t2 > 1.0f ? 1.0f : t2);
+    float pq0x = v0x - e0x * t0, pq0y = v0y - e0y * t0;
+    float pq1x = v1x - e1x * t1, pq1y = v1y - e1y * t1;
+    float pq2x = v2x - e2x * t2, pq2y = v2y - e2y * t2;
+    float d0 = pq0x * pq0x + pq0y * pq0y;
+    float d1 = pq1x * pq1x + pq1y * pq1y;
+    float d2 = pq2x * pq2x + pq2y * pq2y;
+    float s = (e0x * e2y - e0y * e2x) >= 0.0f ? 1.0f : -1.0f;
+    float s0 = s * (v0x * e0y - v0y * e0x);
+    float s1 = s * (v1x * e1y - v1y * e1x);
+    float s2 = s * (v2x * e2y - v2y * e2x);
+    float d = d0 < d1 ? d0 : d1;
+    d = d < d2 ? d : d2;
+    float sm = s0 < s1 ? s0 : s1;
+    sm = sm < s2 ? sm : s2;
+    return -sqrtf(d) * (sm >= 0.0f ? 1.0f : -1.0f);
+}
+
+static inline float mu_sdf2_uneven_capsule(float px, float py, float r1, float r2, float h)
+{
+    px = fabsf(px);
+    float b = (r1 - r2) / h;
+    float a = sqrtf(1.0f - b * b > 0.0f ? 1.0f - b * b : 0.0f);
+    float k = -px * b + py * a;
+    if (k < 0.0f) return sqrtf(px * px + py * py) - r1;
+    if (k > a * h) return sqrtf(px * px + (py - h) * (py - h)) - r2;
+    return px * a + py * b - r1;
+}
+
+static inline float mu_sdf2_regular_ngon(float px, float py, float r, int n)
+{
+    float an = 3.14159265359f / (float)n;
+    float acs_x = cosf(an), acs_y = sinf(an);
+    float bn = fmodf(atan2f(px, py) + 6.28318530718f, 2.0f * an) - an;
+    float len = sqrtf(px * px + py * py);
+    float rx = len * cosf(bn) - r * acs_x;
+    float ry = len * fabsf(sinf(bn));
+    ry -= (ry < r * acs_y ? ry : r * acs_y);
+    return sqrtf(rx * rx + ry * ry) * (rx >= 0.0f ? 1.0f : -1.0f);
+}
+
+static inline float mu_sdf2_star(float px, float py, float r, int n, float m)
+{
+    float an = 3.14159265359f / (float)n;
+    float en = 3.14159265359f / m;
+    float acs_x = cosf(an), acs_y = sinf(an);
+    float ecs_x = cosf(en), ecs_y = sinf(en);
+    float bn = fmodf(atan2f(px, py) + 6.28318530718f, 2.0f * an) - an;
+    float len = sqrtf(px * px + py * py);
+    float qx = len * cosf(bn) - r * acs_x;
+    float qy = len * fabsf(sinf(bn)) - r * acs_y;
+    float d = qx * (-ecs_y) + qy * ecs_x;
+    float clamp_d = -(qx * ecs_x + qy * ecs_y);
+    float t = clamp_d < 0.0f ? 0.0f : (clamp_d > r * acs_y / ecs_y ? r * acs_y / ecs_y : clamp_d);
+    qx += ecs_x * t;
+    qy += ecs_y * t;
+    return sqrtf(qx * qx + qy * qy) * (d >= 0.0f ? 1.0f : -1.0f);
+}
+
+static inline float mu_sdf2_pie(float px, float py, float sin_a, float cos_a, float r)
+{
+    px = fabsf(px);
+    float l = sqrtf(px * px + py * py) - r;
+    float dot = px * sin_a + py * cos_a;
+    float cl = dot < 0.0f ? 0.0f : (dot > r ? r : dot);
+    float mx = px - sin_a * cl, my = py - cos_a * cl;
+    float m = sqrtf(mx * mx + my * my);
+    float s = (px * cos_a - py * sin_a) >= 0.0f ? 1.0f : -1.0f;
+    return l > m * s ? l : m * s;
+}
+
+static inline float mu_sdf2_arc(float px, float py, float sca_x, float sca_y, float scb_x, float scb_y, float ra, float rb)
+{
+    float rx = sca_x * px + sca_y * py;
+    float ry = -sca_y * px + sca_x * py;
+    rx = fabsf(rx);
+    if (scb_y * rx > scb_x * ry)
+        return sqrtf((rx - scb_x * ra) * (rx - scb_x * ra) + (ry - scb_y * ra) * (ry - scb_y * ra)) - rb;
+    return fabsf(sqrtf(rx * rx + ry * ry) - ra) - rb;
+}
+
+static inline float mu_sdf2_moon(float px, float py, float d, float ra, float rb)
+{
+    py = fabsf(py);
+    float a = (ra * ra - rb * rb + d * d) / (2.0f * d);
+    float b = sqrtf(ra * ra - a * a > 0.0f ? ra * ra - a * a : 0.0f);
+    if (d * (px * b - py * a) > d * d * (b - py > 0.0f ? b - py : 0.0f))
+        return sqrtf((px - a) * (px - a) + (py - b) * (py - b));
+    float d0 = sqrtf(px * px + py * py) - ra;
+    float d1 = -(sqrtf((px - d) * (px - d) + py * py) - rb);
+    return d0 > d1 ? d0 : d1;
+}
+
+static inline float mu_sdf2_ellipse(float px, float py, float rx, float ry)
+{
+    px = fabsf(px); py = fabsf(py);
+    if (px > py) { float tp = px; px = py; py = tp; float tr = rx; rx = ry; ry = tr; }
+    float l = ry * ry - rx * rx;
+    if (fabsf(l) < 1e-12f) return sqrtf(px * px + py * py) - rx;
+    float m = rx * px / l, m2 = m * m;
+    float n = ry * py / l, n2 = n * n;
+    float c = (m2 + n2 - 1.0f) / 3.0f, c3 = c * c * c;
+    float q = c3 + m2 * n2 * 2.0f;
+    float d = c3 + m2 * n2;
+    float g = m + m * n2;
+    float co;
+    if (d < 0.0f) {
+        float h = acosf(q / c3 < -1.0f ? -1.0f : (q / c3 > 1.0f ? 1.0f : q / c3)) / 3.0f;
+        float s = cosf(h), t = sinf(h) * 1.73205080757f;
+        float r_x = sqrtf(-c * (s + t + 2.0f) + m2 > 0.0f ? -c * (s + t + 2.0f) + m2 : 0.0f);
+        float r_y = sqrtf(-c * (s - t + 2.0f) + m2 > 0.0f ? -c * (s - t + 2.0f) + m2 : 0.0f);
+        co = (r_y + (l > 0.0f ? r_x : -r_x) + fabsf(g) / (r_x * r_y) - m) * 0.5f;
+    } else {
+        float h = 2.0f * m * n * sqrtf(d);
+        float s = cbrtf(q + h);
+        float u = cbrtf(q - h);
+        float r_x = -s - u - c * 4.0f + 2.0f * m2;
+        float r_y = (s - u) * 1.73205080757f;
+        float rm = sqrtf(r_x * r_x + r_y * r_y);
+        co = (r_y / sqrtf(rm - r_x) + 2.0f * g / rm - m) * 0.5f;
+    }
+    float r_cx = rx * co, r_cy = ry * sqrtf(1.0f - co * co > 0.0f ? 1.0f - co * co : 0.0f);
+    return sqrtf((r_cx - px) * (r_cx - px) + (r_cy - py) * (r_cy - py)) * ((py - r_cy) >= 0.0f ? 1.0f : -1.0f);
+}
+
+static inline float mu_sdf2_cross(float px, float py, float bx, float by, float r)
+{
+    px = fabsf(px); py = fabsf(py);
+    if (py > px) { float t = px; px = py; py = t; }
+    float qx = px - bx, qy = py - by;
+    float k = qx > qy ? qx : qy;
+    float wx = k > 0.0f ? qx : (by - px);
+    float wy = k > 0.0f ? qy : (-k);
+    float ox = wx > 0.0f ? wx : 0.0f, oy = wy > 0.0f ? wy : 0.0f;
+    float in_d = wx > wy ? wx : wy;
+    float d = sqrtf(ox * ox + oy * oy) + (in_d < 0.0f ? in_d : 0.0f);
+    return (k > 0.0f ? d : -d) + r;
+}
+
+static inline float mu_sdf2_vesica(float px, float py, float r, float d)
+{
+    px = fabsf(px); py = fabsf(py);
+    float b = sqrtf(r * r - d * d > 0.0f ? r * r - d * d : 0.0f);
+    if ((py - b) * d > px * b)
+        return sqrtf(px * px + (py - b) * (py - b));
+    return sqrtf((px + d) * (px + d) + py * py) - r;
+}
+
+static inline float mu_sdf2_polygon(float px, float py, const float *vx, const float *vy, int n)
+{
+    float d = (px - vx[0]) * (px - vx[0]) + (py - vy[0]) * (py - vy[0]);
+    float s = 1.0f;
+    for (int i = 0, j = n - 1; i < n; j = i, i++) {
+        float ex = vx[j] - vx[i], ey = vy[j] - vy[i];
+        float wx = px - vx[i], wy = py - vy[i];
+        float denom = ex * ex + ey * ey;
+        float t = denom > 1e-12f ? (wx * ex + wy * ey) / denom : 0.0f;
+        t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        float bx = wx - ex * t, by = wy - ey * t;
+        float bd = bx * bx + by * by;
+        if (bd < d) d = bd;
+        int c0 = py >= vy[i];
+        int c1 = py <  vy[j];
+        int c2 = ex * wy > ey * wx;
+        if ((c0 && c1 && c2) || (!c0 && !c1 && !c2)) s = -s;
+    }
+    return s * sqrtf(d);
+}
+
+/* ---- 2D SDF queries ---- */
+
+typedef float (*mu_sdf2_fn)(float x, float y, void *user);
+
+static inline void mu_sdf2_grad(mu_sdf2_fn fn, void *user, float x, float y, float eps,
+                                float *out_gx, float *out_gy)
+{
+    float gx = fn(x + eps, y, user) - fn(x - eps, y, user);
+    float gy = fn(x, y + eps, user) - fn(x, y - eps, user);
+    float len = sqrtf(gx * gx + gy * gy);
+    if (len > 1e-12f) { *out_gx = gx / len; *out_gy = gy / len; }
+    else { *out_gx = 0.0f; *out_gy = 0.0f; }
+}
+
+static inline float mu_sdf2_aa(float d, float px_width)
+{
+    float w = px_width > 1e-6f ? px_width : 1e-6f;
+    float t = 0.5f - d / w;
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 #ifdef __cplusplus
 }
 #endif
