@@ -36,7 +36,6 @@ They are the authority; this skill is the operating procedure.
 | An idea you are about to propose | `triggers.md` §D first — it may already be a measured dead end |
 | A **new** performance-sensitive design | Steps 1-6 below, in order |
 | Code you are about to call **done** | §6 below and `AGENTS.md` §15 |
-| A **text editor buffer / rope / piece table / gap buffer** | Load skill `text-buffer-dod` |
 
 Match the row, read the cited section, then act. Do not fix from memory: most
 of these rules have a documented losing case.
@@ -48,7 +47,7 @@ of these rules have a documented losing case.
 > Program = **data + transformation**.
 > Stop organizing memory around objects; organize it around the operations that
 > consume the data. Represent state by **existence**, not by flags. Prefer
-> **IDs and tables** over **pointers and objects**. Reduce **dependencies**.
+> **IDs and tables** over **pointers and objects**. Reduce **dependencies** using database normalization. 
 > **Measure everything you claim.**
 
 Do not apply the rules mechanically. Every technique here (SoA, SIMD,
@@ -132,7 +131,7 @@ Answer, in writing if the task is non-trivial:
 
 ---
 
-## 2. Hard rules (violations are bugs)
+## 2. Hard rules (violations are mostly bugs)
 
 1. No long-lived raw pointers as identity — use IDs/handles.
 2. No `bool` arrays as processing filters over large domains — use tables/bitsets.
@@ -144,8 +143,7 @@ Answer, in writing if the task is non-trivial:
 8. No `%` for power-of-two wrapping — mask.
 9. No per-frame heap churn — arena-rewind or reuse.
 10. No `int` in serialized/on-disk/network structures — fixed-width ints.
-11. No unmeasured "optimization".
-12. No new container/allocator in engine code: **extend `mylib` instead**.
+11. No new container/allocator in engine code: **extend `mylib` instead**.
 
 ---
 

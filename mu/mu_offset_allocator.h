@@ -1,11 +1,3 @@
-// (C) Sebastian Aaltonen 2023
-// MIT License (see file: OffsetAllocator/LICENSE)
-// C99 port for vkutil
-
-#pragma once
-
-#include <stdint.h>
-#include <stdbool.h>
 
 #include "mu_macros.h"
 

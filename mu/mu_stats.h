@@ -238,4 +238,39 @@ MU_INLINE double mu_stats_percentile(const mu_stats* s, double p)
     return s->max;
 }
 
+/* Sliding-window percentiles (P50 / P95 / P99) over up to 256 samples. */
+MU_INLINE void mu_stats_window_pcts(const float *buf, uint32_t n,
+                                    float *p50, float *p95, float *p99)
+{
+    if(!buf || n == 0u)
+    {
+        if(p50) *p50 = 0.0f;
+        if(p95) *p95 = 0.0f;
+        if(p99) *p99 = 0.0f;
+        return;
+    }
+    float s[256];
+    uint32_t k = n < 256u ? n : 256u;
+    for(uint32_t i = 0; i < k; ++i)
+        s[i] = buf[i];
+    for(uint32_t i = 1; i < k; ++i)
+    {
+        float v = s[i];
+        uint32_t j = i;
+        while(j > 0u && s[j - 1u] > v)
+        {
+            s[j] = s[j - 1u];
+            --j;
+        }
+        s[j] = v;
+    }
+    uint32_t i95 = (k * 95u) / 100u;
+    uint32_t i99 = (k * 99u) / 100u;
+    if(i95 >= k) i95 = k - 1u;
+    if(i99 >= k) i99 = k - 1u;
+    if(p50) *p50 = s[k / 2u];
+    if(p95) *p95 = s[i95];
+    if(p99) *p99 = s[i99];
+}
+
 MU_END_EXTERN_C

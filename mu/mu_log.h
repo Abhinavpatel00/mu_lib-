@@ -481,4 +481,28 @@ MU_SLOG__UNUSED static void log_message(log_logger *lg,
 
 #define log_fatal(...) log_message(log_default(), LOG_FATAL, __FILE__, __LINE__, __func__, __VA_ARGS__)
 
+/* ------------------------------------------------------------------
+ * terse printf-style macros
+ *
+ * Engine code used to define LOGI/LOGE/LOGW per translation unit, which
+ * meant new severities silently went to one sink or the other. Keep one
+ * definition here: Android routes to logcat, everywhere else to stdio.
+ * Define MU_LOG_TAG before including this header to pick the logcat tag.
+ * ------------------------------------------------------------------ */
+
+#ifndef MU_LOG_TAG
+#  define MU_LOG_TAG "mu"
+#endif
+
+#ifdef __ANDROID__
+#  include <android/log.h>
+#  define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO,  MU_LOG_TAG, __VA_ARGS__))
+#  define LOGW(...) ((void)__android_log_print(ANDROID_LOG_WARN,  MU_LOG_TAG, __VA_ARGS__))
+#  define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, MU_LOG_TAG, __VA_ARGS__))
+#else
+#  define LOGI(...) ((void)(printf(__VA_ARGS__), putchar('\n')))
+#  define LOGW(...) ((void)(printf(__VA_ARGS__), putchar('\n')))
+#  define LOGE(...) ((void)(fprintf(stderr, __VA_ARGS__), fputc('\n', stderr)))
+#endif
+
 #endif /* MU_SIMPLE_LOG_H */
