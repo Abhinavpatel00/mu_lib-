@@ -291,7 +291,8 @@ MU_INLINE bool mu_vm_alias(mu_vm_region* r, size_t bytes)
     if (p == MAP_FAILED)
         return false;
 
-#  if defined(__linux__) && defined(_GNU_SOURCE) && defined(MFD_CLOEXEC)
+#  if defined(__linux__) && defined(_GNU_SOURCE) && defined(MFD_CLOEXEC) && \
+        (!defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 30))
     fd = memfd_create("mu_vm_alias", MFD_CLOEXEC);
 #  elif defined(__linux__) && defined(__NR_memfd_create) && \
         (defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(__USE_MISC))
