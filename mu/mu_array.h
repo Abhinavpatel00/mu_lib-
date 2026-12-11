@@ -112,3 +112,40 @@ MU_INLINE void* array_grow(void* arr, size_t elem_size, uint32_t min_capacity)
 #define array_pop(a) ((a) ? --array_header(a)->size : 0)
 
 #define array_back(a) ((a)[array_header(a)->size - 1])
+
+#define array_begin(a) (a)
+#define array_end(a)   ((a) ? ((a) + array_header(a)->size) : NULL)
+
+#define array_enumerate(i, a) \
+    (uint32_t mu__n_##i = array_size(a), i = 0u; i < mu__n_##i; ++i)
+
+#define array_each(T, it, a) \
+    (T* it = array_begin(a), * it##_end = array_end(a); it != it##_end; ++it)
+
+/* ---------------- Fixed-Capacity Inline Array (Stack / Embedded) --------
+ * Zero heap allocation; complements the heap stretchy buffer above. */
+
+#define MU_FIXED_ARRAY(T, N) \
+    struct                   \
+    {                        \
+        T        buffer[N];  \
+        uint32_t length;     \
+    }
+
+#define mu_fixed_array_init(dst)             ((dst).length = 0u)
+#define mu_fixed_array_length(a)             ((a).length)
+#define mu_fixed_array_capacity(a)           ((uint32_t)MU_ARRAY_COUNT((a).buffer))
+#define mu_fixed_array_begin(a)              ((a).buffer)
+#define mu_fixed_array_end(a)                ((a).buffer + (a).length)
+#define mu_fixed_array_addr(a, i)            (&(a).buffer[(i)])
+#define mu_fixed_array_load(a, i)            ((a).buffer[(i)])
+#define mu_fixed_array_store(a, i, val)      ((a).buffer[(i)] = (val))
+#define mu_fixed_array_push(a, val)          ((a).buffer[(a).length++] = (val))
+#define mu_fixed_array_pop(a)                ((a).buffer[--(a).length])
+#define mu_fixed_array_resize(dst, sz)       ((dst).length = (sz))
+
+#define mu_fixed_array_enumerate(i, a) \
+    (uint32_t mu__n_##i = (a).length, i = 0u; i < mu__n_##i; ++i)
+
+#define mu_fixed_array_each(T, it, a) \
+    (T* it = mu_fixed_array_begin(a), * it##_end = mu_fixed_array_end(a); it != it##_end; ++it)

@@ -70,6 +70,18 @@ alloc-stats-test: test_alloc_stats
 test_alloc_stats: test_alloc_stats.c ../mu/mu_alloc_stats.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_alloc_stats.c
 
+blk-test: test_blk
+	./test_blk
+
+test_blk: test_blk.c ../mu/mu_blk.h ../mu/mu_debug_stomp.h ../mu/mu_vm.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_blk.c
+
+scratch-test: test_scratch
+	./test_scratch
+
+test_scratch: test_scratch.c ../mu/mu_scratch.h ../mu/allocators.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_scratch.c
+
 fast-math-test: test_fast_math
 	./test_fast_math
 
