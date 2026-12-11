@@ -100,7 +100,13 @@ run-mt-proofs: $(MT_PROOFS)
 # New-header gates and benchmarks (mu_bench, mu_log, mu_dlist, mu_skiplist,
 # mu_scope_stack, and the cofactor normal transform).
 # ---------------------------------------------------------------------------
-DS_TESTS = test_skiplist test_scope_stack test_log test_bench test_wfc
+DS_TESTS = test_skiplist test_scope_stack test_log test_bench test_wfc test_bignum
+
+bignum-test: test_bignum
+	./test_bignum
+
+test_bignum: test_bignum.c ../mu/mu_bignum.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_bignum.c
 
 test_wfc: test_wfc.c ../mu/ai/mu_wfc.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_wfc.c -lm
