@@ -44,6 +44,10 @@
 #include "mu/wave.slang"
 #include "mu/fp16.slang"
 #include "mu/format.slang"
+#include "mu/dof.slang"
+#include "mu/stylized.slang"
+
+Texture2D<float4>         g_dof_tex;
 
 Texture2D<float>          g_shadow_depth;
 SamplerComparisonState    g_shadow_cmp;
@@ -513,6 +517,30 @@ void cs(uint3 tid : SV_DispatchThreadID,
     MU_A1(mu_r11g11b10_max()); MU_A1(mu_r11g11b10_min());
     MU_A3(mu_gamma22_to_linear(c)); MU_A3(mu_linear_to_gamma22(c));
     MU_A1(mu_reverse_z_ndc(x));
+
+    /* ------------------------------------------------------------ dof.slang */
+    MU_A1(mu_dof_coc_band(x * 20.0, 10.0, 2.0, 6.0));
+    MU_A1(mu_dof_coc_physical(x * 20.0, 10.0, 1.5));
+    MU_A1(mu_dof_karis_weight(c));
+    MU_A3(mu_dof_vogel_offset(idx & 15u, 1.0 / 16.0, x).xyx);
+    float4 dof_g = mu_dof_gather16_packed(g_dof_tex, g_shadow_samp, p2, float2(1.0 / 1280.0, 1.0 / 720.0), 8.0, px);
+    MU_A3(mu_dof_composite(c, dof_g, x - 0.5));
+
+    /* -------------------------------------------------------- stylized.slang */
+    MU_A3(mu_ligne_claire_shade(c, float3(0.3, 0.35, 0.55), N, L, V, float3(1.0), px, 0.5));
+    MU_A3(mu_soft_stylized_shade(c, float3(0.4), float3(0.2), float3(0.8, 0.3, 0.2), N, L, V, float3(1.0), 0.3, 0.4));
+    MU_A3(mu_paper_shade(c, float3(0.4, 0.38, 0.52), N, L, float3(1.0), x, 0.12));
+    MU_A3(mu_jelly_shade(c, float3(0.2, 0.8, 0.9), N, L, V, float3(1.0), float3(0.5, 0.7, 1.0), 0.8));
+    MU_A3(mu_sky_minimal_gradient(N, L, float3(0.1, 0.2, 0.5), float3(0.4, 0.6, 0.8), float3(0.9, 0.7, 0.5), float3(1.0, 0.9, 0.7)));
+    MU_A3(mu_aerial_perspective(c, float3(0.6, 0.7, 0.9), 25.0, x * 5.0, 0.02, 0.1));
+    MU_A3(mu_nature_foliage_shade(c, float3(0.5, 0.8, 0.3), float3(0.3, 0.45, 0.5), N, L, V, float3(1.0), x));
+    MU_A3(mu_coastal_water_shade(float3(0.2, 0.8, 0.8), float3(0.05, 0.25, 0.45), float3(0.6, 0.8, 1.0), N, L, V, x, 0.2));
+    MU_A3(mu_painterly_shade(c, float3(0.15, 0.12, 0.35), float3(0.3, 0.8, 1.0), N, L, V, float3(1.0), x, 0.3));
+    MU_A3(mu_diorama_shade(c, c * 0.8, c * 0.6, N, L, 0.9));
+    MU_A1(mu_edge_roberts_depth(0.4, 0.5, 0.42, 0.48, 0.45, 0.05));
+    MU_A1(mu_edge_roberts_normal(N, V, N, L, 0.2));
+    MU_A1(mu_edge_roberts_id(c, p3, c, p3, 0.1));
+    MU_A1(mu_cel_band_aa(x, 0.5, 0.05));
 
     out_buf[idx] = float4(acc, mu_saturate(s * 0.0001));
 }

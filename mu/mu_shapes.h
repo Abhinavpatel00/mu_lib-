@@ -3856,6 +3856,696 @@ done:
     return mu_shape__finish(s);
 }
 
+/* ==========================================================================
+ * 11. Computational Geometry & Stylized Primitives
+ * ========================================================================== */
+
+/* Compute axis-aligned bounding box [out_min, out_max]. */
+MU_INLINE void mu_shape_bounds(const mu_shape *s, mu_vec3 out_min, mu_vec3 out_max)
+{
+    uint32_t i;
+    if (!s || s->npoints == 0)
+    {
+        out_min[0] = out_min[1] = out_min[2] = 0.0f;
+        out_max[0] = out_max[1] = out_max[2] = 0.0f;
+        return;
+    }
+    mu_vec3_copy(out_min, s->verts[0].p);
+    mu_vec3_copy(out_max, s->verts[0].p);
+    for (i = 1; i < s->npoints; ++i)
+    {
+        out_min[0] = MU_MIN(out_min[0], s->verts[i].p[0]);
+        out_min[1] = MU_MIN(out_min[1], s->verts[i].p[1]);
+        out_min[2] = MU_MIN(out_min[2], s->verts[i].p[2]);
+        out_max[0] = MU_MAX(out_max[0], s->verts[i].p[0]);
+        out_max[1] = MU_MAX(out_max[1], s->verts[i].p[1]);
+        out_max[2] = MU_MAX(out_max[2], s->verts[i].p[2]);
+    }
+}
+
+/* Translate mesh so its AABB centre sits at (0, 0, 0). */
+MU_INLINE void mu_shape_center(mu_shape *s)
+{
+    mu_vec3 lo, hi, off;
+    if (!s || s->npoints == 0) return;
+    mu_shape_bounds(s, lo, hi);
+    off[0] = -0.5f * (lo[0] + hi[0]);
+    off[1] = -0.5f * (lo[1] + hi[1]);
+    off[2] = -0.5f * (lo[2] + hi[2]);
+    mu_shape_translate(s, off);
+}
+
+/* Translate mesh so its base sits at y = 0 and XZ centre at (0, 0). */
+MU_INLINE void mu_shape_ground(mu_shape *s)
+{
+    mu_vec3 lo, hi, off;
+    if (!s || s->npoints == 0) return;
+    mu_shape_bounds(s, lo, hi);
+    off[0] = -0.5f * (lo[0] + hi[0]);
+    off[1] = -lo[1];
+    off[2] = -0.5f * (lo[2] + hi[2]);
+    mu_shape_translate(s, off);
+}
+
+MU_INLINE float mu_shape__randf(mu_pcg32 *rng)
+{
+    return (float)mu_pcg32_next_u32(rng) * (1.0f / 4294967296.0f);
+}
+
+MU_INLINE uint32_t mu_shape__push_vn(mu_shape *s, const mu_vec3 p, const mu_vec3 n, const mu_vec2 uv)
+{
+    int idx = mu_shape_add_vertex(s, p, uv[0], uv[1]);
+    if (idx < 0) return MU_SHAPE_NONE;
+    mu_vec3_copy(s->verts[idx].n, n);
+    return (uint32_t)idx;
+}
+
+/* Triplanar box UV projection from vertex normals (or face orientation). */
+MU_INLINE void mu_shape_uv_box(mu_shape *s, float scale)
+{
+    uint32_t i;
+    if (!s || s->npoints == 0) return;
+    for (i = 0; i < s->npoints; ++i)
+    {
+        float ax = fabsf(s->verts[i].n[0]);
+        float ay = fabsf(s->verts[i].n[1]);
+        float az = fabsf(s->verts[i].n[2]);
+        if (ay >= ax && ay >= az)
+        {
+            s->verts[i].uv[0] = s->verts[i].p[0] * scale;
+            s->verts[i].uv[1] = s->verts[i].p[2] * scale;
+        }
+        else if (ax >= az)
+        {
+            s->verts[i].uv[0] = s->verts[i].p[2] * scale;
+            s->verts[i].uv[1] = s->verts[i].p[1] * scale;
+        }
+        else
+        {
+            s->verts[i].uv[0] = s->verts[i].p[0] * scale;
+            s->verts[i].uv[1] = s->verts[i].p[1] * scale;
+        }
+    }
+}
+
+/* Dihedral crease-angle normal computation.
+ * Unwelds corners, computes per-face normals, and for each corner averages
+ * only incident face normals whose dihedral angle is <= crease_angle_rad.
+ * Re-welds identical (position, normal, uv) vertices afterwards. */
+MU_INLINE int mu_shape_normals_crease(mu_shape *s, float crease_angle_rad)
+{
+    uint32_t ntri, i, j, c, rep_count;
+    uint32_t *pos_map, *head, *next_corner;
+    mu_vec3 *face_n;
+    float *face_area;
+    float cos_thresh;
+
+    if (!s || s->ntriangles == 0) return 1;
+    mu_shape_unweld(s);
+    if (s->flags & MU_SHAPE_FLAG_OOM) return 0;
+
+    ntri = s->ntriangles;
+    pos_map = (uint32_t *)MU_MALLOC((size_t)s->npoints * sizeof(uint32_t));
+    face_n  = (mu_vec3 *)MU_MALLOC((size_t)ntri * sizeof(mu_vec3));
+    face_area = (float *)MU_MALLOC((size_t)ntri * sizeof(float));
+    head    = (uint32_t *)MU_MALLOC((size_t)s->npoints * sizeof(uint32_t));
+    next_corner = (uint32_t *)MU_MALLOC((size_t)s->npoints * sizeof(uint32_t));
+    if (!pos_map || !face_n || !face_area || !head || !next_corner ||
+        !mu_shape__weld_map(s, 1e-5f, MU_SHAPE_WELD_NONE, pos_map))
+    {
+        MU_FREE(pos_map); MU_FREE(face_n); MU_FREE(face_area);
+        MU_FREE(head); MU_FREE(next_corner);
+        return 0;
+    }
+
+    for (i = 0; i < s->npoints; ++i) head[i] = MU_SHAPE_NONE;
+    for (i = 0; i < ntri; ++i)
+    {
+        uint32_t i0 = s->triangles[i * 3 + 0];
+        uint32_t i1 = s->triangles[i * 3 + 1];
+        uint32_t i2 = s->triangles[i * 3 + 2];
+        mu_vec3 e1, e2, cr;
+        mu_vec3_sub(e1, s->verts[i1].p, s->verts[i0].p);
+        mu_vec3_sub(e2, s->verts[i2].p, s->verts[i0].p);
+        mu_vec3_cross(cr, e1, e2);
+        float len = mu_vec3_length(cr);
+        face_area[i] = len;
+        if (len > 1e-12f) mu_vec3_scale(face_n[i], cr, 1.0f / len);
+        else { face_n[i][0] = 0.0f; face_n[i][1] = 1.0f; face_n[i][2] = 0.0f; }
+
+        for (c = 0; c < 3; ++c)
+        {
+            uint32_t vi = s->triangles[i * 3 + c];
+            uint32_t rep = pos_map[vi];
+            next_corner[vi] = head[rep];
+            head[rep] = vi;
+        }
+    }
+
+    cos_thresh = cosf(crease_angle_rad);
+    rep_count = s->npoints;
+    for (i = 0; i < ntri; ++i)
+    {
+        for (c = 0; c < 3; ++c)
+        {
+            uint32_t vi = s->triangles[i * 3 + c];
+            uint32_t rep = pos_map[vi];
+            mu_vec3 acc = {0.0f, 0.0f, 0.0f};
+            for (j = head[rep]; j != MU_SHAPE_NONE; j = next_corner[j])
+            {
+                uint32_t tj = j / 3u;
+                float d = mu_vec3_dot(face_n[i], face_n[tj]);
+                if (d >= cos_thresh)
+                {
+                    mu_vec3 w;
+                    mu_vec3_scale(w, face_n[tj], face_area[tj]);
+                    mu_vec3_add(acc, acc, w);
+                }
+            }
+            float alen = mu_vec3_length(acc);
+            if (alen > 1e-12f) mu_vec3_scale(s->verts[vi].n, acc, 1.0f / alen);
+            else               mu_vec3_copy(s->verts[vi].n, face_n[i]);
+        }
+    }
+    (void)rep_count;
+    MU_FREE(pos_map); MU_FREE(face_n); MU_FREE(face_area);
+    MU_FREE(head); MU_FREE(next_corner);
+    return mu_shape_weld(s, 1e-5f, MU_SHAPE_WELD_NORMAL | MU_SHAPE_WELD_UV);
+}
+
+/* Shrinkage-free Taubin (lambda / mu) Laplacian smoothing over welded topology.
+ * Typical values: iterations = 4..10, lambda = 0.5f, mu_factor = -0.53f. */
+MU_INLINE int mu_shape_taubin_smooth(mu_shape *s, int iterations,
+                                     float lambda, float mu_factor)
+{
+    uint32_t *pos_map;
+    mu_vec3 *sum, *disp;
+    uint32_t *cnt;
+    uint32_t n, i;
+    int it, pass;
+
+    if (!s || s->npoints == 0 || s->ntriangles == 0 || iterations <= 0) return 1;
+    n = s->npoints;
+    pos_map = (uint32_t *)MU_MALLOC((size_t)n * sizeof(uint32_t));
+    sum     = (mu_vec3 *)MU_MALLOC((size_t)n * sizeof(mu_vec3));
+    disp    = (mu_vec3 *)MU_MALLOC((size_t)n * sizeof(mu_vec3));
+    cnt     = (uint32_t *)MU_MALLOC((size_t)n * sizeof(uint32_t));
+    if (!pos_map || !sum || !disp || !cnt ||
+        !mu_shape__weld_map(s, 1e-5f, MU_SHAPE_WELD_NONE, pos_map))
+    {
+        MU_FREE(pos_map); MU_FREE(sum); MU_FREE(disp); MU_FREE(cnt);
+        return 0;
+    }
+
+    for (it = 0; it < iterations; ++it)
+    {
+        for (pass = 0; pass < 2; ++pass)
+        {
+            float factor = (pass == 0) ? lambda : mu_factor;
+            memset(sum, 0, (size_t)n * sizeof(mu_vec3));
+            memset(cnt, 0, (size_t)n * sizeof(uint32_t));
+
+            for (i = 0; i < s->ntriangles; ++i)
+            {
+                uint32_t r[3];
+                int a, b;
+                r[0] = pos_map[s->triangles[i * 3 + 0]];
+                r[1] = pos_map[s->triangles[i * 3 + 1]];
+                r[2] = pos_map[s->triangles[i * 3 + 2]];
+                for (a = 0; a < 3; ++a)
+                {
+                    b = (a + 1) % 3;
+                    if (r[a] != r[b])
+                    {
+                        mu_vec3_add(sum[r[a]], sum[r[a]], s->verts[r[b]].p);
+                        cnt[r[a]]++;
+                        mu_vec3_add(sum[r[b]], sum[r[b]], s->verts[r[a]].p);
+                        cnt[r[b]]++;
+                    }
+                }
+            }
+            for (i = 0; i < n; ++i)
+            {
+                uint32_t rep = pos_map[i];
+                if (i == rep && cnt[rep] > 0)
+                {
+                    mu_vec3 avg;
+                    mu_vec3_scale(avg, sum[rep], 1.0f / (float)cnt[rep]);
+                    mu_vec3_sub(disp[rep], avg, s->verts[rep].p);
+                    mu_vec3_scale(disp[rep], disp[rep], factor);
+                }
+                else if (i == rep)
+                {
+                    disp[rep][0] = disp[rep][1] = disp[rep][2] = 0.0f;
+                }
+            }
+            for (i = 0; i < n; ++i)
+            {
+                uint32_t rep = pos_map[i];
+                mu_vec3_add(s->verts[i].p, s->verts[i].p, disp[rep]);
+            }
+        }
+    }
+
+    MU_FREE(pos_map); MU_FREE(sum); MU_FREE(disp); MU_FREE(cnt);
+    return mu_shape_compute_normals(s);
+}
+
+/* Half-space planar clipping: keeps geometry where dot(plane_n, p) <= plane_d.
+ * Crossing triangles are split cleanly with interpolated normals and UVs.
+ * If `cap` is non-zero, emits a triangle-fan cap on the cut plane. */
+MU_INLINE mu_shape mu_shape_clip_plane(const mu_shape *src, mu_vec3 plane_n,
+                                       float plane_d, int cap)
+{
+    mu_shape out = mu_shape_empty();
+    mu_vec3 n_unit, cap_center = {0.0f, 0.0f, 0.0f};
+    uint32_t i, cut_count = 0;
+    float *dists;
+    uint32_t *cut_edges_a = NULL, *cut_edges_b = NULL;
+    uint32_t cut_cap = 0;
+
+    if (!src || src->ntriangles == 0) return out;
+    mu_vec3_copy(n_unit, plane_n);
+    {
+        float len = mu_vec3_length(n_unit);
+        if (len < 1e-12f) return mu_shape_clone(src);
+        mu_vec3_scale(n_unit, n_unit, 1.0f / len);
+    }
+
+    dists = (float *)MU_MALLOC((size_t)src->npoints * sizeof(float));
+    if (!dists) return out;
+    for (i = 0; i < src->npoints; ++i)
+        dists[i] = mu_vec3_dot(n_unit, src->verts[i].p) - plane_d;
+
+    if (cap)
+    {
+        cut_cap = src->ntriangles + 8u;
+        cut_edges_a = (uint32_t *)MU_MALLOC((size_t)cut_cap * sizeof(uint32_t));
+        cut_edges_b = (uint32_t *)MU_MALLOC((size_t)cut_cap * sizeof(uint32_t));
+        if (!cut_edges_a || !cut_edges_b)
+        {
+            MU_FREE(dists); MU_FREE(cut_edges_a); MU_FREE(cut_edges_b);
+            return out;
+        }
+    }
+
+    for (i = 0; i < src->ntriangles; ++i)
+    {
+        uint32_t idx[3];
+        float d[3];
+        int inside[3], n_in = 0, k;
+        mu_shapes_vertex poly[4];
+        int poly_n = 0, is_cut[4] = {0, 0, 0, 0};
+
+        for (k = 0; k < 3; ++k)
+        {
+            idx[k] = src->triangles[i * 3 + k];
+            d[k]   = dists[idx[k]];
+            inside[k] = (d[k] <= 1e-6f);
+            if (inside[k]) n_in++;
+        }
+        if (n_in == 0) continue;
+
+        for (k = 0; k < 3; ++k)
+        {
+            int nk = (k + 1) % 3;
+            const mu_shapes_vertex *va = &src->verts[idx[k]];
+            const mu_shapes_vertex *vb = &src->verts[idx[nk]];
+            if (inside[k]) { is_cut[poly_n] = 0; poly[poly_n++] = *va; }
+            if (inside[k] != inside[nk])
+            {
+                float t = d[k] / (d[k] - d[nk]);
+                mu_shapes_vertex v;
+                mu_vec3_lerp(v.p, va->p, vb->p, t);
+                mu_vec3_lerp(v.n, va->n, vb->n, t);
+                float nl = mu_vec3_length(v.n);
+                if (nl > 1e-12f) mu_vec3_scale(v.n, v.n, 1.0f / nl);
+                v.uv[0] = va->uv[0] + (vb->uv[0] - va->uv[0]) * t;
+                v.uv[1] = va->uv[1] + (vb->uv[1] - va->uv[1]) * t;
+                is_cut[poly_n] = 1;
+                poly[poly_n++] = v;
+            }
+        }
+
+        if (poly_n >= 3)
+        {
+            uint32_t base = out.npoints;
+            for (k = 0; k < poly_n; ++k)
+                mu_shape__push_vn(&out, poly[k].p, poly[k].n, poly[k].uv);
+            mu_shape_add_triangle(&out, base, base + 1, base + 2);
+            if (poly_n == 4)
+                mu_shape_add_triangle(&out, base, base + 2, base + 3);
+
+            if (cap && n_in > 0 && n_in < 3)
+            {
+                uint32_t ea = MU_SHAPE_NONE, eb = MU_SHAPE_NONE;
+                for (k = 0; k < poly_n; ++k)
+                {
+                    if (is_cut[k])
+                    {
+                        if (ea == MU_SHAPE_NONE) ea = base + (uint32_t)k;
+                        else                     eb = base + (uint32_t)k;
+                    }
+                }
+                if (ea != MU_SHAPE_NONE && eb != MU_SHAPE_NONE && cut_count < cut_cap)
+                {
+                    cut_edges_a[cut_count] = ea;
+                    cut_edges_b[cut_count] = eb;
+                    mu_vec3_add(cap_center, cap_center, out.verts[ea].p);
+                    mu_vec3_add(cap_center, cap_center, out.verts[eb].p);
+                    cut_count++;
+                }
+            }
+        }
+    }
+
+    if (cap && cut_count >= 3)
+    {
+        mu_vec2 zero_uv = {0.5f, 0.5f};
+        mu_vec3_scale(cap_center, cap_center, 1.0f / (float)(cut_count * 2u));
+        uint32_t cidx = mu_shape__push_vn(&out, cap_center, n_unit, zero_uv);
+        for (i = 0; i < cut_count; ++i)
+        {
+            mu_vec3 e1, e2, cr;
+            uint32_t a = cut_edges_a[i];
+            uint32_t b = cut_edges_b[i];
+            uint32_t va = mu_shape__push_vn(&out, out.verts[a].p, n_unit, zero_uv);
+            uint32_t vb = mu_shape__push_vn(&out, out.verts[b].p, n_unit, zero_uv);
+            mu_vec3_sub(e1, out.verts[va].p, cap_center);
+            mu_vec3_sub(e2, out.verts[vb].p, cap_center);
+            mu_vec3_cross(cr, e1, e2);
+            if (mu_vec3_dot(cr, n_unit) >= 0.0f)
+                mu_shape_add_triangle(&out, cidx, va, vb);
+            else
+                mu_shape_add_triangle(&out, cidx, vb, va);
+        }
+    }
+
+    MU_FREE(dists);
+    MU_FREE(cut_edges_a);
+    MU_FREE(cut_edges_b);
+    return mu_shape__finish(out);
+}
+
+/* Voronoi / half-space carved stylized rock with crisp flat-faceted normals. */
+MU_INLINE mu_shape mu_shape_facet_rock(int level, float radius, uint32_t seed,
+                                       int num_planes)
+{
+    mu_pcg32 rng;
+    mu_shape s = mu_shape_icosphere(level < 1 ? 1 : level, radius);
+    int i;
+    mu_pcg32_init(&rng, (uint64_t)seed + 1u, 0x9e3779b97f4a7c15ULL);
+    if (s.npoints == 0) return s;
+
+    for (i = 0; i < num_planes; ++i)
+    {
+        float u = mu_shape__randf(&rng) * 2.0f - 1.0f;
+        float phi = mu_shape__randf(&rng) * MU_SHAPE_TAU;
+        float r_xy = sqrtf(MU_MAX(0.0f, 1.0f - u * u));
+        mu_vec3 pn = { r_xy * cosf(phi), u, r_xy * sinf(phi) };
+        float pd = radius * (0.62f + 0.28f * mu_shape__randf(&rng));
+        mu_shape clipped = mu_shape_clip_plane(&s, pn, pd, 1);
+        mu_shape_free(&s);
+        s = clipped;
+        if (s.ntriangles == 0) break;
+    }
+    mu_shape_uv_box(&s, 0.5f / MU_MAX(radius, 0.01f));
+    mu_shape_normals_crease(&s, 0.35f);
+    return s;
+}
+
+/* Non-uniformly scaled rounded box: exact Minkowski sum of core box + sphere. */
+MU_INLINE mu_shape mu_shape_rounded_box_extents(float sx, float sy, float sz,
+                                                float radius, int subdiv)
+{
+    mu_shape s = mu_shape_cube(subdiv < 2 ? 2 : subdiv, 2.0f);
+    uint32_t i;
+    float r = MU_MAX(0.001f, MU_MIN(radius, MU_MIN(sx, MU_MIN(sy, sz)) * 0.49f));
+    float hx = sx * 0.5f - r;
+    float hy = sy * 0.5f - r;
+    float hz = sz * 0.5f - r;
+    if (s.npoints == 0) return s;
+
+    for (i = 0; i < s.npoints; ++i)
+    {
+        float px = s.verts[i].p[0] * (sx * 0.5f);
+        float py = s.verts[i].p[1] * (sy * 0.5f);
+        float pz = s.verts[i].p[2] * (sz * 0.5f);
+        float cx = MU_CLAMP(px, -hx, hx);
+        float cy = MU_CLAMP(py, -hy, hy);
+        float cz = MU_CLAMP(pz, -hz, hz);
+        mu_vec3 d = { px - cx, py - cy, pz - cz };
+        float len = mu_vec3_length(d);
+        if (len > 1e-6f)
+        {
+            mu_vec3_scale(d, d, 1.0f / len);
+            s.verts[i].p[0] = cx + d[0] * r;
+            s.verts[i].p[1] = cy + d[1] * r;
+            s.verts[i].p[2] = cz + d[2] * r;
+            mu_vec3_copy(s.verts[i].n, d);
+        }
+        else
+        {
+            s.verts[i].p[0] = px;
+            s.verts[i].p[1] = py;
+            s.verts[i].p[2] = pz;
+        }
+    }
+    return s;
+}
+
+/* Chamfered / filleted cylinder along +Y with smooth bevelled top and bottom rims. */
+MU_INLINE mu_shape mu_shape_rounded_cylinder(float radius, float height,
+                                             float bevel, int slices, int bevel_segs)
+{
+    int b = bevel_segs < 1 ? 1 : bevel_segs;
+    int n = 2 + (b + 1) * 2;
+    mu_vec2 *prof = (mu_vec2 *)MU_MALLOC((size_t)n * sizeof(mu_vec2));
+    mu_shape out;
+    int k = 0, i;
+    float bv = MU_MIN(bevel, MU_MIN(radius * 0.45f, height * 0.45f));
+
+    if (!prof) return mu_shape_empty();
+    prof[k][0] = 0.0f; prof[k][1] = 0.0f; k++;
+    for (i = 0; i <= b; ++i)
+    {
+        float a = -MU_SHAPE_PI * 0.5f + (MU_SHAPE_PI * 0.5f) * ((float)i / (float)b);
+        prof[k][0] = (radius - bv) + bv * cosf(a);
+        prof[k][1] = bv + bv * sinf(a);
+        k++;
+    }
+    for (i = 0; i <= b; ++i)
+    {
+        float a = (MU_SHAPE_PI * 0.5f) * ((float)i / (float)b);
+        prof[k][0] = (radius - bv) + bv * cosf(a);
+        prof[k][1] = (height - bv) + bv * sinf(a);
+        k++;
+    }
+    prof[k][0] = 0.0f; prof[k][1] = height; k++;
+
+    out = mu_shape_lathe(prof, k, slices, 0);
+    MU_FREE(prof);
+    mu_shape_compute_normals(&out);
+    return out;
+}
+
+/* Semicircular architectural arch resting on y = 0, facing +Z. */
+MU_INLINE mu_shape mu_shape_arch(float width, float height, float depth,
+                                 float thickness, int segs)
+{
+    mu_shape out = mu_shape_empty();
+    int n = segs < 4 ? 4 : segs;
+    float rx_out = width * 0.5f;
+    float rx_in  = MU_MAX(0.05f, rx_out - thickness);
+    float straight_h = MU_MAX(0.05f, height - rx_out);
+    float hz = depth * 0.5f;
+    int i;
+
+    for (i = 0; i < n; ++i)
+    {
+        float t0 = (float)i / (float)n;
+        float t1 = (float)(i + 1) / (float)n;
+        float a0 = MU_SHAPE_PI * (1.0f - t0);
+        float a1 = MU_SHAPE_PI * (1.0f - t1);
+
+        mu_vec3 o0 = { rx_out * cosf(a0), straight_h + rx_out * sinf(a0), 0.0f };
+        mu_vec3 o1 = { rx_out * cosf(a1), straight_h + rx_out * sinf(a1), 0.0f };
+        mu_vec3 i0 = { rx_in  * cosf(a0), straight_h + rx_in  * sinf(a0), 0.0f };
+        mu_vec3 i1 = { rx_in  * cosf(a1), straight_h + rx_in  * sinf(a1), 0.0f };
+
+        mu_vec3 n_f = { 0, 0, 1 }, n_b = { 0, 0, -1 };
+        mu_vec3 n_o0 = { cosf(a0), sinf(a0), 0 }, n_o1 = { cosf(a1), sinf(a1), 0 };
+        mu_vec3 n_i0 = { -cosf(a0), -sinf(a0), 0 }, n_i1 = { -cosf(a1), -sinf(a1), 0 };
+        mu_vec2 uv00 = { t0, 0 }, uv10 = { t1, 0 }, uv11 = { t1, 1 }, uv01 = { t0, 1 };
+
+        /* Front face */
+        mu_vec3 pf0 = { i0[0], i0[1],  hz }, pf1 = { o0[0], o0[1],  hz };
+        mu_vec3 pf2 = { o1[0], o1[1],  hz }, pf3 = { i1[0], i1[1],  hz };
+        uint32_t vf = mu_shape__push_vn(&out, pf0, n_f, uv00);
+        mu_shape__push_vn(&out, pf1, n_f, uv01);
+        mu_shape__push_vn(&out, pf2, n_f, uv11);
+        mu_shape__push_vn(&out, pf3, n_f, uv10);
+        mu_shape_add_quad(&out, vf, vf + 1, vf + 2, vf + 3);
+
+        /* Back face */
+        mu_vec3 pb0 = { i1[0], i1[1], -hz }, pb1 = { o1[0], o1[1], -hz };
+        mu_vec3 pb2 = { o0[0], o0[1], -hz }, pb3 = { i0[0], i0[1], -hz };
+        uint32_t vb = mu_shape__push_vn(&out, pb0, n_b, uv10);
+        mu_shape__push_vn(&out, pb1, n_b, uv11);
+        mu_shape__push_vn(&out, pb2, n_b, uv01);
+        mu_shape__push_vn(&out, pb3, n_b, uv00);
+        mu_shape_add_quad(&out, vb, vb + 1, vb + 2, vb + 3);
+
+        /* Outer extrados */
+        uint32_t vo = mu_shape__push_vn(&out, pf1, n_o0, uv00);
+        mu_shape__push_vn(&out, pb2, n_o0, uv01);
+        mu_shape__push_vn(&out, pb1, n_o1, uv11);
+        mu_shape__push_vn(&out, pf2, n_o1, uv10);
+        mu_shape_add_quad(&out, vo, vo + 1, vo + 2, vo + 3);
+
+        /* Inner intrados */
+        uint32_t vi = mu_shape__push_vn(&out, pb3, n_i0, uv00);
+        mu_shape__push_vn(&out, pf0, n_i0, uv01);
+        mu_shape__push_vn(&out, pf3, n_i1, uv11);
+        mu_shape__push_vn(&out, pb0, n_i1, uv10);
+        mu_shape_add_quad(&out, vi, vi + 1, vi + 2, vi + 3);
+    }
+
+    /* Two vertical legs */
+    for (i = 0; i < 2; ++i)
+    {
+        float sign = (i == 0) ? -1.0f : 1.0f;
+        float cx = sign * 0.5f * (rx_out + rx_in);
+        mu_shape leg = mu_shape_cube(1, 1.0f);
+        mu_vec3 sc = { thickness, straight_h, depth };
+        mu_vec3 tr = { cx, straight_h * 0.5f, 0.0f };
+        mu_shape_scale(&leg, sc);
+        mu_shape_translate(&leg, tr);
+        mu_shape_merge(&out, &leg);
+        mu_shape_free(&leg);
+    }
+    return mu_shape__finish(out);
+}
+
+/* Stylized multi-lobe foliage canopy (clustered spheres in a dome). */
+MU_INLINE mu_shape mu_shape_canopy(int puffs, float radius, uint32_t seed)
+{
+    mu_pcg32 rng;
+    mu_shape out = mu_shape_sphere(16, 10, radius * 0.72f);
+    int i, count = puffs < 1 ? 5 : puffs;
+    mu_pcg32_init(&rng, (uint64_t)seed + 17u, 0x517cc1b727220a95ULL);
+
+    for (i = 0; i < count; ++i)
+    {
+        float a = (float)i * 2.39996323f + mu_shape__randf(&rng) * 0.4f;
+        float r = radius * (0.35f + 0.35f * sqrtf(((float)i + 0.5f) / (float)count));
+        float pr = radius * (0.42f + 0.22f * mu_shape__randf(&rng));
+        mu_shape puff = mu_shape_sphere(14, 9, pr);
+        mu_vec3 tr = { r * cosf(a), radius * (0.05f + 0.35f * mu_shape__randf(&rng)), r * sinf(a) };
+        mu_shape_translate(&puff, tr);
+        mu_shape_merge(&out, &puff);
+        mu_shape_free(&puff);
+    }
+    return mu_shape__finish(out);
+}
+
+/* Stylized mushroom (stem + smooth dome cap), grounded at y = 0. */
+MU_INLINE mu_shape mu_shape_mushroom(float cap_r, float stem_r,
+                                     float height, int slices)
+{
+    mu_vec2 prof[10];
+    float stem_h = height * 0.62f;
+    float cap_h  = height - stem_h;
+    int i;
+    prof[0][0] = 0.0f;           prof[0][1] = 0.0f;
+    prof[1][0] = stem_r;         prof[1][1] = 0.0f;
+    prof[2][0] = stem_r * 0.85f; prof[2][1] = stem_h * 0.55f;
+    prof[3][0] = stem_r * 0.72f; prof[3][1] = stem_h;
+    prof[4][0] = cap_r;          prof[4][1] = stem_h * 0.96f;
+    for (i = 0; i < 5; ++i)
+    {
+        float a = (MU_SHAPE_PI * 0.5f) * ((float)(i + 1) / 5.0f);
+        prof[5 + i][0] = cap_r * cosf(a);
+        prof[5 + i][1] = stem_h + cap_h * sinf(a);
+    }
+    mu_shape out = mu_shape_lathe(prof, 10, slices < 6 ? 12 : slices, 0);
+    mu_shape_compute_normals(&out);
+    return out;
+}
+
+/* Faceted stylized crystal along +Y, grounded at y = 0. */
+MU_INLINE mu_shape mu_shape_crystal(float radius, float height,
+                                    int sides, uint32_t seed)
+{
+    mu_pcg32 rng;
+    int s = sides < 4 ? 6 : sides;
+    mu_shape out = mu_shape_empty();
+    mu_vec3 top = { 0.0f, height, 0.0f }, bot = { 0.0f, 0.0f, 0.0f };
+    mu_vec3 n_up = { 0, 1, 0 }, n_dn = { 0, -1, 0 };
+    mu_vec2 uv_c = { 0.5f, 1.0f }, uv_b = { 0.5f, 0.0f };
+    float shoulder_y = height * 0.72f;
+    int i;
+
+    mu_pcg32_init(&rng, (uint64_t)seed + 3u, 0x9e3779b97f4a7c15ULL);
+    for (i = 0; i < s; ++i)
+    {
+        float a0 = MU_SHAPE_TAU * ((float)i / (float)s);
+        float a1 = MU_SHAPE_TAU * ((float)(i + 1) / (float)s);
+        float r0 = radius * (0.85f + 0.3f * mu_shape__randf(&rng));
+        float r1 = radius * (0.85f + 0.3f * mu_shape__randf(&rng));
+        mu_vec3 b0 = { r0 * 0.85f * cosf(a0), 0.0f, r0 * 0.85f * sinf(a0) };
+        mu_vec3 b1 = { r1 * 0.85f * cosf(a1), 0.0f, r1 * 0.85f * sinf(a1) };
+        mu_vec3 m0 = { r0 * cosf(a0), shoulder_y, r0 * sinf(a0) };
+        mu_vec3 m1 = { r1 * cosf(a1), shoulder_y, r1 * sinf(a1) };
+        mu_vec2 uv0 = { (float)i / (float)s, 0.0f }, uv1 = { (float)(i + 1) / (float)s, 0.7f };
+
+        uint32_t vb = mu_shape__push_vn(&out, b1, n_up, uv0);
+        mu_shape__push_vn(&out, b0, n_up, uv0);
+        mu_shape__push_vn(&out, m0, n_up, uv1);
+        mu_shape__push_vn(&out, m1, n_up, uv1);
+        mu_shape_add_quad(&out, vb, vb + 1, vb + 2, vb + 3);
+
+        uint32_t vt = mu_shape__push_vn(&out, m1, n_up, uv1);
+        mu_shape__push_vn(&out, m0, n_up, uv1);
+        mu_shape__push_vn(&out, top, n_up, uv_c);
+        mu_shape_add_triangle(&out, vt, vt + 1, vt + 2);
+
+        uint32_t vc = mu_shape__push_vn(&out, bot, n_dn, uv_b);
+        mu_shape__push_vn(&out, b0, n_dn, uv0);
+        mu_shape__push_vn(&out, b1, n_dn, uv0);
+        mu_shape_add_triangle(&out, vc, vc + 1, vc + 2);
+    }
+    mu_shape_compute_normals_flat(&out);
+    return mu_shape__finish(out);
+}
+
+/* Soft stylized teardrop / slime body resting on y = 0. */
+MU_INLINE mu_shape mu_shape_teardrop(float radius, float height,
+                                     int slices, int stacks)
+{
+    int st = stacks < 6 ? 12 : stacks;
+    mu_vec2 *prof = (mu_vec2 *)MU_MALLOC((size_t)(st + 1) * sizeof(mu_vec2));
+    mu_shape out;
+    int i;
+    if (!prof) return mu_shape_empty();
+    for (i = 0; i <= st; ++i)
+    {
+        float t = (float)i / (float)st;
+        float a = MU_SHAPE_PI * t;
+        /* Slightly flattened base + plump lower belly + soft rounded apex */
+        float y = 0.5f * (1.0f - cosf(a)) * height;
+        float r = radius * sinf(a) * (1.15f - 0.35f * t);
+        prof[i][0] = MU_MAX(0.0f, r);
+        prof[i][1] = y;
+    }
+    prof[0][0] = 0.0f;
+    prof[st][0] = 0.0f;
+    out = mu_shape_lathe(prof, st + 1, slices < 8 ? 20 : slices, 0);
+    MU_FREE(prof);
+    mu_shape_compute_normals(&out);
+    return out;
+}
+
 
 MU_END_EXTERN_C
 

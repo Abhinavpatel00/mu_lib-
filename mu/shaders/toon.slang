@@ -206,6 +206,52 @@ float mu_edge_depth_scale(float depth, float base, float scale)
     return base + scale * depth;
 }
 
+/* Roberts-cross depth curvature over 1/z (linear across flat slants, so a
+ * floor or roof seen at a grazing angle never triggers false silhouettes).
+ * Inputs are the 4 diagonal neighbours around the centre pixel. */
+float mu_edge_roberts_depth(float d00, float d11, float d01, float d10,
+                            float center_d, float threshold)
+{
+    float inv00 = mu_rcp(max(d00, 1e-4));
+    float inv11 = mu_rcp(max(d11, 1e-4));
+    float inv01 = mu_rcp(max(d01, 1e-4));
+    float inv10 = mu_rcp(max(d10, 1e-4));
+    float g0    = abs(inv00 - inv11);
+    float g1    = abs(inv01 - inv10);
+    float bend  = max(g0, g1) * center_d;
+    return smoothstep(threshold, threshold * 2.2, bend);
+}
+
+/* Roberts-cross normal crease detector. Uses mu_safe_normalize so MSAA-resolved
+ * normals averaged with sky (0,0,0) do not produce NaN or false spikes; `solid`
+ * masks out sky samples where dot(n,n) < 0.25. */
+float mu_edge_roberts_normal(float3 n00, float3 n11, float3 n01, float3 n10,
+                             float threshold)
+{
+    float  solid = step(0.25, min(min(dot(n00, n00), dot(n11, n11)),
+                                  min(dot(n01, n01), dot(n10, n10))));
+    float3 u00   = mu_safe_normalize(n00);
+    float3 u11   = mu_safe_normalize(n11);
+    float3 u01   = mu_safe_normalize(n01);
+    float3 u10   = mu_safe_normalize(n10);
+    float  turn  = max(1.0 - dot(u00, u11), 1.0 - dot(u01, u10));
+    return smoothstep(threshold, threshold * 2.2, turn) * solid;
+}
+
+/* Roberts-cross object-ID boundary detector over float3 RGB IDs. */
+float mu_edge_roberts_id(float3 id00, float3 id11, float3 id01, float3 id10,
+                         float threshold)
+{
+    float diff = max(length(id00 - id11), length(id01 - id10));
+    return smoothstep(threshold, threshold * 2.5, diff);
+}
+
+/* Crisp anti-aliased cel band threshold (caller supplies fwidth-based width). */
+float mu_cel_band_aa(float value, float threshold, float width)
+{
+    return smoothstep(threshold - width, threshold + width, value);
+}
+
 /* --------------------------------------------------------- one-call shade */
 struct MuToonParams
 {
