@@ -209,6 +209,7 @@ void cs(uint3 tid : SV_DispatchThreadID,
     MU_A1(mu_half_lambert(0.3)); MU_A1(mu_wrap_lambert(0.3, 0.3));
     MU_A1(mu_wrap_half_lambert(0.3, 0.3));
     MU_A1(mu_cel_band(x, 4.0, 0.2)); MU_A1(mu_cel_diffuse(0.4, 3.0, 0.2, 0.05));
+    MU_A1(mu_band_soft(x, 0.5, 0.1));
     MU_A3(mu_ramp3(x, float3(0.1), float3(0.4), float3(0.9)));
     MU_A3(mu_ramp4(x, float3(0.1), float3(0.3), float3(0.6), float3(1.0)));
     MU_A1(mu_rim2(N, V)); MU_A1(mu_rim4(N, V)); MU_A1(mu_rim8(N, V));

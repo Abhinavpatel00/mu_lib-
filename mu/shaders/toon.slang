@@ -48,6 +48,17 @@ float mu_cel_diffuse(float NoL, float steps, float softness, float shadow_bias)
     return mu_cel_band(mu_saturate(NoL + shadow_bias), steps, softness);
 }
 
+/* One soft threshold: 0 below `threshold - width`, 1 above
+ * `threshold + width`, smooth between. Unlike mu_cel_band (which quantizes
+ * to N steps) this is a single wide gradient, the soft-storybook terminator.
+ * The caller picks `width` — typically clamp(fwidth(value), min, max) in a
+ * fragment shader, which keeps this library derivative-free and usable in
+ * compute post-passes too. */
+float mu_band_soft(float value, float threshold, float width)
+{
+    return smoothstep(threshold - width, threshold + width, value);
+}
+
 /* --------------------------------------------------------------- ramps */
 /* 3-stop gradient ramp, two lerps with a step mask (no branch). */
 float3 mu_ramp3(float t, float3 shadow, float3 mid, float3 light)
