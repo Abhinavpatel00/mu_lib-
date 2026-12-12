@@ -15,11 +15,12 @@ description: >
 
 This skill turns a request like "make this fast", "write a particle system",
 "add an ECS", or "refactor this object-oriented C" into data-oriented C that is
-measurably faster., and the repository
-`AGENT.md` style contract.
+measurably faster. `AGENTS.md` is the contract; this skill is the procedure.
 
-**Before writing code, read `AGENT.md` and `dodnotes.txt` at the project root.**
-They are the authority; this skill is the operating procedure.
+**Before writing code, read `AGENTS.md` §1 (the sixteen rules).** Then load
+only the section the task needs — the router below is the map.
+`dodnotes.txt` is background theory; open the part a task needs, not the whole
+file.
 
 ---
 
@@ -72,11 +73,13 @@ Answer, in writing if the task is non-trivial:
 4. **What lifetime does each datum have?** per frame / per level / permanent.
 5. **What can be derived, grouped, or regenerated** instead of stored?
 6. **What does not need to exist individually** at the current level of detail?
+7. **What work is redundant** — recomputed, re-derived, or done in a second
+   pass that could fuse into the first? Remove it before optimizing anything.
 
 ### Step 2 — Choose the layout & data structure from the access pattern
 
 - Fields touched together every frame (`<= 32B`) → **Hot/Cold split AoS** (`7.07×` over bloated AoS).
-- 1–6 numeric columns streamed linearly → **Aligned Pure SoA** (`mu_soa.h`, `11.50×` with AVX2).
+- 1–6 numeric columns streamed linearly → **Aligned Pure SoA** (`mu_columnar.h`; `11.50×` with AVX2 in `bench_memory_cache.c`).
 - 6–20 fields accessed by random packet/tile/ray bucket → **Intel ISPC Tiled `AoSoA8` / `AoSoA16`** (`3.96×`).
 - 2D/3D spatial neighborhood / bilinear texture sampling → **Morton Z-order + Fabian Giesen dilated `+1` stepping** (`(mx - 0x55555555u) & 0x55555555u`, `1.37×`).
 - Static/semi-static graphs & meshes → **Contiguous CSR (`mu_csr.h`)**, NEVER heap node lists (`32.72×`).
@@ -96,6 +99,7 @@ Answer, in writing if the task is non-trivial:
 
 - Delete dead/hurt/visible/idle entities from the hot table (swap-remove); `if (!dead)` disappears (`55.32×` over vtables when combined with SoA+AVX2!).
 - Replace `enum + switch` dispatch with **separate homogeneous tables + specialized transforms**.
+- **Fuse parallel `switch` cases into a coefficient table** when the cases differ only by a constant. Casey Muratori's shape example: vtable ~35, switch ~24, coefficient table ~3.5 cycles per shape. Duplicate the missing field (square copies width into height) so one expression covers every case (`AGENTS.md` §4.9).
 - Sort/bucket by the branch's deciding axis (`9.49×`) or use branchless masks (`13.96×`) / AVX2 predicates (`32.74×`).
 - **Break FMA/ALU latency chains (Agner Fog rule):** `vfmadd231ps` has 4-cycle latency × 2/cycle throughput = **use 4–8 independent accumulators** (`20.20×` dot-product speedup) and **Estrin's binary tree** over Horner's rule (`1.74×`).
 - **Eliminate integer `%` / `/`:** Power-of-2 `& (cap - 1)`; arbitrary hash bucket `Lemire fastrange32` (`(uint64_t)h * cap >> 32`, `11.48×`); exact runtime modulo `Lemire fastmod` / Mesa `fast_urem` (`2.98×`); batch float reciprocals via Montgomery's trick (`1 / (a*b)`).
@@ -127,7 +131,8 @@ Answer, in writing if the task is non-trivial:
 - **Roofline & ECM first:** Check operational intensity $I = \text{FLOPs}/\text{Bytes}$ against stream-matched memory roofs (`1R` vs `1R+1W` vs `2R+1W`, CARM per cache level, ECM overlap).
 - **Top-Down TMA (`perf stat -M TopdownL1,TopdownL2` / AMD `PipelineL1`):** Flag Intel P-core slots against `Frontend_Bound > 15%`, `Bad_Speculation > 15%`, `Backend_Bound > 20%`, `Retiring > 70%` (ensure `100%` non-multiplexed counter share and never divide `cpu_core` by `cpu_atom`!). Sample hot lines skid-free with `cycles:pp` (PEBS), `ibs_op` (IBS), or `arm-spe`.
 - **Inspect the hot 5% assembly & run the 7-Pattern `perf annotate` Scan:** Ensure DWARF symbols exist (`objdump --dwarf=info bin | grep -c DW_TAG`; rebuild adding **only `-g`** and discard stale `perf.data`!). Check `perf annotate --stdio -l <fn>` for: **(1)** scalar-only FP (`vaddsd`/`vmulsd` `>50%`, ignoring zeroing `vxorpd`/`vmovapd`), **(2)** narrow `xmm`/`ymm` on wider CPU, **(3)** serial accumulator (`src == dst` reg `>40%` + IPC `< 0.5`), **(4)** in-loop horizontal `shufps`/`vhaddps` right after `vmulps`, **(5)** missing-`restrict` overlap check preamble (`5.29×` in-place `a == c` trap!), **(6)** `>30%` load wall + high LLC MPKI, and **(7)** outdated system `.so` symbols (`gcm_init_avx` / pre-3.3 `libcrypto.so.3` → check `readlink -f` or `openssl version`, upgrade to OpenSSL 3.3+).
-- **Seven-Field Evidence Rule:** State (1) CPU & µarch (+ P/E core), (2) core count & affinity, (3) measured core GHz (`cycles/task-clock` or 1-cycle `add` chain, NOT `rdtsc`!), turbo/DVFS & SMT, (4) compiler & flags, (5) workload & byte working set (non-zero init!), (6) baseline, and (7) method (`CLOCK_MONOTONIC_RAW`, `SINK(res)` + `OPAQUE(ptr)`, `>= 21` paired round-robin reps, **min** for latency, **median** for throughput, **geomean** for ratios, + `CV`). Revert if no gain.
+- **Seven-Field Evidence Rule:** State (1) CPU & µarch (+ P/E core), (2) core count & affinity, (3) measured core GHz (`cycles/task-clock` or 1-cycle `add` chain, NOT `rdtsc`!), turbo/DVFS & SMT, (4) compiler & flags, (5) workload & byte working set (non-zero init!), (6) baseline, and (7) method (`CLOCK_MONOTONIC_RAW`, `MU_BENCH_DO_NOT_OPTIMIZE(res)` + `MU_BENCH_BARRIER()`, `>= 21` paired round-robin reps, **min** for latency, **median** for throughput, **geomean** for ratios, + `CV`). Revert if no gain.
+- **Cold ≠ warm, and the work may be gone:** report first-touch and repeated runs separately; record minor/major faults and RSS when fresh memory is touched. A store to a static nothing reads is dead, `volatile` is not an optimization barrier, and `-flto` can defeat a local asm barrier — inspect the loop with `objdump -d` under the shipping flags (`AGENTS.md` §2.6).
 
 ---
 
@@ -182,7 +187,7 @@ if (night > NIGHT_MIN_VISIBLE) glow(head, LAMP_HALO_SIZE, LAMP_HALO_ALPHA, LAMP_
 
 ## 3. Use `mylib` (`mu`) — never reinvent it
 
-- **One-Column / SoA SIMD & High-Perf Modules**: `mu_array.h`, `mu_soa.h`, `mu_small_vec.h`, `mu_swiss_map.h` (`mu_swiss_map`, `mu_dense_map`), `mu_eytzinger.h` (`mu_eytzinger_u32`, `mu_stree16_i32`), `mu_xor_filter.h` (`mu_xor8_filter`, `mu_bfuse8_filter`), `mu_four_heap.h`, `mu_timer_wheel.h`, `mu_fast_codec.h`, `mu_hash_table.h`, `mu_perfect_hash.h`, `mu_chunked_bitset.h`, `mu_sparse_bitset.h`, `mu_hier_bitset.h`, `mu_bloom.h` (`mu_bloom_simd256`), `mu_csr.h`, `mu_spatial_hash.h`, `mu_sort.h`, `mu_indexed_heap.h`, `mu_vm.h`, `mu_vm_arena.h`, `mu_frame_allocator.h`, `mu_offset_allocator.h`, `mu_intern.h`.
+- **One-Column / SoA SIMD & High-Perf Modules**: `mu_array.h`, `mu_columnar.h`, `mu_small_vec.h`, `mu_swiss_map.h` (`mu_swiss_map`, `mu_dense_map`), `mu_eytzinger.h` (`mu_eytzinger_u32`, `mu_stree16_i32`), `mu_xor_filter.h` (`mu_xor8_filter`, `mu_bfuse8_filter`), `mu_four_heap.h`, `mu_timer_wheel.h`, `mu_fast_codec.h`, `mu_hash_table.h`, `mu_perfect_hash.h`, `mu_chunked_bitset.h`, `mu_sparse_bitset.h`, `mu_hier_bitset.h`, `mu_bloom.h` (`mu_bloom_simd256`), `mu_csr.h`, `mu_spatial_hash.h`, `mu_sort.h`, `mu_indexed_heap.h`, `mu_vm.h`, `mu_vm_arena.h`, `mu_frame_allocator.h`, `mu_offset_allocator.h`, `mu_intern.h`.
 
 | Need | Use |
 |------|-----|
@@ -273,7 +278,11 @@ If you see any of these, stop and restructure before adding features:
 [ ] One allocator strategy per region; no hot malloc; stack bounded.
 [ ] Concurrency: one writer, local reduce, no false sharing.
 [ ] mylib used for every container/allocator; missing primitive added to mylib.
+[ ] Redundant work removed before anything was optimized (passes, recomputation).
+[ ] Hot loops duplicated across layouts are intentional, not DRY-abstracted.
+[ ] Cold and warm runs reported separately; faults/RSS when memory is fresh.
 [ ] Before/after measurement recorded; revert if no gain.
+[ ] Benchmark loop inspected in asm under shipping flags (work not eliminated).
 [ ] Compiles warning-clean with -Wall -Wextra -Werror.
 [ ] No unnamed tuning values: read the block without guessing what 0.95f means.
 ```
@@ -289,6 +298,9 @@ If you see any of these, stop and restructure before adding features:
 - `triggers.md` — symptom -> rule -> file index, from-source and from-profile tables, the no-PMU attempt list, and measured dead ends.
 - Skill `text-buffer-dod` — chunked text buffers: chunk sizing, line-start boundary invariant, differential-test flavours.
 - `references/dod-quickref.md` — condensed doctrine, formulas, and defaults.
+- `references/casey-muratori-crosswalk.md` — his "Clean Code, Horrible
+  Performance", "Waste", "Repetition Testing", "Page Faults", "Turns" and
+  "Pit of Success" mapped onto the sections and `mu_*` pieces here.
 - `references/mu-map.md` — fuller `mylib` API map with call shapes.
 - Project root `AGENTS.md` — the full style contract and code examples.
 - Project root `dodnotes.txt` — the human-readable DOD notes.

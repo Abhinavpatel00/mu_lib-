@@ -1690,7 +1690,7 @@ PART 15 — C RECIPES MAPPED TO mylib
 
 15.1 Choosing a container by access pattern
 
-    dense hot iteration      -> array / frame arena / mu_soa.h
+    dense hot iteration      -> array / frame arena / mu_columnar.h
     small scratch array      -> mu_small_vec.h (stack-inline N, zero malloc)
     non-owning view          -> mu_span.h
     stable handles + holes   -> mu_bulk_storage.h (+ generations)
@@ -2085,7 +2085,7 @@ PART 18 — FULL DESKTOP SIMD: SWAR, BMI2, PCLMULQDQ, AVX2 & AVX-512
 18.1 Layout dictates SIMD: Pure SoA vs Tiled AoSoA8 vs In-Register Transpose
 
     Pure SoA (1–6 columns, linear scan):
-        float x[N], y[N], z[N];          -> 11.50x over OOP AoS! (mu: mu_soa.h)
+        float x[N], y[N], z[N];          -> 11.50x over OOP AoS! (mu: mu_columnar.h)
 
     Intel ISPC / Embree / MoonRay Tiled AoSoA8 (6–20 fields, random packets):
         struct { float x[8], y[8], z[8], nx[8], ny[8], nz[8], u[8], v[8]; };

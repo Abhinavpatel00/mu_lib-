@@ -114,6 +114,54 @@ static inline float mu_degrees(float rad) { return rad * 57.29577951308232f; }
 static inline float mu_lerp(float a, float b, float t) { return a + (b - a) * t; }
 static inline float mu_clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+/* ==== Angles as turns ====================================================
+ * 1.0 turn == one full rotation == 2*pi radians. Turns make periodicity
+ * explicit: wrapping is `x - floorf(x)`, there is no pi in caller code, and
+ * quadrant symmetry is readable. Convert to radians only at the libm call.
+ *
+ * These assume finite inputs. `mu_turn_wrap` is exact for |t| < 2^23 when
+ * compiled for float; beyond that the subtraction loses the low bits, the
+ * same way any float angle does.
+ */
+#ifndef MU_MATH_TURN_TAU
+#  define MU_MATH_TURN_TAU      6.28318530717958647692f
+#endif
+#ifndef MU_MATH_TURN_INV_TAU
+#  define MU_MATH_TURN_INV_TAU  0.15915494309189533577f
+#endif
+
+static inline float mu_turns_to_radians(float turns) { return turns * MU_MATH_TURN_TAU; }
+static inline float mu_radians_to_turns(float radians) { return radians * MU_MATH_TURN_INV_TAU; }
+
+/* Wrap into [0, 1). */
+static inline float mu_turn_wrap(float turns) { return turns - floorf(turns); }
+
+/* Wrap into [-0.5, 0.5); ties (x.5) go to -0.5. */
+static inline float mu_turn_wrap_signed(float turns) { return turns - floorf(turns + 0.5f); }
+
+/* Shortest signed rotation from `from` to `to`, in [-0.5, 0.5). */
+static inline float mu_turn_delta(float from, float to)
+{
+    const float d = to - from;
+
+    return d - floorf(d + 0.5f);
+}
+
+/* Interpolate the short way round; the result is wrapped to [0, 1). */
+static inline float mu_turn_lerp(float a, float b, float t)
+{
+    return mu_turn_wrap(a + mu_turn_delta(a, b) * t);
+}
+
+static inline float mu_sin_turns(float turns) { return sinf(turns * MU_MATH_TURN_TAU); }
+static inline float mu_cos_turns(float turns) { return cosf(turns * MU_MATH_TURN_TAU); }
+
+/* atan2 in turns, in [-0.5, 0.5]. */
+static inline float mu_atan2_turns(float y, float x)
+{
+    return atan2f(y, x) * MU_MATH_TURN_INV_TAU;
+}
+
 static inline float mu_rsqrt_f32(float x)
 {
 #if defined(MU_RAW_SSE)

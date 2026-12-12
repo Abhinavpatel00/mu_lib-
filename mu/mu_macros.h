@@ -40,6 +40,10 @@
 #include <string.h>
 #include <assert.h>
 
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#endif
+
 /* --------------------------------------------------------------------------
  * Linkage
  * -------------------------------------------------------------------------- */
@@ -210,7 +214,58 @@
 
 #endif
 
+/* --------------------------------------------------------------------------
+ * Optimization barriers
+ *
+ * These exist because a plain store to a static that nothing reads is dead,
+ * so gcc deletes the computation that produced it. `volatile` on the value is
+ * not the answer: it changes register allocation and the code being measured.
+ *
+ *   MU_OPAQUE(x)  consumes x as an asm input operand. The compiler must
+ *                 materialize x, but x itself is unchanged. Use it inside a
+ *                 loop to keep a result alive without storing it.
+ *
+ *   MU_SINK(x)    copies the bytes of x into a block-scope static volatile.
+ *                 Use it when the value must reach the end of the program
+ *                 (a checksum, a cross-call accumulator). Works for
+ *                 const-qualified scalars and structs; not for bit-fields or
+ *                 array rvalues.
+ *
+ * Neither is a timing fence and neither orders non-volatile memory. They are
+ * the general form of mu_bench.h's benchmark-specific barrier, which stays
+ * separate because a benchmarking header should not drag in this file.
+ * -------------------------------------------------------------------------- */
 
+#ifndef MU_OPAQUE
+#  if defined(__GNUC__) || defined(__clang__)
+#    define MU_OPAQUE(x) \
+        do { __asm__ __volatile__("" : : "g"(x) : "memory"); } while (0)
+#  elif defined(_MSC_VER)
+#    define MU_OPAQUE(x) \
+        do { (void)(x); _ReadWriteBarrier(); } while (0)
+#  else
+#    define MU_OPAQUE(x) do { (void)(x); } while (0)
+#  endif
+#endif
+
+#ifndef MU_SINK
+#  if defined(__GNUC__) || defined(__clang__)
+#    define MU_SINK(x)                                                         \
+        do {                                                                   \
+            __typeof__(x) mu__sink_value_ = (x);                               \
+            static volatile unsigned char                                      \
+                MU_CONCAT(mu__sink_bytes_, __LINE__)[sizeof(x)] MU_UNUSED_ATTR; \
+            const unsigned char *mu__sink_src_ =                               \
+                (const unsigned char *)&mu__sink_value_;                       \
+            size_t mu__sink_i_;                                                \
+            for (mu__sink_i_ = 0u; mu__sink_i_ < sizeof(x); ++mu__sink_i_)     \
+                MU_CONCAT(mu__sink_bytes_, __LINE__)[mu__sink_i_] =            \
+                    mu__sink_src_[mu__sink_i_];                                \
+        } while (0)
+#  else
+#    define MU_SINK(x) MU_OPAQUE(x)
+#  endif
+#endif
 
 /* --------------------------------------------------------------------------
  * Assertions

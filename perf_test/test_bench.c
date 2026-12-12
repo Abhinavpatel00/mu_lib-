@@ -119,8 +119,8 @@ int main(void)
         mu_bench_entry *w1 = &mu_bench__reg.entries[0];
         mu_bench_entry *w8 = &mu_bench__reg.entries[1];
 
-        mu_bench_run_one(w1, 5e6, 9, 100.0, 0, NULL);
-        mu_bench_run_one(w8, 5e6, 9, 100.0, 0, NULL);
+        mu_bench_run_one(w1, 5e6, 9, 100.0, 0, NULL, 0);
+        mu_bench_run_one(w8, 5e6, 9, 100.0, 0, NULL, 0);
 
         {
             const double ratio = w8->median_ns / w1->median_ns;
@@ -142,7 +142,7 @@ int main(void)
         mu_bench_entry *d = &mu_bench__reg.entries[2];
         mu_bench_entry *w1 = &mu_bench__reg.entries[0];
 
-        mu_bench_run_one(d, 5e6, 9, 100.0, 0, NULL);
+        mu_bench_run_one(d, 5e6, 9, 100.0, 0, NULL, 0);
         printf("  discarded chain(64) = %.2f ns vs chain(16) = %.2f ns\n",
                d->median_ns, w1->median_ns);
         check(d->median_ns < w1->median_ns,

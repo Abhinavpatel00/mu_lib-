@@ -24,7 +24,7 @@ make -C perf_test math-bench     # this table + results_math.csv
 | 4 | Compiler & flags | `gcc 14.2.0`, `-O3 -march=native -std=c11 -Wall -Wextra -Werror`. Backend selected by `-march` (`avx512f=1 avx2=1 fma=1` here). cglm built with the same flags in the same TU, so its `__AVX2__`/SSE paths are live. |
 | 5 | Workload & working set | Per-call: 256 matrices (16 KB), 1024 vec3 (12 KB), 512 quats — all L1/L2 resident, initialised with non-zero random data (a zero matrix makes an inverse look free and is exactly the hardware zero-store elimination trap). Batch: 1M points ≈ 28 MB (DRAM), 64K points × 8 ≈ 1.5 MB (L2/L3), 256 bones = 48 KB. |
 | 6 | Baseline | cglm at git `b9b570b`, its own kernels (`glm_mat4_mul` 16-FMA SSE, `glm_mat4_inv` SSSE3 cofactor, `glm_mat4_mul_avx` etc.). Not "a naive C loop". |
-| 7 | Method | `CLOCK_MONOTONIC_RAW`, `SINK()` + `OPAQUE()` anti-hoist/anti-DCE, 3 warmup reps, **21 paired reps in randomized round-robin**, reporting **min** (latency floor), **median** (throughput), **geometric mean of paired ratios** (normalized ratio, per §2.6.3) and **CV**. The C-loop control case separates "SIMD" from "layout". |
+| 7 | Method | `CLOCK_MONOTONIC_RAW`, `MU_SINK()` / `MU_OPAQUE()` anti-hoist/anti-DCE, 3 warmup reps, **21 paired reps in randomized round-robin**, reporting **min** (latency floor), **median** (throughput), **geometric mean of paired ratios** (normalized ratio, per §2.6.3) and **CV**. The C-loop control case separates "SIMD" from "layout". |
 
 Two statistics are printed for the ratio because they disagree informatively:
 `min-ratio` is fragile (one descheduled rep collapses it — the `mat4_inverse`

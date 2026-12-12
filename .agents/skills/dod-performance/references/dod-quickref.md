@@ -289,6 +289,13 @@ performance ≈ computation
             + synchronization
 ```
 
+Five multipliers, in order (Casey Muratori):
+
+```
+WASTE  >  IPC  >  SIMD  >  CACHE  >  THREADS
+remove redundant work first; the rest multiply what is left
+```
+
 Most important principle:
 
 ```
@@ -384,8 +391,13 @@ SEVEN-FIELD EVIDENCE RULE (every benchmark number requires all 7):
   1. CPU model & uarch (+ P-core vs E-core)  5. Workload & byte working set
   2. Core count & affinity                   6. Explicit baseline
   3. Measured core GHz (NOT rdtsc!), DVFS/SMT7. Timer (`CLOCK_MONOTONIC_RAW`),
-  4. Compiler, version & exact flags            `SINK`+`OPAQUE`, >=21 paired
+  4. Compiler, version & exact flags            `MU_BENCH_DO_NOT_OPTIMIZE`, >=21 paired
      round-robin reps, min (latency) / median (throughput) / geomean (ratios)
+
+COLD vs WARM + DEAD WORK:
+  Report first-touch and repeated runs separately; count minor/major faults & RSS.
+  A store nothing reads is dead; `volatile` is not a barrier; `-flto` can defeat a
+  local asm barrier. Inspect the hot loop with `objdump -d` under shipping flags.
 ```
 
 ---

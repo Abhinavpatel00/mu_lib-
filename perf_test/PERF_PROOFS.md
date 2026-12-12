@@ -38,7 +38,7 @@ make run-mt-proofs   # Generates results_mt_proofs.csv (Suite 5, multithreading)
 | Case | Baseline -> Optimized Progression | `ns/op` | `cyc/op` | Throughput | Speedup | Checksum |
 |---|---|---:|---:|---:|---:|---:|
 | **1. AoS vs Hot/Cold vs SoA** *(262K entities)* | Bloated OOP AoS (`256B` + `alive` `if`) | `7.983` | `16.76` | `125.3 M/s` | `1.00x` | `1078036792` |
-| *(Mike Acton, Richard Fabian, `mu_soa`)* | Hot/Cold Split (`24B` hot struct) | `1.129` | `2.37` | `885.9 M/s` | **7.07x** | `1078036792` |
+| *(Mike Acton, Richard Fabian, `mu_columnar`)* | Hot/Cold Split (`24B` hot struct) | `1.129` | `2.37` | `885.9 M/s` | **7.07x** | `1078036792` |
 | | Aligned Pure SoA + AVX2 FMA (6 streams) | `0.694` | `1.46` | `1440.6 M/s` | **11.50x** | `1078036792` |
 | **2. Packet AoS vs Tiled AoSoA8** *(524K pts)* | AoS `48B` strided fields (random groups) | `5.703` | `11.97` | `175.4 M/s` | `1.00x` | `756548` |
 | *(Intel ISPC / Embree / MoonRay)* | Tiled `AoSoA8` (`float x[8], y[8]...`) AVX2 | `1.439` | `3.02` | `694.8 M/s` | **3.96x** | `756548` |

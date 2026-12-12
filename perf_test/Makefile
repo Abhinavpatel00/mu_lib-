@@ -173,6 +173,35 @@ test_log: test_log.c ../mu/mu_log.h
 test_bench: test_bench.c ../mu/mu_bench.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_bench.c -lm
 
+# MU_OPAQUE / MU_SINK: -flto is the point of the gate. If the barrier is
+# wrong, the keep-alive kernel loses its FP work under link-time optimization.
+opaque-test: test_macros_opaque
+	./test_macros_opaque
+
+test_macros_opaque: test_macros_opaque.c ../mu/mu_macros.h
+	$(CC) $(CFLAGS) -flto $(INCLUDES) -o $@ test_macros_opaque.c -lm
+	@n=$$(objdump -d --no-show-raw-insn $@ | awk '/<mu_test_keep_alive>:/{f=1} f&&/^$$/{f=0} f' | grep -Ec 'v?fmadd|mulss|mulsd'); \
+	echo "  asm: $$n FP ops in mu_test_keep_alive"; \
+	test "$$n" -ge 8 || { echo "  FAIL: MU_OPAQUE/MU_SINK did not keep the work"; exit 1; }
+
+turns-test: test_turns
+	./test_turns
+
+test_turns: test_turns.c ../mu/mu_math.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_turns.c -lm
+
+cold-warm-bench: bench_cold_warm
+	taskset -c 0 ./bench_cold_warm --mb=64 --runs=5
+
+bench_cold_warm: bench_cold_warm.c ../mu/mu_bench.h ../mu/mu_macros.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_cold_warm.c -lm
+
+align-bench: bench_alignment
+	taskset -c 0 ./bench_alignment --samples=21 --confidence=20
+
+bench_alignment: bench_alignment.c ../mu/mu_bench.h ../mu/mu_macros.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_alignment.c -lm
+
 # The intrusive-vs-node benchmark wants a large working set and many paired
 # reps, so it is not part of run-proofs: it is measured on a pinned core.
 bench-intrusive: bench_intrusive.c ../mu/mu_dlist.h
@@ -490,7 +519,8 @@ clean:
       bench_allocators bench_allocators_big test_time bench_time test_net \
       test_offset test_offset_lookahead bench_offset bench_offset_ff bench_offset_la \
       test_fixed test_fixed_nolibm test_fixed_o0 test_fixed_o2 test_fixed_o3 bench_fixed \
-      test_save test_save_nohw bench_save
+      test_save test_save_nohw bench_save \
+      test_macros_opaque test_turns bench_cold_warm bench_alignment
 
 # ---- save format (mu/mu_save.h) -------------------------------------------
 # The gate doubles as the adversarial test: truncation at every byte offset,
@@ -602,7 +632,7 @@ offset-ab:
 	./bench_offset_la --counters
 
 .PHONY: all run-proofs run-mt-proofs dod-test math-test math-bench ds-test wfc-test wfc-bench bench-intrusive bench-normals \
-        ai-test \
+        ai-test opaque-test turns-test cold-warm-bench align-bench \
         offset-test offset-test-la offset-bench offset-ab \
         fixed-test fixed-nolibm fixed-determinism fixed-bench \
         save-test save-test-nohw save-bench save-bytes \

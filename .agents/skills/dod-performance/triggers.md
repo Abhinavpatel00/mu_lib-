@@ -7,7 +7,7 @@
      was already documented in `AGENTS.md`, most in more depth, so this file
      imports the *index*, not the content. -->
 
-`AGENTS.md` is 2500 lines and `dod-performance/SKILL.md` is a procedure. Neither
+`AGENTS.md` is nearly 2,800 lines and `dod-performance/SKILL.md` is a procedure. Neither
 answers "I am looking at this symptom — which rule applies?" This file does.
 Load it first, match a row, then read only the cited section.
 
@@ -25,8 +25,10 @@ no root). Source signals are the primary trigger, not a fallback.
 | Signal in the code | Rule | Read |
 |---|---|---|
 | `for (rows) if (row.flag) ...`, `switch (row.type)` in a per-row loop | Flag / enum-as-flow — split tables, specialize the kernel | `AGENTS.md` §1 #3, §4.1, §4.4, §4.5 |
+| `switch (type)` cases differ only by a coefficient | Fuse into a table; duplicate the missing field so one expression covers all cases | §4.9 |
 | `->next`, `->child`, `node->parent` walked in a hot loop | Pointer chasing — arrays, CSR, wide nodes | §6.2, §10.15, §10.17 |
 | One FP accumulator: `sum += a[i]*b[i]`, running max/min | Serial dependency chain — 4–8 accumulators, Estrin | §5.9 |
+| Several independent input streams in one loop, IPC still low | In-order or block interleaving | §5.9 |
 | `_mm_*` / scalar float loop on an AVX2/AVX-512 host | Narrow SIMD — zipper upconversion | §7.16, §7.14 (lane trap) |
 | Inline asm or intrinsics using `ymm`/`zmm0–15`, no `vzeroupper` before return or SSE call | Missing `vzeroupper` | §6.16 |
 | Two+ pointer params, one written, no `restrict` | Missing `restrict` — overlap-check preamble kills vectorization | §6.4, §12.11 |
@@ -54,6 +56,8 @@ no root). Source signals are the primary trigger, not a fallback.
 | Global `count++` / atomic on a stats field | Per-CPU / per-thread stats, reduce at read | §M.2, §18 |
 | Hot symbol lives in a system `.so` | Check the installed version before optimizing our code | §2.6 (the `libcrypto` pre-3.3 case) |
 | Same literal repeated with no name (`0.58f`, `780.0f`, `1u << 5`) | Name the decision; `static const` by default, macro only for preprocessor/multi-token use | `AGENTS.md` §12.13, skill §2 rule 12 |
+| Angle wrapped with `fmodf(x, 2π)` or π constants in caller code | Store turns at boundaries; convert at the libm call | §12.14 |
+| Two hot loops share a body but use different layouts | Intentional duplication, not a DRY violation | §12.6 |
 
 ## B. From a profile — when a PMU is available
 
@@ -96,6 +100,12 @@ fix, not skipping the measurement.
 10. `cold` missing on an error path — §5.12
 11. Fixed chunk size in a chunked buffer whose documents vary by 1000× —
     `text-buffer-dod`
+12. Hot loop reports a suspiciously good number / asm shows it empty — dead
+    work, not speed: use a real barrier and inspect at `-O3 -flto` — §2.6
+13. Benchmark touches fresh pages on every run — cold vs warm; count faults
+    and RSS — §2.6
+14. A second pass recomputes what the first pass already had — remove or fuse
+    the pass before optimizing either one — §2.5
 
 ## D. Measured dead ends — do not retry
 

@@ -1,37 +1,59 @@
- AGENT.md — Data-Oriented C for Maximum Performance
+# AGENTS.md — Data-Oriented C for Maximum Performance
 
-> **What this file is.** Operating instructions for any AI agent (or human)
-> writing C in this repository. It encodes one person's C style, the
-> Data-Oriented Design (DOD) doctrine, and the rules for using the bundled `mylib`
-> (`mu`) library.
+> **What this file is.** The single code contract for this repository and for
+> every project that vendors it (including `mugfx`). Operating instructions for
+> any AI agent or human writing C here: one person's C style, the
+> Data-Oriented Design (DOD) doctrine, and the rules for using the bundled
+> `mylib` (`mu`).
 >
-> **Prime directive:**
-> **Lay data out for the loop you will run, remove every branch the layout
-> makes unnecessary, own your memory explicitly, reduce dependencies, and
-> measure everything you claim.**
+> **Prime directive:** lay data out for the loop you will run, remove every
+> branch the layout makes unnecessary, own your memory explicitly, reduce
+> dependencies, and measure everything you claim.
 >
-> Sibling documents (read them, they are part of this contract):
+> **Scope and precedence.**
+> - **§1 is the contract.** Sixteen numbered rules. Binding.
+> - **§12–§15 are the detail** behind those rules: style mechanics, `mu` usage,
+>   anti-patterns, review checklist. Also binding.
+> - **§2–§11, §16–§19 and Part II are reference.** They explain the theory,
+>   the hardware and the evidence behind §1. A few carry **domain rules** that
+>   bind only inside their subsystem — §3.15 containers, §3.18 AI randomness,
+>   Part II concurrency — and are marked in place.
+> - If two sections disagree, §1 wins. Fix the other section; never add a
+>   third wording.
+> - A project may add *project-specific* invariants of its own (build targets,
+>   backend constraints). It may not keep a local copy of these rules.
+>
+> **How to read it.**
+> - Writing or changing code → §0–§1 always, then the linked section, then §15.
+> - Choosing a container or allocator → §13.1.
+> - Reviewing before "done" → §15.
+> - Optimizing → §2.4–§2.6 for the method, then the relevant §3–§11 section.
+> - Multithreading → Part II, and only after single-core work is clean.
+>
+> **Contents.** §0 summary · §1 rules · §2 workflow · §3 layout · §4 existence ·
+> §5 branches · §6 memory · §7 SIMD · §8 concurrency pointer · §9 allocation ·
+> §10 search/sort · §11 simulation · §12 C style · §13 `mylib` · §14 anti-patterns ·
+> §15 checklist · §16 examples · §17 philosophy · §18 industry playbook ·
+> §19 benchmark proofs · Part II multithreading.
+>
+> **Companion documents (procedures and evidence, not additional rules):**
 > - `dodnotes.txt` — the human-readable DOD, hardware, SIMD & data-structure notes.
-> - `perf_test/PERF_PROOFS.md` — runnable empirical C microbenchmark proofs (`make run-proofs` & `make run-mt-proofs`).
-> - `.agents/skills/dod-performance/SKILL.md` — core single-threaded DOD & memory layout skill.
-> - `.agents/skills/simd-hardware-c/SKILL.md` — desktop x86-64 microarchitecture, SWAR, BMI2, AVX2 & AVX-512 skill.
-> - `.agents/skills/game-engine-dod/SKILL.md` — game/engine frame, ECS, culling, animation & rendering DOD skill.
-> - `.agents/skills/multithreading-dod/SKILL.md` — **strictly separated** multithreading, lock-free, kernel sync & fiber skill.
-> - `docs/making_a_demo.txt` — everything needed to add a graphics demo or
->   prototype (App/vk.h API, shader + push-constant rules, staging-ring uploads,
->   Makefile recipe, hot reload). Read this before creating or extending
->   anything under `demo/`.
+> - `perf_test/PERF_PROOFS.md` — runnable C microbenchmark proofs (`make run-proofs`, `make run-mt-proofs`).
+> - `.agents/skills/dod-performance/SKILL.md` — single-threaded DOD & memory layout.
+> - `.agents/skills/simd-hardware-c/SKILL.md` — x86-64 microarchitecture, SWAR, BMI2, AVX2/AVX-512.
+> - `.agents/skills/game-engine-dod/SKILL.md` — frame, ECS, culling, animation, rendering.
+> - `.agents/skills/multithreading-dod/SKILL.md` — strict Part II companion.
+> - `docs/making_a_demo.txt` — adding a graphics demo or prototype.
 >
-> **Structural rule on Multithreading:**
-> Single-threaded desktop hardware efficiency (cache lines, TLB, ILP, branchless
-> execution, full SIMD/AVX2/AVX-512) ALWAYS comes first. Multithreading is
-> deliberately isolated in **Part II (`§M.1–§M.12`)** at the end of this file and
-> in `.agents/skills/multithreading-dod/` so concurrency is never mixed into
-> single-core data-layout design.
-
+> **Structural rule on multithreading:** single-threaded desktop hardware
+> efficiency (cache lines, TLB, ILP, branchless execution, full SIMD) always
+> comes first. Concurrency is isolated in **Part II (`§M.1–§M.12`)** and in
+> `.agents/skills/multithreading-dod/` so it is never mixed into single-core
+> data-layout design.
+>
 > **Code examples in this file are illustrative fragments, not standalone
-> compilable programs.** They show layout, control flow and API shape. When
-> writing real code, compile it with the flags in §12.7 and measure it.
+> compilable programs.** They show layout, control flow and API shape. Real
+> code is compiled with the flags in §12.7 and measured.
 
 ---
 
@@ -50,74 +72,75 @@ layout.
 
 ---
 
-## 1. The non-negotiables (read this first)
+## 1. The rules (normative contract)
+
+These sixteen rules are binding. The linked section is the detail; this list
+is the authority. A rule is conditional on the workload only where it says so.
 
 1. **Data layout before algorithms.** Choose the memory layout from the access
-   pattern, then pick the algorithm. Not the other way round.
-2. **IDs over pointers.** Long-lived references are `EntityId`, `MeshId`,
-   `TextureId`, `Handle`, or an array index — never a raw pointer held across
-   frames.
-3. **Existence over flags.** If a thing needs processing, it lives in a table
-   for that processing. Do not scan 100,000 entities to find the 1,000 that
-   are hurt.
-   Flags that introduce `switch`es/`if`s in a hot loop are a layout bug.
-   Do not store "what am I" per row and branch on it — store *eligibility*
-   as table membership and run one specialized transform per table:
+   pattern, then the algorithm. → §3
 
-   ```c
-   /* WRONG: one mixed array, switch inside the loop */
-   for (size_t i = 0; i < n; ++i)
-       update_entity(&entities[i]);       /* switch inside */
+2. **IDs over long-lived pointers, pointers for call scope.** A reference held
+   across frames, stored in another table, or serialized is an id by value (a
+   registry index is explicit state, not a hidden global). A pointer to a table
+   is call-scoped only: valid for the call that received it. → §12.3, §12.6
 
-   /* RIGHT: separate flat arrays, one specialized loop each */
-   for (size_t i = 0; i < player_count; ++i)     update_player(&players[i]);
-   for (size_t i = 0; i < enemy_count; ++i)      update_enemy(&enemies[i]);
-   for (size_t i = 0; i < projectile_count; ++i) update_projectile(&projectiles[i]);
-   ```
+3. **Existence over flags.** A thing that needs processing lives in a table for
+   that processing; do not scan everything and branch. A per-row field used as
+   an index is data; a per-row field tested with `if`/`switch` inside a per-row
+   loop is a flag — split the table and specialize the loop. → §4.1, §4.4, §4.5
 
-   A per-row field used only as a *load index* (mesh id, material id) is
-   not a flag. A per-row field ever tested with `if`/`switch`/`?:` on a
-   data-dependent condition inside a loop over rows is a flag: delete it,
-   split the table, specialize the kernel. When in doubt between one
-   mixed array plus a branch and separate flat arrays plus one
-   specialized loop each, choose the separate arrays — moving rows
-   between tables at insert/remove time is cheaper than branching on
-   every row every frame.
-4. **No pointless null checks, no `if` ladders.** Eliminate nulls by
-   establishing *invariants* at boundaries, not by nesting
-   `if (p && p->q && p->q->r)` or by following every call with
-   `if (!x) return false;`. Checks that cannot fail in a working build make
-   code uglier to read and harder to write and reason about (§12.5).
-5. **No data-dependent branches in hot loops.** Sort/bucket/partition the data,
-   use predication (`x = c ? a : b`), masking, or `min`/`max`.
-6. **Pointer chasing is the one unforgivable sin.** Each hop is a guaranteed
-   cache miss with no prefetch to save you. Store graphs as arrays (CSR).
-7. **One atomic value per cell (1NF).** No arrays-in-rows, no nullable members.
-8. **Optional facts become membership in another table**, not a nullable field.
-9. **Write contiguously, read contiguously.** Sequential or strided only.
-10. **`restrict` on every non-aliasing pointer pair**, and make independence
-    visible to the compiler.
-11. **Own your memory.** One allocator strategy per program region; arenas,
-    pools, handles. Global `malloc` sprinkled through hot code is a bug.
-12. **Measure before and after.** No optimization without a number. Use the
-    `mylib` timer (§9.6).
-13. **Prefer `mylib`.** If `mylib` lacks a primitive you need, add a small
-    reusable primitive to `mylib` — never invent a competing allocation or
-    ownership model in engine code.
-14. **Do not blindly apply any of this.** Every rule is conditional on the
-    workload. SIMD, SoA, branchless code and non-temporal stores all have
-    losing cases. That is why rule 12 exists.
-15. **Do not break code into unnecessary helper functions.** Longer
-    functions are often better: they read top to bottom with their state in
-    view. A helper called from one place, or split off only because the
-    function was long, is a cost (§12.6).
-16. **Name the value, not the number.** A literal that encodes a decision —
-    speed, size, threshold, timeout, capacity, alpha, colour channel — gets a
-    name. Prefer `static const`; reserve macros for preprocessor tokens and
-    multi-token literals (§12.13). An unnamed literal is a decision the next
-    reader has to reverse-engineer.
+4. **No null checks or `if` ladders that cannot fire in a working build.**
+   Failures during setup are fatal where they happen; check a value once, where
+   it enters the program. Assert only an invariant established in one place
+   that can genuinely break under refactoring — never per-accessor. → §12.5
+
+5. **No data-dependent branches in hot loops.** Sort, bucket or partition the
+   data; use predication, masking, `min`/`max`. → §5
+
+6. **Pointer chasing is the unforgivable sin.** Store graphs as arrays (CSR).
+   → §6.2
+
+7. **One atomic value per cell (1NF).** No arrays-in-rows, no nullable
+   members. → §3.4
+
+8. **Optional facts become membership in another table**, not a nullable
+   field. → §4.3
+
+9. **Write contiguously, read contiguously.** Make read-only, read-write and
+   write-only streams explicit in the signature. → §3.8, §6
+
+10. **`restrict` on every non-aliasing pointer pair**, so the compiler can see
+    independence. → §6.4
+
+11. **Own your memory.** One allocator strategy per program region: arenas,
+    pools, handles. Global `malloc` scattered through hot code is a bug. → §9
+
+12. **Remove waste, then measure before and after.** Delete redundant work,
+    passes and recomputation before accelerating what remains; no optimization
+    without a number, and close the loop with a re-measure. → §2.4, §2.5, §2.6
+
+13. **Prefer `mylib`.** If it lacks a primitive, add a small reusable one to
+    `mylib`; never invent a competing allocation or ownership model locally.
+    → §13
+
+14. **Do not blindly apply any rule.** SIMD, SoA, branchless code and
+    non-temporal stores all have losing cases. That is why rule 12 exists.
+    → §2.5
+
+15. **Do not break code into unnecessary helper functions.** A helper needs two
+    or more call sites, a callback signature, or a separate transform with its
+    own inputs and outputs; length alone is not a reason. → §12.6
+
+16. **Name the value, not the number.** Anything that encodes a decision gets a
+    name: `static const` by default, a macro only for preprocessor or
+    multi-token literals. → §12.13
 
 ---
+
+> **REFERENCE — read when the task needs it.** The rules are §1. This part
+> explains the workflow, the quantitative models and the evidence behind
+> them.
 
 ## 2. Mindset and workflow
 
@@ -172,9 +195,21 @@ CONFIRM  → measure again; keep only if the real workload improved
 Never skip the last step. "Our benchmark proved the clever fused-loop version
 was slower, because of cache behaviour" is a real and common outcome.
 
+**Completion evidence.** Close every change with one line, in the commit
+message or hand-off:
+
+```
+check: <test or bench that passed> | before: <metric> -> after: <metric> | LOC: +N/-M
+```
+
+A pure refactor may write `timing: n/a`; a hot-path change without a
+before/after number is not done. This is the format for rule 12 and §15, not
+extra ceremony.
+
 ### 2.5 What to prioritize when optimizing
 
 ```
+0. Waste removed (redundant passes, recomputation, unused results)
 1. Memory bandwidth
 2. Cache locality
 3. Contiguous data access
@@ -187,6 +222,11 @@ was slower, because of cache behaviour" is a real and common outcome.
 
 Optimize **data movement before instruction count**. The compiler can remove
 instructions; it cannot fix a bad layout.
+
+*(Source: Casey Muratori, "Waste" / "Removing Waste".)* The five multipliers,
+in order: **waste, IPC, SIMD, cache, threads**. Deleting work is the only lever
+that helps every workload; the rest multiply whatever is left. A faster kernel
+over a redundant pass is still wasted time.
 
 **Bytes moved is sometimes a design parameter, not a consequence.** When a
 structure copies inside a fixed-size block, the copy volume per mutation is
@@ -217,10 +257,28 @@ provably identical decisions. See
    - `Retiring > 70%` → pipeline slots are retiring, **now check SIMD width & uop count** (scalar loops can report 80% Retiring while running 8× slower than AVX2!).
    - Sample hot lines **without interrupt skid** (precise interrupts land on the oldest unretired ROB-head stall): use `perf record -e cycles:pp` (Intel PEBS), `ibs_op` (AMD IBS), or `perf arm-spe`.
 3. **The Seven-Field Evidence Rule & Honest Microbenchmarking:**
-   Never quote a performance number unless all **7 fields** are recorded: **(1)** CPU model & µarch (+ P-core vs E-core), **(2)** core/thread count & affinity, **(3)** measured core frequency (via `cycles/task-clock` or 1-cycle `add` chain — invariant `rdtsc` counts reference time, NOT core clocks under DVFS!), turbo/DVFS & SMT state, **(4)** compiler & exact flags, **(5)** workload & byte working set vs cache sizes (initialized with non-zero values to avoid hardware zero-store elimination!), **(6)** baseline, and **(7)** method (`CLOCK_MONOTONIC_RAW`, `SINK(res)` + `OPAQUE(ptr)` anti-hoist barriers, warmup + `>= 21` paired randomized round-robin reps, reporting **min** for latency floors, **median** for throughput, **geometric mean** for normalized ratios, plus `CV`).
+   Never quote a performance number unless all **7 fields** are recorded: **(1)** CPU model & µarch (+ P-core vs E-core), **(2)** core/thread count & affinity, **(3)** measured core frequency (via `cycles/task-clock` or 1-cycle `add` chain — invariant `rdtsc` counts reference time, NOT core clocks under DVFS!), turbo/DVFS & SMT state, **(4)** compiler & exact flags, **(5)** workload & byte working set vs cache sizes (initialized with non-zero values to avoid hardware zero-store elimination!), **(6)** baseline, and **(7)** method (`CLOCK_MONOTONIC_RAW`, `MU_BENCH_DO_NOT_OPTIMIZE(res)` + `MU_BENCH_BARRIER()` anti-hoist barriers, warmup + `>= 21` paired randomized round-robin reps, reporting **min** for latency floors, **median** for throughput, **geometric mean** for normalized ratios, plus `CV`).
 4. **Structured `perf` Pre-Flight, `perf annotate` Assembly Pattern Scan & `.so` Version Audit (`intel/intel-performance-skills`):**
    - **Pre-flight:** Ensure `/proc/sys/kernel/perf_event_paranoid <= 1` and verify DWARF info (`objdump --dwarf=info bin | grep -c DW_TAG`). If stripped, rebuild adding **only `-g`** (never touch `-O2`/`-O3` or `-D` defines; discard any prior stale `perf.data`, and use `addr2line -e bin -f -i` for inline frames).
    - **7-Pattern `perf annotate --stdio -l <fn>` Checklist:** **(a) Scalar FP only** (`vaddsd`/`vmulsd` `>50%`, zero packed compute ops — ignore register-zeroing `vxorpd`/`vmovapd` moves!) → fix stride/`restrict` & vectorize; **(b) Narrow SIMD** (`xmm` on AVX2/512 host or `ymm` on AVX-512 host `>20%`) → widen via `-march`, dispatch, or Zipper (§7.16); **(c) Serial accumulator** (1 FP op `>40%` + `src == dst` reg + IPC `< 0.5` & LLC miss `< 2%`) → unroll 4–8 accumulators; **(d) In-loop horizontal reduction** (`shufps`/`unpckhps`/`vhaddps` within 3–5 ops of `vmulps` `>10%`) → keep vector accumulators vertical until loop exit; **(e) Aliasing preamble** (`lea` + `cmp` overlap guard jumping to scalar clone) → add `MU_RESTRICT`; **(f) Load wall** (`vmovups`/`movq` `>30%` + high LLC MPKI) → fix layout (SoA/CSR/S+Tree); **(g) Outdated system `.so` symbols** (e.g., `gcm_init_avx`, `aesni_xts_encrypt`, or pre-3.3 `ossl_aes_gcm_encrypt_avx512` in `libcrypto.so.3` → check `readlink -f` or `openssl version` / `strings libcrypto.so.3 | grep "^OpenSSL 3"`, upgrade to OpenSSL 3.3+).
+
+**Cold, warm, and the work you think you measured.** Report the first-touch run
+and the repeated run separately: they differ by page faults, cache state and
+branch-predictor training, and a warm-only win can be an artifact. For any
+workload that allocates or maps fresh memory, record minor/major page faults
+and RSS alongside time: `mu_bench.h` reports both per benchmark
+(`mu_bench_os_counters_now()` for a manual loop), `--pmu` adds
+cycles/instructions/IPC plus branch and cache-miss rates where
+`perf_event_open` is permitted, and `perf_test/bench_cold_warm.c` shows
+first-touch vs warm on one mapping. Verify the loop still contains the work: a
+store to a static that nothing reads is dead, `volatile` is not an optimization
+barrier, and `-flto` can defeat a local asm barrier — inspect the hot loop with
+`objdump -d` under the shipping flags. Use `MU_OPAQUE(x)` to consume a value
+and `MU_SINK(x)` to make it escape (`mu_macros.h`; `MU_BENCH_DO_NOT_OPTIMIZE`
+is the benchmark-local copy). The gate is
+`perf_test/test_macros_opaque.c`, built at `-O3 -flto` with an objdump check.
+*(Source: Casey Muratori, "Repetition Testing", "Page Faults", "Selectively
+Preventing Optimizations".)*
 
 ---
 
@@ -415,7 +473,7 @@ typedef struct MU_ALIGN(64) {
 } ShadeBlockSOA8; /* Every _mm256_load_ps is 32B-aligned unit-stride, AND 1 packet stays local in L1/DTLB! */
 ```
 
-- **Use Pure `SoA`** (`mu_soa.h`) when streaming linearly over 1–6 hot columns.
+- **Use Pure `SoA`** (`mu_columnar.h`, typed columnar table) when streaming linearly over 1–6 hot columns.
 - **Use `AoSoA8` / `AoSoA16`** when packets have 6–20 fields or are indexed semi-randomly by tile/material/ray-bucket.
 - **Use Hot `AoS`** when scalar random point-lookups touch *every* field of one small (`≤ 32B`) record at once.
 
@@ -739,6 +797,24 @@ sparse   → affected elements only
 events   → changed elements only
 ```
 
+### 4.9 Fuse parallel cases into a table
+
+When a `switch` has cases that differ only by a coefficient, lift the
+coefficient into a table keyed by the case and reduce the loop to one line.
+Organize by **operation**, not by type: the pattern is visible only when the
+cases sit next to each other.
+
+```c
+/* ~35 cycles/shape with a vtable, ~24 with a switch, ~3.5 with a table */
+static const float AREA_COEFF[SHAPE_COUNT] = {1.0f, 1.0f, 0.5f, MU_PI};
+float shape_area(Shape s) { return AREA_COEFF[s.type] * s.width * s.height; }
+```
+
+Duplicate the missing field (square/circle copy width into height) so one
+expression covers every case. This is the "clean code" trade in reverse: fusing
+data and operation removes dispatch and exposes the common arithmetic.
+*(Source: Casey Muratori, "Clean Code, Horrible Performance".)*
+
 ---
 
 ## 5. Branch discipline
@@ -854,6 +930,14 @@ s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
 ```
 
 Similarly, for polynomial approximations (`sin`, `exp`, `atan2`, tonemapping curves), **Horner's rule** (`((c3*x + c2)*x + c1)*x + c0`) chains `N` serial FMAs (`4N` cycles latency), whereas **Estrin's binary tree** (`(c0 + c1*x) + x²*(c2 + c3*x)`) reduces FMA critical-path depth to `O(log₂ N)` (**1.74× faster** for degree-7 in `bench_branch_ilp_alu.c` Case 4).
+
+**Interleave independent streams.** Multiple accumulators break one chain; when
+the loop has several independent inputs (for example interpolation over
+position/normal/uv), process them in blocks so the scheduler always has
+independent work. In-order interleaving (round-robin) and block interleaving
+(one stream per block) differ in register pressure and cache footprint; measure
+both. *(Source: Casey Muratori, "In-order Interleaving", "Block
+Interleaving".)*
 
 ### 5.10 Eliminate Integer & Float Divisions (`fastmod`, `fastrange32`, Montgomery Batching)
 
@@ -1770,6 +1854,9 @@ axis-based representation (`state = f(axis)`) shrinks the transition surface.
 
 ---
 
+> **NORMATIVE — the detail behind §1.** These sections are binding. Where a
+> rule and its detail disagree, §1 wins.
+
 ## 12. C style mechanics (my style)
 
 ### 12.1 Naming
@@ -1823,6 +1910,10 @@ MeshId     mesh;
 MaterialId material;
 ```
 
+The rule is about lifetime, not the `*` character: a table pointer passed into a
+call and used for that call is correct; storing it, returning it, or putting it
+in a long-lived row is the bug. §12.6 gives the API shape.
+
 ### 12.4 Static or arena-backed storage, with care
 
 Prefer explicit, predictable allocation. Do not make everything static
@@ -1862,7 +1953,8 @@ result, an invalid ID, an error value, or an output parameter. The goal is not
   `if (count)`, a valid dummy resource instead of an optional one, a table
   instead of an `if` chain.
 - The test: if deleting the check changes nothing unless there is a bug or a
-  broken install, delete it or make it a debug assert.
+  broken install, delete it. Assert only an invariant established in one place
+  that can genuinely break under refactoring — never per-accessor.
 
 ```c
 /* avoid this */
@@ -1896,11 +1988,34 @@ color = target_create(gpu, &desc);
     and outputs.
   - A helper that exists only to hide a ladder of checks is the wrong fix;
     remove the checks (§12.5).
+- **Duplicating a hot loop for a different layout is not a DRY violation.**
+  Two kernels over different columns or widths can share a name and a purpose
+  without sharing a body; a forced generic body usually costs the vectorizer.
 - Prefer APIs that make misuse difficult and that state ownership, lifetime,
   validity and failure semantics.
+- **Make the measured path the default (the pit of success).** Auto-size a
+  benchmark, reserve and commit in one call, choose the layout the access
+  pattern needs; do not make callers opt in to correctness or speed.
+  *(Source: Casey Muratori with Rico Mariani, "The Pit of Success".)*
 - Resolve/validate resources at system boundaries, not in inner loops.
 - Systems are free functions over tables:
   `void physics_update(PhysicsTable *p, const InputTable *in, float dt);`
+- **Long-lived references are ids; pointers are call-scoped.** A table the
+  caller owns for the frame is reached through a pointer passed into the call.
+  A reference that outlives the call — stored in another table, kept across
+  frames, or serialized — is an id by value. A registry index is explicit
+  state, not a hidden global: passing the registry and an id together is the
+  correct shape.
+- **Tables expose columns; no per-component getters.** An API that takes a
+  table pointer plus a separate index, and then offers
+  `table_get_position(t, i)`-style accessors, is a design smell: it hides the
+  SoA columns from `restrict` and the vectorizer, and invites a bounds assert
+  per access. Redesign to an id plus exposed column pointers (`float *x, *y,
+  *z`), or to one transform over the columns it actually consumes.
+- **A silent spec means trust the caller.** When the contract does not define
+  behaviour for invalid input, do not invent a defensive return per function.
+  Choose the edge behaviour once, state it in the header, and let callers rely
+  on it.
 - Pass state explicitly: `render_frame(Renderer *r, Frame *f);` — no hidden
   global access. Minimize global state and side effects.
 - Separate preparation from execution; push validation to boundaries and keep
@@ -2033,6 +2148,19 @@ Rules of thumb:
 `NIGHT_LAMP_CORE_ALPHA` can be grepped, cited in a changelog, and compared
 across files; `0.95f` cannot. Named values make the design reviewable without
 re-deriving intent from the surrounding arithmetic.
+
+### 12.14 Angles are turns at API boundaries
+
+Store and pass angles as **turns** (`1.0` = one full rotation) wherever
+periodicity or wrapping matters: wrap with `x - floorf(x)`, there is no π in
+the caller, and quadrant symmetry is explicit. Convert to radians only at the
+libm or intrinsic call (`turns * 2π`). Keep radians where the math is genuinely
+trigonometric and never wrapped, and put the unit in the type or parameter name
+so a reader cannot mix them. Use the helpers in `mu/mu_math.h` rather than
+open-coding the constants: `mu_turn_wrap`, `mu_turn_wrap_signed`,
+`mu_turn_delta`, `mu_turn_lerp`, `mu_sin_turns`, `mu_cos_turns`,
+`mu_atan2_turns`, `mu_turns_to_radians`, `mu_radians_to_turns`.
+*(Source: Casey Muratori, "Turns are Better than Radians".)*
 
 ---
 
@@ -2228,6 +2356,9 @@ on contract violations; return `NULL`/`false` for recoverable failures.
 
 ## 14. Anti-patterns — do not do these
 
+Every item below violates a rule in §1; the rule is the authority and this list
+is the recognition aid.
+
 ```
 ✗ A struct with 20+ unrelated fields consumed by different systems.
 ✗ Pointers as long-lived identity (they break serialization, realloc, compaction).
@@ -2289,11 +2420,16 @@ CONCURRENCY
 READABILITY
 [ ] No helper with a single call site; no function split only for length.
 [ ] Setup code is straight-line: failures are fatal where they happen, callers do not re-check.
-[ ] No null check or `if` that cannot fire in a working build (assert instead).
+[ ] No null check or `if` that cannot fire in a working build (delete it;
+    assert only a refactoring-sensitive invariant, never per-accessor).
 [ ] No magic numbers: tunables, thresholds, capacities and colours are named
     (`static const` by default; macro only for preprocessor/multi-token use).
 
 PROCESS
+[ ] Completion line present: check, before/after (or `timing: n/a`), LOC delta.
+[ ] Redundant work removed before anything was optimized (passes, recomputation).
+[ ] Cold and warm runs reported separately; faults/RSS when memory is fresh.
+[ ] Benchmark loop inspected in asm under shipping flags (work not eliminated).
 [ ] Before/after measurements exist (MU_SCOPE_TIMER or profiler).
 [ ] Assembly of the hot 5% inspected.
 [ ] Compiles warning-clean with -Wall -Wextra -Werror.
@@ -2301,6 +2437,9 @@ PROCESS
 ```
 
 ---
+
+> **REFERENCE — illustrative examples.** Not compilable as-is; they show
+> shape, ownership and transform signatures.
 
 ## 16. Reference examples (illustrative, not compilable as-is)
 
@@ -2579,6 +2718,9 @@ All additions are verified by standalone C11 benchmarks in `perf_test/` (`gcc -O
   - `Sorted uint32[] Intersection` -> `Roaring Bitmap Hybrid (8KB Bitset + u16 Array)` (**209.45×**)
 
 ---
+
+> **REFERENCE unless the task is multithreading.** Read Part I (§1–§17)
+> first. `§M.12` is the separate review checklist.
 
 # PART II (SEPARATED) — MULTITHREADING, LOCK-FREE, KERNEL SYNC & USER-SPACE FIBERS
 

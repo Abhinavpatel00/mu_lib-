@@ -67,6 +67,12 @@
 #if !defined(_POSIX_C_SOURCE) && !defined(_MSC_VER) && !defined(__APPLE__)
 #  define _POSIX_C_SOURCE 200809L
 #endif
+/* glibc declares syscall() under __USE_MISC, which _DEFAULT_SOURCE enables.
+ * Defining it here is enough for the PMU path; _GNU_SOURCE would change more
+ * of libc than this header needs. */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#  define _DEFAULT_SOURCE 1
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -77,6 +83,21 @@
 
 #if defined(_MSC_VER)
 #  include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#  include <sys/resource.h>
+#  include <unistd.h>
+#endif
+
+/* Hardware counters are opt-in at run time (--pmu) and compiled in only where
+ * perf_event_open exists. MU_BENCH_NO_PMU turns the code off entirely. */
+#if defined(__linux__) && !defined(MU_BENCH_NO_PMU)
+#  define MU_BENCH_HAS_PMU 1
+#  include <linux/perf_event.h>
+#  include <sys/ioctl.h>
+#  include <sys/syscall.h>
+#  include <errno.h>
+#else
+#  define MU_BENCH_HAS_PMU 0
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -165,6 +186,18 @@ static void        mu_bench__fmt_ns(double ns, char *buf, size_t cap);
  * registry
  * -------------------------------------------------------------------------- */
 
+/* PMU counter indices. Defined here so the entry struct can size its arrays
+ * even when hardware counters are not compiled in. */
+enum {
+    MU_BENCH_PMU_CYCLES = 0,
+    MU_BENCH_PMU_INSTRUCTIONS,
+    MU_BENCH_PMU_BRANCHES,
+    MU_BENCH_PMU_BRANCH_MISSES,
+    MU_BENCH_PMU_CACHE_REFS,
+    MU_BENCH_PMU_CACHE_MISSES,
+    MU_BENCH_PMU_COUNT
+};
+
 typedef struct mu_bench_entry
 {
     const char          *suite;
@@ -182,6 +215,14 @@ typedef struct mu_bench_entry
     double               cv_pct;
     double               ops_per_sec;
     uint64_t             iterations;    /* ops per batch that were used */
+    double               total_ops;     /* iterations * timed samples */
+    /* OS counters over the timed samples */
+    int                  os_valid;
+    uint64_t             minor_faults;
+    uint64_t             major_faults;
+    uint64_t             max_rss_kb;
+    int                  pmu_valid[MU_BENCH_PMU_COUNT];
+    uint64_t             pmu_value[MU_BENCH_PMU_COUNT];
 } mu_bench_entry;
 
 typedef struct mu_bench_registry
@@ -194,6 +235,7 @@ typedef struct mu_bench_registry
 } mu_bench_registry;
 
 static mu_bench_registry mu_bench__reg;
+static int              mu_bench__pmu_warned;
 
 static MU_BENCH__UNUSED int mu_bench_register(const char *suite, const char *name, mu_bench_fn fn, mu_bench_fn setup)
 {
@@ -246,6 +288,176 @@ static MU_BENCH__UNUSED double mu_bench_now_ns(void)
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+#endif
+}
+
+/* --------------------------------------------------------------------------
+ * OS counters: page faults, RSS, and optional PMU
+ *
+ * Faults and RSS are cheap (one getrusage per benchmark) and always on. PMU
+ * counters are compiled in on Linux and opened only when --pmu is passed:
+ * perf_event_open can fail under a restricted perf_event_paranoid, and a
+ * benchmark must not fail because a counter is unavailable.
+ * -------------------------------------------------------------------------- */
+
+typedef struct mu_bench_os_counters
+{
+    uint64_t minor_faults;
+    uint64_t major_faults;
+    uint64_t max_rss_kb;
+    int      valid;
+} mu_bench_os_counters;
+
+#if defined(__linux__)
+/* ru_maxrss survives exec of a forked shell on some kernels, so a benchmark
+ * launched from a large parent can report the parent's peak. VmHWM is the
+ * current mm's high-water mark and is the value the process actually owns. */
+static MU_BENCH__UNUSED uint64_t mu_bench__vmhwm_kb(void)
+{
+    FILE    *f;
+    char     line[128];
+    uint64_t kb = 0u;
+
+    f = fopen("/proc/self/status", "r");
+    if (!f) return 0u;
+    while (fgets(line, sizeof line, f))
+    {
+        if (!strncmp(line, "VmHWM:", 6))
+        {
+            kb = strtoull(line + 6, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+#endif
+
+static MU_BENCH__UNUSED int mu_bench_os_counters_now(mu_bench_os_counters *c)
+{
+    memset(c, 0, sizeof *c);
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        struct rusage ru;
+#  if defined(__linux__)
+        /* Read /proc before the fault snapshot so the stdio buffer faults do
+         * not land inside the measured region. */
+        const uint64_t hwm = mu_bench__vmhwm_kb();
+#  endif
+
+        if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+        c->minor_faults = (uint64_t)ru.ru_minflt;
+        c->major_faults = (uint64_t)ru.ru_majflt;
+#  if defined(__linux__)
+        c->max_rss_kb = hwm ? hwm : (uint64_t)ru.ru_maxrss;
+#  elif defined(__APPLE__)
+        c->max_rss_kb = (uint64_t)ru.ru_maxrss / 1024u;
+#  else
+        c->max_rss_kb = (uint64_t)ru.ru_maxrss;
+#  endif
+        c->valid = 1;
+        return 1;
+    }
+#else
+    return 0;
+#endif
+}
+
+typedef struct mu_bench_pmu
+{
+    int      fd[MU_BENCH_PMU_COUNT];
+    uint64_t value[MU_BENCH_PMU_COUNT];
+    int      valid[MU_BENCH_PMU_COUNT];
+    int      opened;
+} mu_bench_pmu;
+
+static MU_BENCH__UNUSED void mu_bench_pmu_close(mu_bench_pmu *p)
+{
+    int i;
+
+    for (i = 0; i < MU_BENCH_PMU_COUNT; ++i)
+    {
+#if defined(__unix__) || defined(__APPLE__)
+        if (p->fd[i] >= 0) close(p->fd[i]);
+#endif
+        p->fd[i] = -1;
+    }
+    p->opened = 0;
+}
+
+static MU_BENCH__UNUSED int mu_bench_pmu_open(mu_bench_pmu *p)
+{
+    int i;
+
+    memset(p, 0, sizeof *p);
+    for (i = 0; i < MU_BENCH_PMU_COUNT; ++i) p->fd[i] = -1;
+
+#if MU_BENCH_HAS_PMU
+    {
+        static const uint32_t configs[MU_BENCH_PMU_COUNT] = {
+            PERF_COUNT_HW_CPU_CYCLES,
+            PERF_COUNT_HW_INSTRUCTIONS,
+            PERF_COUNT_HW_BRANCH_INSTRUCTIONS,
+            PERF_COUNT_HW_BRANCH_MISSES,
+            PERF_COUNT_HW_CACHE_REFERENCES,
+            PERF_COUNT_HW_CACHE_MISSES
+        };
+
+        for (i = 0; i < MU_BENCH_PMU_COUNT; ++i)
+        {
+            struct perf_event_attr attr;
+            long                  fd;
+
+            memset(&attr, 0, sizeof attr);
+            attr.type           = PERF_TYPE_HARDWARE;
+            attr.size           = sizeof attr;
+            attr.config         = configs[i];
+            attr.disabled       = 1;   /* enabled around the timed samples */
+            attr.exclude_kernel = 1;
+            attr.exclude_hv     = 1;
+
+            fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+            if (fd < 0) continue;
+            p->fd[i]    = (int)fd;
+            p->valid[i] = 1;
+            p->opened   = 1;
+        }
+    }
+#endif
+    return p->opened;
+}
+
+static MU_BENCH__UNUSED void mu_bench_pmu_start(mu_bench_pmu *p)
+{
+#if MU_BENCH_HAS_PMU
+    int i;
+
+    for (i = 0; i < MU_BENCH_PMU_COUNT; ++i)
+    {
+        if (!p->valid[i]) continue;
+        (void)ioctl(p->fd[i], PERF_EVENT_IOC_RESET, 0);
+        (void)ioctl(p->fd[i], PERF_EVENT_IOC_ENABLE, 0);
+    }
+#else
+    (void)p;
+#endif
+}
+
+static MU_BENCH__UNUSED void mu_bench_pmu_stop(mu_bench_pmu *p)
+{
+#if MU_BENCH_HAS_PMU
+    int i;
+
+    for (i = 0; i < MU_BENCH_PMU_COUNT; ++i)
+    {
+        uint64_t v = 0;
+
+        if (!p->valid[i]) continue;
+        (void)ioctl(p->fd[i], PERF_EVENT_IOC_DISABLE, 0);
+        if (read(p->fd[i], &v, sizeof v) == (ssize_t)sizeof v) p->value[i] = v;
+    }
+#else
+    (void)p;
 #endif
 }
 
@@ -314,8 +526,19 @@ static MU_BENCH__UNUSED double mu_bench__batch(mu_bench_entry *e, uint64_t iters
     return (t1 - t0) / (double)iters;
 }
 
+static MU_BENCH__UNUSED double mu_bench__pmu_per_op(const mu_bench_entry *e, int which)
+{
+    return (e->total_ops > 0.0) ? (double)e->pmu_value[which] / e->total_ops : 0.0;
+}
+
+static MU_BENCH__UNUSED double mu_bench__pmu_pct(const mu_bench_entry *e, int num, int den)
+{
+    return (e->pmu_value[den] != 0u)
+        ? 100.0 * (double)e->pmu_value[num] / (double)e->pmu_value[den] : 0.0;
+}
+
 static MU_BENCH__UNUSED void mu_bench_run_one(mu_bench_entry *e, double target_ns, int samples,
-                             double conf_threshold, int csv, FILE *csvf)
+                             double conf_threshold, int csv, FILE *csvf, int use_pmu)
 {
     uint64_t iters;
     double   s[MU_BENCH_MAX_SAMPLES];
@@ -339,10 +562,53 @@ static MU_BENCH__UNUSED void mu_bench_run_one(mu_bench_entry *e, double target_n
      * to reach steady state before a sample counts. */
     for (warm = 0; warm < 3; ++warm) (void)mu_bench__batch(e, iters);
 
-    /* The call goes through a function pointer, which is itself a compiler
-     * barrier against hoisting the work out of the timed region. */
-    for (n = 0; n < samples && n < MU_BENCH_MAX_SAMPLES; ++n)
-        s[n] = mu_bench__batch(e, iters);
+    {
+        mu_bench_os_counters os0, os1;
+        mu_bench_pmu        pmu;
+
+        memset(&pmu, 0, sizeof pmu);
+        if (use_pmu) (void)mu_bench_pmu_open(&pmu);
+
+        (void)mu_bench_os_counters_now(&os0);
+        mu_bench_pmu_start(&pmu);
+
+        /* The call goes through a function pointer, which is itself a
+         * compiler barrier against hoisting the work out of the timed region. */
+        for (n = 0; n < samples && n < MU_BENCH_MAX_SAMPLES; ++n)
+            s[n] = mu_bench__batch(e, iters);
+
+        mu_bench_pmu_stop(&pmu);
+        (void)mu_bench_os_counters_now(&os1);
+
+        e->total_ops = (double)iters * (double)n;
+
+        e->os_valid = os0.valid && os1.valid;
+        if (e->os_valid)
+        {
+            e->minor_faults = os1.minor_faults - os0.minor_faults;
+            e->major_faults = os1.major_faults - os0.major_faults;
+            e->max_rss_kb   = os1.max_rss_kb;
+        }
+
+        if (use_pmu)
+        {
+            int i;
+
+            for (i = 0; i < MU_BENCH_PMU_COUNT; ++i)
+            {
+                e->pmu_valid[i] = pmu.valid[i];
+                e->pmu_value[i] = pmu.value[i];
+            }
+            if (!pmu.opened && !mu_bench__pmu_warned)
+            {
+                fprintf(stderr,
+                        "mu_bench: PMU counters unavailable "
+                        "(check perf_event_paranoid); continuing without them\n");
+                mu_bench__pmu_warned = 1;
+            }
+            mu_bench_pmu_close(&pmu);
+        }
+    }
 
     {
         double sorted[MU_BENCH_MAX_SAMPLES];
@@ -362,17 +628,57 @@ static MU_BENCH__UNUSED void mu_bench_run_one(mu_bench_entry *e, double target_n
 
         mu_bench__fmt_ns(e->median_ns, med, sizeof med);
         mu_bench__fmt_ns(e->min_ns, mn, sizeof mn);
-        printf("[%s] %s.%s  med %s  min %s  ci99 +-%.2f%%  cv %.1f%%  %.2f Mop/s\n",
+        printf("[%s] %s.%s  med %s  min %s  ci99 +-%.2f%%  cv %.1f%%  %.2f Mop/s",
                unstable ? "UNSTABLE" : "       OK",
                e->suite, e->name, med, mn, e->conf_pct, e->cv_pct, e->ops_per_sec / 1e6);
+
+        if (e->os_valid)
+            printf("  pf %llu/%llu",
+                   (unsigned long long)e->minor_faults,
+                   (unsigned long long)e->major_faults);
+
+        if (use_pmu && e->pmu_valid[MU_BENCH_PMU_CYCLES])
+            printf("  cyc/op %.2f", mu_bench__pmu_per_op(e, MU_BENCH_PMU_CYCLES));
+        if (use_pmu && e->pmu_valid[MU_BENCH_PMU_INSTRUCTIONS])
+            printf("  ins/op %.2f", mu_bench__pmu_per_op(e, MU_BENCH_PMU_INSTRUCTIONS));
+        if (use_pmu && e->pmu_valid[MU_BENCH_PMU_CYCLES] &&
+            e->pmu_value[MU_BENCH_PMU_CYCLES] != 0u)
+            printf("  ipc %.2f",
+                   (double)e->pmu_value[MU_BENCH_PMU_INSTRUCTIONS] /
+                   (double)e->pmu_value[MU_BENCH_PMU_CYCLES]);
+        if (use_pmu && e->pmu_valid[MU_BENCH_PMU_BRANCHES] &&
+            e->pmu_value[MU_BENCH_PMU_BRANCHES] != 0u)
+            printf("  bmiss %.2f%%",
+                   mu_bench__pmu_pct(e, MU_BENCH_PMU_BRANCH_MISSES,
+                                     MU_BENCH_PMU_BRANCHES));
+        if (use_pmu && e->pmu_valid[MU_BENCH_PMU_CACHE_REFS] &&
+            e->pmu_value[MU_BENCH_PMU_CACHE_REFS] != 0u)
+            printf("  cmiss %.2f%%",
+                   mu_bench__pmu_pct(e, MU_BENCH_PMU_CACHE_MISSES,
+                                     MU_BENCH_PMU_CACHE_REFS));
+        printf("\n");
+
         if (unstable) mu_bench__reg.failed = 1;
     }
 
     if (csv && csvf)
-        fprintf(csvf, "%s,%s,%.6f,%.6f,%.6f,%.6f,%.3f,%.3f,%llu\n",
+        fprintf(csvf, "%s,%s,%.6f,%.6f,%.6f,%.6f,%.3f,%.3f,%llu,%.0f,%.0f,%.0f,%.4f,%.4f,%.4f,%.4f\n",
                 e->suite, e->name, e->median_ns, e->min_ns, e->max_ns,
                 e->mean_ns, e->conf_pct, e->cv_pct,
-                (unsigned long long)e->iterations);
+                (unsigned long long)e->iterations,
+                e->os_valid ? (double)e->minor_faults : 0.0,
+                e->os_valid ? (double)e->major_faults : 0.0,
+                (double)e->max_rss_kb,
+                e->pmu_valid[MU_BENCH_PMU_CYCLES]
+                    ? mu_bench__pmu_per_op(e, MU_BENCH_PMU_CYCLES) : 0.0,
+                e->pmu_valid[MU_BENCH_PMU_INSTRUCTIONS]
+                    ? mu_bench__pmu_per_op(e, MU_BENCH_PMU_INSTRUCTIONS) : 0.0,
+                e->pmu_valid[MU_BENCH_PMU_BRANCHES]
+                    ? mu_bench__pmu_pct(e, MU_BENCH_PMU_BRANCH_MISSES,
+                                        MU_BENCH_PMU_BRANCHES) : 0.0,
+                e->pmu_valid[MU_BENCH_PMU_CACHE_REFS]
+                    ? mu_bench__pmu_pct(e, MU_BENCH_PMU_CACHE_MISSES,
+                                        MU_BENCH_PMU_CACHE_REFS) : 0.0);
 }
 
 static MU_BENCH__UNUSED void mu_bench__fmt_ns(double ns, char *buf, size_t cap)
@@ -388,7 +694,7 @@ static MU_BENCH__UNUSED int mu_bench_main(int argc, char **argv)
     double      target_ns = MU_BENCH_TARGET_NS;
     double      conf = MU_BENCH_CONFIDENCE_PCT;
     int         samples = MU_BENCH_SAMPLES;
-    int         list = 0, i;
+    int         list = 0, use_pmu = 0, i;
     FILE       *csvf = NULL;
 
     for (i = 1; i < argc; ++i)
@@ -403,7 +709,8 @@ static MU_BENCH__UNUSED int mu_bench_main(int argc, char **argv)
                    "  --csv=<path>          write results as CSV\n"
                    "  --target=<ms>         time per batch (default %.0f ms)\n"
                    "  --samples=<n>         batches per benchmark (default %d)\n"
-                   "  --confidence=<pct>    UNSTABLE cutoff (default %.1f%%)\n",
+                   "  --confidence=<pct>    UNSTABLE cutoff (default %.1f%%)\n"
+                   "  --pmu                 also report hardware counters (Linux)\n",
                    argv[0], target_ns / 1e6, samples, conf);
             return 0;
         }
@@ -413,6 +720,7 @@ static MU_BENCH__UNUSED int mu_bench_main(int argc, char **argv)
         else if (!strncmp(a, "--target=", 9))       target_ns = atof(a + 9) * 1e6;
         else if (!strncmp(a, "--samples=", 10))     samples = atoi(a + 10);
         else if (!strncmp(a, "--confidence=", 13))  conf = atof(a + 13);
+        else if (!strcmp(a, "--pmu"))               use_pmu = 1;
         else
         {
             fprintf(stderr, "mu_bench: unknown option '%s' (try --help)\n", a);
@@ -435,7 +743,9 @@ static MU_BENCH__UNUSED int mu_bench_main(int argc, char **argv)
             fprintf(stderr, "mu_bench: cannot write '%s'\n", csv_path);
             return 2;
         }
-        fprintf(csvf, "suite,name,median_ns,min_ns,max_ns,mean_ns,ci99_pct,cv_pct,iterations\n");
+        fprintf(csvf, "suite,name,median_ns,min_ns,max_ns,mean_ns,ci99_pct,cv_pct,iterations,"
+                      "minor_faults,major_faults,max_rss_kb,"
+                      "cycles_per_op,instr_per_op,branch_miss_pct,cache_miss_pct\n");
     }
 
     printf("[==========] %d benchmark(s) on %s\n", mu_bench__reg.count, mu_bench__cpu());
@@ -444,10 +754,17 @@ static MU_BENCH__UNUSED int mu_bench_main(int argc, char **argv)
         mu_bench_entry *e = &mu_bench__reg.entries[i];
 
         if (!mu_bench__matches(e, filter)) continue;
-        mu_bench_run_one(e, target_ns, samples, conf, csv_path != NULL, csvf);
+        mu_bench_run_one(e, target_ns, samples, conf, csv_path != NULL, csvf, use_pmu);
     }
-    printf("[==========] %d ran, %s\n", mu_bench__reg.count,
-           mu_bench__reg.failed ? "FAILED (unstable measurement)" : "PASSED");
+    {
+        mu_bench_os_counters end;
+
+        printf("[==========] %d ran, %s", mu_bench__reg.count,
+               mu_bench__reg.failed ? "FAILED (unstable measurement)" : "PASSED");
+        if (mu_bench_os_counters_now(&end))
+            printf("  rss %.1f MiB", (double)end.max_rss_kb / 1024.0);
+        printf("\n");
+    }
 
     if (csvf) fclose(csvf);
     return mu_bench__reg.failed ? 1 : 0;
