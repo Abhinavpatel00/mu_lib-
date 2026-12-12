@@ -45,7 +45,7 @@ Standalone opt-in subsystems not included by `mu.h`:
 ```
 
 Standalone-capable headers that are also included in `mu.h` (for direct single-header includes):
-`mu_skiplist.h`, `mu_dlist.h`, `mu_bplus_tree.h`, `mu_stable_vec.h`, `mu_handle_pool.h`, `mu_columnar.h`, `mu_compress.h`, `mu_dbvh.h`, `mu_eytzinger.h`, `mu_four_heap.h`, `mu_timer_wheel.h`, `mu_xor_filter.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_bignum.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
+`mu_skiplist.h`, `mu_dlist.h`, `mu_bplus_tree.h`, `mu_stable_vec.h`, `mu_handle_pool.h`, `mu_columnar.h`, `mu_compress.h`, `mu_dbvh.h`, `mu_eytzinger.h`, `mu_four_heap.h`, `mu_timer_wheel.h`, `mu_net.h` (POSIX LAN sockets, poll-based), `mu_xor_filter.h`, `mu_scope_stack.h`, `mu_log.h`, `mu_shapes.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_ccd.h`, `mu_bvh.h`, `mu_kdtree.h`, `mu_rtree.h`, `mu_loose_octree.h`, `mu_geom_extra.h`, `mu_spatial_hash.h`, `mu_spatial_grid3.h`, `mu_spatial_hash3.h`, `mu_sparse_voxel_grid.h`, `mu_svo.h`, `mu_voxel_dag.h`, `mu_sdf_volume.h`, `mu_vdb_tree.h`, `mu_easing.h`, `mu_time.h`, `mu_fixed.h`, `mu_bignum.h`, `mu_save.h`, `mu_input.h` (and `mu/mu_bench.h` intentionally left out of `mu.h` as a one-TU harness).
 
 `mu/mu_grid.h` is the chunked tile container and owns the `mu_grid_*` namespace.
 `mu/mu_spatial_hash.h` owns the distinct `mu_spatial_hash2_*` namespace. The

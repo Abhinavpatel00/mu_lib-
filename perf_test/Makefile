@@ -472,6 +472,13 @@ time-bench: bench_time
 bench_time: bench_time.c ../mu/mu_time.h ../mu/mu_bench.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_time.c -lm
 
+# ---- networking (mu/mu_net.h): loopback host/guest gate ------------------
+net-test: test_net
+	./test_net
+
+test_net: test_net.c ../mu/mu_net.h ../mu/mu_macros.h ../mu/mu_common.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_net.c
+
 time-pairs: bench_time
 	taskset -c 0 ./bench_time --pairs
 
@@ -480,7 +487,7 @@ clean:
 	      test_math bench_math results_math.csv test_fast_math bench_fast_math test_alloc_stats $(DS_TESTS) bench_intrusive bench_normals bench_wfc test_dod_phase3_5 \
 	      test_shapes test_spline test_morph2d test_ccd test_spatial test_spatial_hash2 test_spatial_hash3 test_sparse_voxel test_geom_extra test_kdtree test_rtree test_loose_octree test_svo test_sdf_volume test_voxel_dag bench_spatial bench_shapes bench_shapes_vs_par test_easing bench_easing bench_easing_vs_par \
 	      test_roguelike bench_roguelike test_noise bench_noise test_allocators \
-      bench_allocators bench_allocators_big test_time bench_time \
+      bench_allocators bench_allocators_big test_time bench_time test_net \
       test_offset test_offset_lookahead bench_offset bench_offset_ff bench_offset_la \
       test_fixed test_fixed_nolibm test_fixed_o0 test_fixed_o2 test_fixed_o3 bench_fixed \
       test_save test_save_nohw bench_save

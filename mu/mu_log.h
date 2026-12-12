@@ -496,13 +496,25 @@ MU_SLOG__UNUSED static void log_message(log_logger *lg,
 
 #ifdef __ANDROID__
 #  include <android/log.h>
-#  define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO,  MU_LOG_TAG, __VA_ARGS__))
-#  define LOGW(...) ((void)__android_log_print(ANDROID_LOG_WARN,  MU_LOG_TAG, __VA_ARGS__))
-#  define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, MU_LOG_TAG, __VA_ARGS__))
+#  ifndef LOGI
+#    define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO,  MU_LOG_TAG, __VA_ARGS__))
+#  endif
+#  ifndef LOGW
+#    define LOGW(...) ((void)__android_log_print(ANDROID_LOG_WARN,  MU_LOG_TAG, __VA_ARGS__))
+#  endif
+#  ifndef LOGE
+#    define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, MU_LOG_TAG, __VA_ARGS__))
+#  endif
 #else
-#  define LOGI(...) ((void)(printf(__VA_ARGS__), putchar('\n')))
-#  define LOGW(...) ((void)(printf(__VA_ARGS__), putchar('\n')))
-#  define LOGE(...) ((void)(fprintf(stderr, __VA_ARGS__), fputc('\n', stderr)))
+#  ifndef LOGI
+#    define LOGI(...) ((void)(printf(__VA_ARGS__), putchar('\n')))
+#  endif
+#  ifndef LOGW
+#    define LOGW(...) ((void)(printf(__VA_ARGS__), putchar('\n')))
+#  endif
+#  ifndef LOGE
+#    define LOGE(...) ((void)(fprintf(stderr, __VA_ARGS__), fputc('\n', stderr)))
+#  endif
 #endif
 
 #endif /* MU_SIMPLE_LOG_H */

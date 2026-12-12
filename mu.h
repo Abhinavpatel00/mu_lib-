@@ -81,6 +81,7 @@
 #include "mu/mu_xor_filter.h"
 #include "mu/mu_four_heap.h"
 #include "mu/mu_timer_wheel.h"
+#include "mu/mu_net.h" /* POSIX LAN networking (Linux/Android), poll-based */
 #include "mu/mu_fast_codec.h"
 #include "mu/mu_bplus_tree.h"
 #include "mu/mu_stable_vec.h"

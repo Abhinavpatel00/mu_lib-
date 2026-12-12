@@ -31,7 +31,7 @@ same two skills drive the new `src/vk_v2.h` (§16–§19) and the audit in
 
 | Module | What it gives you | Depends on |
 |---|---|---|
-| `common.slang` | constants, saturate/remap, `mu_mad`/`mu_mads`/`mu_round_bias`, `mu_rcp`, sign tests/bit ops, safe division, multiply-form powers, fast `atan2`/`sincos`, sRGB, PCG hashes, IGN, 4×4 Bayer, Hammersley | — |
+| `common.slang` | constants, saturate/remap, `mu_mad`/`mu_mads`/`mu_round_bias`, `mu_rcp`, sign tests/bit ops, safe division, multiply-form powers, fast `atan2`/`sincos`, sRGB, Oklab (`mu_srgb_to_oklab`/`mu_oklab_to_srgb`/`mu_oklab_mix`), PCG hashes, IGN, 4×4 Bayer, Hammersley | — |
 | `packing.slang` | bitfields, 4×8 / 2×16 / half2 words, snorm16, byte swap, aligned `ByteAddressBuffer` load | `common` |
 | `quantize.slang` | unorm/snorm quantizers, RGBA8/RGB10A2, octahedral normals, RGBM/RGBD/RGBE/LogLuv, depth/velocity/yaw packing, cel bands, packed vertex + G-buffer recipes | `packing` |
 | `brdf_util.slang` | perceptual↔alpha roughness, Duff branchless ONB, TBN (+ `mu_tbn_unit`), cosine/sphere/GGX/VNDF sampling, PDFs, golden-angle hemisphere, mip-from-solid-angle | `common` |
@@ -129,9 +129,9 @@ Reproduce with:
 mkdir -p /tmp/tools && cd /tmp/tools
 curl -sL https://github.com/shader-slang/slang/releases/download/v2026.21/slang-2026.21-linux-x86_64.tar.gz | tar xz
 export PATH=/tmp/tools/bin:$PATH
-cd /home/user/mu_gfx_new
-python3 shaders/mu/tests/measure.py
-python3 shaders/mu/tests/validate_math.py
+cd mu_lib
+python3 mu/shaders/tests/measure.py
+python3 mu/shaders/tests/validate_math.py
 ```
 
 `net` = ops inside the entry point minus the baseline `b[0] = float4(x);`
@@ -231,6 +231,23 @@ Other measured module deltas (before → after, same harness):
 `mu_atan2_fast` **19 → 17**, `mu_srgb_to_linear_approx` **6 → 4**,
 `mu_tonemap_uchimura` **26 → 24**, `mu_tonemap_agx` **47 → 40**.
 
+**Oklab helpers** (standalone probe, same `-O3`, baseline subtracted, runtime
+input so nothing folds):
+
+| helper | net ops | `Pow` | notes |
+|---|---:|---:|---|
+| `mu_linear_to_oklab` | 41 | 3 | three `cbrt` = `Pow(x,1/3)`, one quarter-rate lane each |
+| `mu_oklab_to_linear` | **16** | 0 | three cubes = two FMul each |
+| `mu_srgb_to_oklab` | 52 | 5 | adds the two-Pow sRGB decode |
+| `mu_oklab_to_srgb` | **28** | 2 | adds the two-Pow sRGB encode |
+
+The point is not that these are cheap per pixel; it is that they should not be
+in a per-pixel gradient at all. A three-stop gradient that converts both
+endpoints and the result per pixel pays the forward conversion twice. Convert
+the palette **once** (CPU or another shader) and keep only `oklab_to_linear`
+plus one sRGB encode: 16 + 2 `Pow` lanes instead of ~41 × 2 + 28 × 2. The
+`common.slang` comment states this contract next to the functions.
+
 **Scope.** These are net SPIR-V body ops. SPIR-V cannot price registers or the
 final ISA: `OpExtInst` and `OpGroupNonUniform*` hide multi-instruction
 expansions. The VGPR/wave count and ACO listing still require
@@ -240,8 +257,8 @@ measurement**, not a claim made here. No speedup percentages are claimed.
 ### Regression check
 
 ```sh
-cd shaders
-slangc mu/tests/probe.slang -target spirv -entry cs -stage compute -O3 -I . -o /tmp/mu_probe.spv
+cd mu/shaders          # this directory
+slangc tests/probe.slang -target spirv -entry cs -stage compute -O3 -I . -o /tmp/mu_probe.spv
 spirv-dis /tmp/mu_probe.spv | grep -E 'OpBranch|OpPhi|OpSelectionMerge|OpLoopMerge'
 ```
 
@@ -249,7 +266,7 @@ Only the SDF marchers should appear. Any `slangc` warning is a failure.
 
 ### Numerical validation
 
-`python3 shaders/mu/tests/validate_math.py` checks the math independently of
+`python3 tests/validate_math.py` checks the math independently of
 the compiler (no `slangc` needed). Measured:
 
 | check | result |

@@ -217,6 +217,56 @@ float3 mu_srgb_to_linear_approx(float3 c)
 float3 mu_linear_to_srgb_fast(float3 c) { return exp2(log2(max(mu_saturate(c), MU_EPS_SQ)) * (1.0 / 2.2)); }
 float3 mu_srgb_to_linear_fast(float3 c) { return exp2(log2(max(mu_saturate(c), MU_EPS_SQ)) * 2.2); }
 
+/* ---------------------------------------------------------------- Oklab */
+/* Bjorn Ottosson's perceptual space. Cost ledger, because this is the one
+ * colour operation that is easy to put in a per-pixel gradient loop:
+ *   linear -> Oklab : 3 cbrt = 3 Pow(x,1/3), 3 quarter-rate lane ops
+ *   Oklab  -> linear: 3 cubes = 6 FMul, all full rate
+ *   sRGB   -> linear: 2 quarter-rate lane ops (mu_srgb_to_linear_fast)
+ * A three-stop gradient that converts both endpoints and the result per pixel
+ * spends ~24 quarter-rate lane ops. Convert the palette ONCE (CPU/UBO) and
+ * keep only oklab_to_linear + one sRGB encode in the shader; that is 3+3.
+ * Precompute with mu_srgb_to_oklab() at frame-build time, then mix and call
+ * mu_oklab_to_srgb() once. */
+float3 mu_linear_to_oklab(float3 c)
+{
+    float l = dot(c, float3(0.4122214708, 0.5363325363, 0.0514459929));
+    float m = dot(c, float3(0.2119034982, 0.6806995451, 0.1073969566));
+    float s = dot(c, float3(0.0883024619, 0.2817188376, 0.6299787005));
+    l = pow(max(l, MU_EPS), 1.0 / 3.0);   /* cbrt: 1 Pow per lane */
+    m = pow(max(m, MU_EPS), 1.0 / 3.0);
+    s = pow(max(s, MU_EPS), 1.0 / 3.0);
+    return float3(
+        dot(float3(l, m, s), float3( 0.2104542553,  0.7936177850, -0.0040720468)),
+        dot(float3(l, m, s), float3( 1.9779984951, -2.4285922050,  0.4505937099)),
+        dot(float3(l, m, s), float3( 0.0259040371,  0.7827717662, -0.8086757660)));
+}
+
+float3 mu_oklab_to_linear(float3 c)
+{
+    float l_ = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+    float m_ = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+    float s_ = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+    float l = mu_pow3(l_);                 /* cube: two FMul, full rate */
+    float m = mu_pow3(m_);
+    float s = mu_pow3(s_);
+    return float3(
+        dot(float3(l, m, s), float3(+4.0767416621, -3.3077115913, 0.2309699292)),
+        dot(float3(l, m, s), float3(-1.2684380046,  2.6097574011, -0.3413193965)),
+        dot(float3(l, m, s), float3(-0.0041960863, -0.7034186147, 1.7076147010)));
+}
+
+float3 mu_srgb_to_oklab(float3 c) { return mu_linear_to_oklab(mu_srgb_to_linear_fast(c)); }
+float3 mu_oklab_to_srgb(float3 c) { return mu_linear_to_srgb_fast(mu_oklab_to_linear(c)); }
+
+/* Per-pixel mix of two sRGB colours. Correct and branch-free, but it pays the
+ * forward conversion twice; use it only where the endpoints are not already
+ * available in Oklab (a constant pair is folded by the front end). */
+float3 mu_oklab_mix(float3 a_srgb, float3 b_srgb, float t)
+{
+    return mu_oklab_to_srgb(lerp(mu_srgb_to_oklab(a_srgb), mu_srgb_to_oklab(b_srgb), t));
+}
+
 /* Lift / gamma / gain, branch-free. */
 float3 mu_lift_gamma_gain(float3 c, float3 lift, float3 gain, float gamma)
 {

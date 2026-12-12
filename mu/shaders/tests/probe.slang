@@ -5,8 +5,8 @@
  *    (b) every public function type-checks and lowers to SPIR-V,
  *    (c) no helper introduces control flow when it promises not to.
  *
- *  Verified with:
- *    cd shaders && slangc mu/tests/probe.slang -target spirv -entry cs \
+ *  Verified with (run from the mu/shaders directory):
+ *    slangc tests/probe.slang -target spirv -entry cs \
  *        -stage compute -O3 -I . -o /tmp/mu_probe.spv
  *    spirv-dis /tmp/mu_probe.spv | grep -E 'OpBranch|OpPhi|OpSelectionMerge'
  *
@@ -18,34 +18,34 @@
  *  constant-folding the entire probe away, which would make the op counts in
  *  README.md meaningless.
  * ==========================================================================*/
-#include "mu/common.slang"
-#include "mu/packing.slang"
-#include "mu/quantize.slang"
-#include "mu/brdf_util.slang"
-#include "mu/lighting.slang"
-#include "mu/toon.slang"
-#include "mu/shadows.slang"
-#include "mu/noise.slang"
-#include "mu/proc_noise.slang"
-#include "mu/proc_model.slang"
-#include "mu/proc_texture.slang"
-#include "mu/proc_patterns.slang"
-#include "mu/proc_clouds.slang"
-#include "mu/proc_ca.slang"
-#include "mu/proc_voronoi.slang"
-#include "mu/proc_shapes.slang"
-#include "mu/proc_curves.slang"
-#include "mu/proc_blue_noise.slang"
-#include "mu/proc_terrain.slang"
-#include "mu/proc_flowmap.slang"
-#include "mu/sdf.slang"
-#include "mu/post.slang"
-#include "mu/dispatch.slang"
-#include "mu/wave.slang"
-#include "mu/fp16.slang"
-#include "mu/format.slang"
-#include "mu/dof.slang"
-#include "mu/stylized.slang"
+#include "common.slang"
+#include "packing.slang"
+#include "quantize.slang"
+#include "brdf_util.slang"
+#include "lighting.slang"
+#include "toon.slang"
+#include "shadows.slang"
+#include "noise.slang"
+#include "proc_noise.slang"
+#include "proc_model.slang"
+#include "proc_texture.slang"
+#include "proc_patterns.slang"
+#include "proc_clouds.slang"
+#include "proc_ca.slang"
+#include "proc_voronoi.slang"
+#include "proc_shapes.slang"
+#include "proc_curves.slang"
+#include "proc_blue_noise.slang"
+#include "proc_terrain.slang"
+#include "proc_flowmap.slang"
+#include "sdf.slang"
+#include "post.slang"
+#include "dispatch.slang"
+#include "wave.slang"
+#include "fp16.slang"
+#include "format.slang"
+#include "dof.slang"
+#include "stylized.slang"
 
 Texture2D<float4>         g_dof_tex;
 

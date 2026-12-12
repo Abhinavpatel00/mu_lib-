@@ -2,7 +2,7 @@
 """Measure the mu shader library's emitted SPIR-V. Run from anywhere:
 
     export PATH=/tmp/tools/bin:$PATH      # slangc 2026.21
-    python3 shaders/mu/tests/measure.py
+    python3 mu/shaders/tests/measure.py
 
 It writes one tiny translation unit per case, compiles with `slangc -O3`,
 disassembles with `spirv-dis` (or falls back to `slangc -target spirv-asm`
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SLANGC = shutil.which("slangc")
 DIS = shutil.which("spirv-dis")
 # Slang can emit SPIR-V assembly directly. Its raw form is "<lineno>:<op>"
@@ -39,12 +39,12 @@ def normalise_asm(text):
         out.append(line)
     return "\n".join(out)
 
-HEADER = ('#include "mu/common.slang"\n#include "mu/quantize.slang"\n'
-         '#include "mu/lighting.slang"\n#include "mu/toon.slang"\n'
-         '#include "mu/shadows.slang"\n#include "mu/noise.slang"\n'
-         '#include "mu/sdf.slang"\n#include "mu/post.slang"\n'
-         '#include "mu/dispatch.slang"\n#include "mu/wave.slang"\n'
-         '#include "mu/fp16.slang"\n#include "mu/format.slang"\n')
+HEADER = ('#include "common.slang"\n#include "quantize.slang"\n'
+         '#include "lighting.slang"\n#include "toon.slang"\n'
+         '#include "shadows.slang"\n#include "noise.slang"\n'
+         '#include "sdf.slang"\n#include "post.slang"\n'
+         '#include "dispatch.slang"\n#include "wave.slang"\n'
+         '#include "fp16.slang"\n#include "format.slang"\n')
 TEX_DECLS = ('Texture2D<float> g_depth;\nSamplerComparisonState g_cmp;\n'
              'SamplerState g_samp;\n')
 
@@ -205,7 +205,7 @@ def main():
 
     print()
     # Whole-library regression probe.
-    probe = os.path.join(ROOT, "mu", "tests", "probe.slang")
+    probe = os.path.join(ROOT, "tests", "probe.slang")
     with tempfile.TemporaryDirectory() as tmp:
         text = disassemble(probe, tmp, "probe")
         ops = body_ops(text)
