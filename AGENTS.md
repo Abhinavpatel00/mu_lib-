@@ -111,6 +111,11 @@ layout.
     functions are often better: they read top to bottom with their state in
     view. A helper called from one place, or split off only because the
     function was long, is a cost (§12.6).
+16. **Name the value, not the number.** A literal that encodes a decision —
+    speed, size, threshold, timeout, capacity, alpha, colour channel — gets a
+    name. Prefer `static const`; reserve macros for preprocessor tokens and
+    multi-token literals (§12.13). An unnamed literal is a decision the next
+    reader has to reverse-engineer.
 
 ---
 
@@ -1962,6 +1967,73 @@ For shipping desktop release builds:
 - **Profile-Guided Optimization (`-fprofile-generate` -> run benchmark/replay -> `-fprofile-use`):** Gives **+5%–15%** across branch-heavy compilers/engines by measuring real branch probabilities and hot/cold call edges.
 - **Post-Link Binary Layout (`llvm-bolt` / `Propeller`):** Reorders basic blocks and functions using hardware LBR (Last Branch Record) samples to slash L1i and ITLB misses by **+8%–15%** on large codebases (used on Linux kernel, Clang, and Chrome).
 
+### 12.13 Name the value, not the number (no magic numbers)
+
+A numeric literal is acceptable when it is genuinely structural: `0`, `1`,
+`-1`, `0.5f` as a midpoint, an index, a bit position, or a literal that is
+part of a self-describing formula. Everything else that encodes a **decision**
+gets a name:
+
+- gameplay tuning: gravity, jump impulse, spawn gaps, probabilities, cooldowns;
+- presentation tuning: sprite sizes, parallax factors, alphas, glow radii;
+- thresholds: night mask cutoff, cull padding, shake clamp;
+- capacities, table sizes, bit masks, socket ports, save flags.
+
+**Default: `static const`.** It has a type, obeys scope and linkage rules, is
+visible to the debugger, cannot be accidentally redefined, and lets the
+compiler fold the value exactly like a macro. Put it next to the subsystem it
+tunes (or in one clearly-labelled tuning block at the top of the file), not in
+an unrelated header.
+
+```c
+/* one place to read the design knobs */
+static const float NIGHT_LAMP_HALO_ALPHA = 0.28f;
+static const float NIGHT_LAMP_CORE_ALPHA = 0.95f;
+static const int   NIGHT_FIREFLY_COUNT   = 16;
+
+if (night_mask > NIGHT_MIN_VISIBLE) { ... }
+```
+
+**Use a macro when `static const` cannot do the job:**
+
+1. **Preprocessor context** — array bounds, designated-initializer indices,
+   `#if`, case labels, token pasting:
+   ```c
+   #define MAX_BODIES 4096u
+   static float px[MAX_BODIES];
+   #define SPRITE_ID(name) SPR_##name
+   ```
+2. **Multi-token literals** — an RGB triple passed as three arguments. C can
+   pass a struct by value but not splat one into three parameters, so a
+   comma-separated macro is the honest tool:
+   ```c
+   #define UI_GOLD_RGB 0.99f, 0.78f, 0.30f
+   push_box(card, ..., UI_GOLD_RGB, 1.0f, ...);
+   ```
+   Name the macro `_RGB`/`_RGBA` so the expansion is obvious at the call site.
+3. **Compile-time contract** — a value that must be a constant expression for
+   `MU_STATIC_ASSERT`, alignment, or a bit width.
+
+Rules of thumb:
+
+- Do **not** create a constant for every `0.0f`/`1.0f`; interpolation endpoints
+  and identity values are already readable.
+- Do **not** move a value away from its context just to collect constants.
+  A 40-line block's local `static const` is better than a global soup.
+- Do **not** name the same literal twice with different meanings. If two
+  systems share a number by coincidence, give each its own name so one can
+  change without the other.
+- Keep the name specific: `NIGHT_LAMP_CORE_ALPHA`, not `ALPHA2`; `PLAT_MAX_GAP`,
+  not `MAX`.
+- Change one layer at a time: introducing a constant must be a pure rename of
+  the value (same type, same rounding), then re-measure if the value is in a
+  hot path. Named constants should cost exactly zero at run time.
+
+**Why this matters for AI agents too:** a literal has no retrieval surface.
+`NIGHT_LAMP_CORE_ALPHA` can be grepped, cited in a changelog, and compared
+across files; `0.95f` cannot. Named values make the design reviewable without
+re-deriving intent from the surrounding arithmetic.
+
 ---
 
 ## 13. `mylib` (`mu`) — the standard library. Use it.
@@ -2218,6 +2290,8 @@ READABILITY
 [ ] No helper with a single call site; no function split only for length.
 [ ] Setup code is straight-line: failures are fatal where they happen, callers do not re-check.
 [ ] No null check or `if` that cannot fire in a working build (assert instead).
+[ ] No magic numbers: tunables, thresholds, capacities and colours are named
+    (`static const` by default; macro only for preprocessor/multi-token use).
 
 PROCESS
 [ ] Before/after measurements exist (MU_SCOPE_TIMER or profiler).

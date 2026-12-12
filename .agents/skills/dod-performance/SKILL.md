@@ -144,6 +144,39 @@ Answer, in writing if the task is non-trivial:
 9. No per-frame heap churn — arena-rewind or reuse.
 10. No `int` in serialized/on-disk/network structures — fixed-width ints.
 11. No new container/allocator in engine code: **extend `mylib` instead**.
+12. No unnamed tuning literal — speed, size, threshold, capacity, bit mask,
+    colour channel and probability get a name. `static const` by default;
+    macros only for preprocessor context or multi-token literals. A literal is
+    a design decision the next reader has to reverse-engineer, and it has no
+    grep/refactor surface. The rewrite is value-preserving, so it cannot cost
+    run time; re-measure only if the surrounding code changes.
+
+### Naming a value without changing behavior
+
+```c
+/* before: intent lives only in the reviewer's head */
+if (night > 0.01f) glow(head, 52.0f, 0.28f, 0.95f);
+
+/* after: intent is greppable and reviewable */
+static const float NIGHT_MIN_VISIBLE = 0.01f;
+static const float LAMP_HALO_SIZE    = 52.0f;
+static const float LAMP_HALO_ALPHA   = 0.28f;
+static const float LAMP_CORE_ALPHA   = 0.95f;
+if (night > NIGHT_MIN_VISIBLE) glow(head, LAMP_HALO_SIZE, LAMP_HALO_ALPHA, LAMP_CORE_ALPHA);
+```
+
+- Keep the constant next to the subsystem it tunes; a 40-line block may own its
+  own `static const` values.
+- Do not name `0`, `1`, `-1`, or a midpoint used as a plain interpolation
+  endpoint. Name decisions, not digits.
+- Avoid one global "constants" dump and avoid reusing one name for two
+  coincidentally-equal values.
+- Macro exceptions: array bounds / case labels / `#if` / token pasting, and
+  multi-token literals such as an RGB triple
+  (`#define UI_GOLD_RGB 0.99f, 0.78f, 0.30f`).
+- This is a readability rule with a performance guarantee: `static const`
+  folds exactly like the literal. If a hot loop changes shape while doing the
+  rename, that is a separate edit and needs its own measurement.
 
 ---
 
@@ -242,6 +275,7 @@ If you see any of these, stop and restructure before adding features:
 [ ] mylib used for every container/allocator; missing primitive added to mylib.
 [ ] Before/after measurement recorded; revert if no gain.
 [ ] Compiles warning-clean with -Wall -Wextra -Werror.
+[ ] No unnamed tuning values: read the block without guessing what 0.95f means.
 ```
 
 ---

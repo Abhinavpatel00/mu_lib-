@@ -53,6 +53,7 @@ no root). Source signals are the primary trigger, not a fallback.
 | `notify_all` / `pthread_cond_broadcast` to a pool | Thundering herd | §M.11, §18 |
 | Global `count++` / atomic on a stats field | Per-CPU / per-thread stats, reduce at read | §M.2, §18 |
 | Hot symbol lives in a system `.so` | Check the installed version before optimizing our code | §2.6 (the `libcrypto` pre-3.3 case) |
+| Same literal repeated with no name (`0.58f`, `780.0f`, `1u << 5`) | Name the decision; `static const` by default, macro only for preprocessor/multi-token use | `AGENTS.md` §12.13, skill §2 rule 12 |
 
 ## B. From a profile — when a PMU is available
 
