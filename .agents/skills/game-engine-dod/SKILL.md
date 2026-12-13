@@ -15,13 +15,16 @@ description: >
 # Skill: Data-Oriented Game Engine, End to End
 
 This skill composes a whole real-time game/engine. It is **built on**
-`dod-performance`: load and apply that skill (and `AGENT.md`) first. Everything
+`dod-performance`: load and apply that skill first, plus `mu_lib/AGENTS.md`
+§0–§1 only (see loading note below). Everything
 in `dod-performance` — existence-based processing, branch discipline, SoA,
 arenas, ownership-based concurrency, measure-first — is assumed here. This
 skill only adds the **game-level composition**: how the pieces fit together,
 in what order, and where the classic performance traps are.
 
-Read `AGENT.md` and `dodnotes.txt` at the project root before starting.
+Load `mu_lib/AGENTS.md` §0–§1 always, then only the section for your
+subsystem (router table in `mugfx/AGENTS.md`). Never read `AGENTS.md` or
+`dodnotes.txt` whole (~79K tokens); grep `dodnotes.txt` for your topic.
 
 ---
 
@@ -345,6 +348,7 @@ PROCESS
 - `references/subsystem-recipes.md` — ECS, collision/flow fields, animation,
   culling, LOD, renderer batching/instancing, GPU layout, streaming, profiling.
 - Skill `dod-performance` — the underlying rules (load this first).
-- Project root `AGENT.md` and `dodnotes.txt` — the full doctrine.
+- Project root `mu_lib/AGENTS.md` (§0–§1 always; sections on demand) and
+  `dodnotes.txt` (grep by topic, never whole) — the full doctrine.
 - `mylib/docs/` — per-module details (`ecs.md`, `concurrency.md`, `roguelike.md`,
   `math.md`, `containers.md`, `sets-and-ids.md`, `allocators.md`).

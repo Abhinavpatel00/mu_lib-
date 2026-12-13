@@ -223,7 +223,7 @@ extra ceremony.
 Optimize **data movement before instruction count**. The compiler can remove
 instructions; it cannot fix a bad layout.
 
-*(Source: Casey Muratori, "Waste" / "Removing Waste".)* The five multipliers,
+*("Waste" / "Removing Waste".)* The five multipliers,
 in order: **waste, IPC, SIMD, cache, threads**. Deleting work is the only lever
 that helps every workload; the rest multiply whatever is left. A faster kernel
 over a redundant pass is still wasted time.
@@ -993,6 +993,15 @@ Error handling, logging, `realloc` slow paths, and assertion dumps inside an inl
    - A table-driven DFA (`state = dfa[state][byte]`) suffers a **4–5 cycle serial L1 load-to-address chain per byte** (`~412 MB/s`).
    - Any `<= 16`-state transition on input `c` is a mapping `T_c : {0..15} -> {0..15}` stored in **one 16-byte `__m128i`**, and **function composition `(T_b ∘ T_a)[s] = T_b[T_a[s]]` is literally `_mm_shuffle_epi8(T_b, T_a)` (`pshufb`)**! Because function composition is **associative**, split the input into 4 streams or tree-reduce pairs of transitions in parallel (`8.84×` faster, `3.64 GB/s`)!
 
+### 5.14 Delete the loop before you optimize it
+
+Before writing a hot loop, ask what makes it unnecessary: derive the value,
+maintain it in a table, filter by existence, count-then-apply, or
+bucket/sort/index the lookup. State the runtime complexity — a nested loop
+or a lookup inside a loop hides a factor until profiling. If the loop
+remains, write it as one transform/filter/reduce pass over columns and
+measure it; an explicit column loop is the implementation, not a violation.
+
 ---
 
 ## 6. Memory, cache and the machine
@@ -1437,9 +1446,8 @@ next to the code they measure so re-measuring is one line.
 No allocation behind iterators, virtual calls, or "just a helper." Allocation
 points must be visible in the calling code.
 
-### 9.8 Casey Muratori Zero-Is-Initialization (ZII) & 64-Bit Virtual Memory Arenas (`mu_vm.h`)
+### 9.8 Zero-Is-Initialization (ZII) & 64-Bit Virtual Memory Arenas (`mu_vm.h`)
 
-*(Sources: Casey Muratori 'Handmade Hero' / 'Performance-Aware Programming', Ryan Fleury 'Untangling Lifetimes', `mu_vm.h`)*
 
 1. **Zero Is Initialization (ZII):** Design every struct in C so `memset(p, 0, sizeof *p)` (or OS zero-filled demand pages / `.bss`) is a **100% valid, ready-to-use empty state**! Never make `0` mean "active entity #0" in a handle/slot table — reserve index `0` as the null sentinel object (e.g., default white texture, identity matrix, zero velocity) so reading `table[0]` on an uninitialized handle is safe without a null branch!
 2. **64-Bit Virtual Address Space Reserve + Demand Commit (`mu_vm_arena`):** Desktop x86-64 gives 48–57 bits (**256 TB+**) of virtual address space. Dynamic `realloc()` doubling (`cap *= 2`) invalidates pointers, copies megabytes, and fragments heap. Instead, **reserve** a huge contiguous virtual range up front (`mmap(..., 4ULL<<30, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` — costs **0 bytes of physical RAM**!), and **commit** physical pages in 64 KB / 2 MB chunks on demand (`mprotect(..., PROT_READ|PROT_WRITE)`):
@@ -1447,7 +1455,7 @@ points must be visible in the calling code.
 
 ### 9.9 OS Double-Mapped "Magic" Virtual Memory Ring Buffer (`mu_vm_ring`)
 
-*(Sources: Linux `memfd_create` + `mmap` `MAP_FIXED`, Windows `MapViewOfFile3`, Casey Muratori, `mu_vm.h`; **2.79× faster (`0.84 ns` vs `2.35 ns`)** in `perf_test/bench_memory_cache.c` Case 7)*
+*(`mu_vm.h`; **2.79× faster (`0.84 ns` vs `2.35 ns`)** in `perf_test/bench_memory_cache.c` Case 7)*
 
 Ordinary ring buffers split reads/writes across the wrap boundary (`if (head + len > cap) { memcpy_part1; memcpy_part2; }`), breaking SIMD loads, network packet parsers, and zero-copy spans.
 **Fix:** Create an anonymous shared file (`memfd_create`), reserve `2 × cap` virtual bytes, and map the **exact same physical file pages twice back-to-back** at `[base, base + cap)` and `[base + cap, base + 2*cap)`! Every read or AVX2 load starting anywhere in `[0, cap)` sees linear contiguous memory seamlessly across the wrap boundary with **zero branches and zero scratch copies**.
@@ -2162,6 +2170,17 @@ open-coding the constants: `mu_turn_wrap`, `mu_turn_wrap_signed`,
 `mu_atan2_turns`, `mu_turns_to_radians`, `mu_radians_to_turns`.
 *(Source: Casey Muratori, "Turns are Better than Radians".)*
 
+### 12.15 Design reusable components for the integration curve
+
+Write the usage code first, for day-1 and for ship-time, and give the API a
+gradual ladder of tiers (coarse for prototypes, fine/immediate for shipping)
+so no new requirement forces an integration cliff. Every coarse or retained
+call must have a fine equivalent that does not require it, every callback or
+inheritance path must have a direct-call alternative, and the fine path must
+not force the library's types, allocator, or file format; data is transparent
+unless opacity protects an invariant.
+*(Source: Casey Muratori, "Designing and Evaluating Reusable Components", 2004.)*
+
 ---
 
 ## 13. `mylib` (`mu`) — the standard library. Use it.
@@ -2396,6 +2415,8 @@ LAYOUT
 [ ] One atomic value per cell; no nullable members.
 
 CONTROL FLOW
+[ ] Loop questioned: derived / maintained / bucketed / existence-filtered
+    instead of scan-and-branch; nested-loop complexity stated (§5.14).
 [ ] No branches on random data in hot loops.
 [ ] State is existence (tables/bitsets/sparse sets), not flags.
 [ ] No enum-as-flow dispatch in hot paths (or justified if state flips often).
