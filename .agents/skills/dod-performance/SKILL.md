@@ -18,7 +18,7 @@ This skill turns a request like "make this fast", "write a particle system",
 measurably faster. `AGENTS.md` is the contract; this skill is the procedure.
 
 **Before writing code, read `AGENTS.md` §1 (the sixteen rules).** Then load
-only the section the task needs — the router below is the map.
+only the section of `docs/DOD_REFERENCE.md` the task needs — the router below is the map.
 `dodnotes.txt` is background theory; open the part a task needs, not the whole
 file.
 
@@ -31,12 +31,12 @@ file.
 
 | You have | Read |
 |---|---|
-| A **symptom** ("this loop is slow", "line counts are wrong") and no profile | `triggers.md` §A — symptom -> rule -> `AGENTS.md` section |
+| A **symptom** ("this loop is slow", "line counts are wrong") and no profile | `triggers.md` §A — symptom -> rule -> `docs/DOD_REFERENCE.md` section |
 | **Profiling output** (perf annotate / c2c / stat, VTune, flamegraph) | `triggers.md` §B |
 | No PMU, and you need to know if a change is even worth attempting | `triggers.md` §C, then measure anyway |
 | An idea you are about to propose | `triggers.md` §D first — it may already be a measured dead end |
 | A **new** performance-sensitive design | Steps 1-6 below, in order |
-| Code you are about to call **done** | §6 below and `AGENTS.md` §15 |
+| Code you are about to call **done** | §6 below and `AGENTS.md` §4 |
 
 Match the row, read the cited section, then act. Do not fix from memory: most
 of these rules have a documented losing case.

@@ -1,0 +1,16 @@
+# mu_lib | cc:-std=c99 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -march=native
+N 1 mu.h umbrella_api
+N 2 mu.c umbrella_impl
+N 3 test.c core_tests
+N 4 test_ga.c geometric_algebra_tests
+N 5 test.cpp cpp_compat_tests
+N 6 docs/DOD_REFERENCE.md full_dod_manual
+N 7 docs/MU_API_CHEATSHEET.md mu_api_signatures
+N 8 docs/making_a_demo.txt demo_guide
+N 8 .agents/skills/dod-performance/SKILL.md single_core_dod
+N 9 .agents/skills/simd-hardware-c/SKILL.md simd_avx2_swar
+N 10 .agents/skills/game-engine-dod/SKILL.md ecs_culling_render
+N 11 .agents/skills/multithreading-dod/SKILL.md mt_part_ii
+N 12 .agents/skills/quota-saver/SKILL.md low_token_mode
+E 2->1 impl
+E 3->1 tests

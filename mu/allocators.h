@@ -1,6 +1,8 @@
 #ifndef MU_ALLOCATORS_H
 #define MU_ALLOCATORS_H
 
+// DEPRECATED: legacy standalone allocator collection (collides with MU_ALLOCATORS_H).
+// Prefer canonical winners: mu_frame_allocator.h, mu_vm_arena.h, mu_scratch.h, mu_offset_allocator.h.
 // C99 single-header allocator collection inspired by allocation-adventures docs.
 // Define MU_ALLOCATORS_IMPLEMENTATION in one C/C++ file to enable function bodies.
 

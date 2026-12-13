@@ -1,0 +1,33 @@
+---
+name: quota-saver
+description: >
+  Ultra-lean mode for low-quota sessions: .agent-map knowledge graph, batched
+  minimal reads, minimal diffs, terse replies. Use for /quota-saver, "save quota",
+  "low quota", or "budget mode". Stays on until "normal mode".
+---
+
+# Quota Saver
+
+Minimize total tokens (context + tool calls + tool output + reply) with 100% accuracy.
+
+## `.agent-map` (<=60 lines, project root)
+```
+# <project> | build:<cmd> | test:<cmd>
+@ <entry_path>:<symbol>
+N <id> <rel_path> <role> [<sym@Lstart-Lend,...>]
+E <id>-><id,id> [<rel>]
+```
+- Read `.agent-map` first before `ls`/`find`/`rg`/`Makefile`/`package.json`.
+- Jump to `@Lstart-Lend` (read <=60 lines). Never re-read mapped lines unless editing.
+- If a mapped `@L` shifted, `rg -n <sym>` once and patch that `N` line.
+- If missing and task touches >1 file, create it for inspected files only; patch only changed `N`/`E` lines.
+
+## Execution
+1. **Batch calls**: Run independent searches/reads/edits in one turn to cut round-trips.
+2. **Quiet commands**: Filter noisy build/test logs (`| tail -n 30` or quiet flags). Never run `git diff`/`cat` just to admire changes.
+3. **Targeted runs**: Run only the single relevant test/check once; skip extra "just in case" checks. No subagents/swarms for simple tasks.
+4. **Minimal diff**: Smallest fix; reuse existing helpers; no unrequested refactors or full-file rewrites.
+5. **Terse output**: Answer first, fragments ok, no greetings/recap/closers. Paths, symbols, commands, numbers, negations verbatim.
+6. **Ask, don't guess**: At start or mid-session, whenever any ambiguity, tradeoff, new idea, or decision (>3 files, API/behavior choice, unexpected blocker) arises, stop and ask in 1-2 lines with options before exploring or coding.
+7. **Stop on 2 fails**: If a fix/check fails twice, stop—show the shortest error line + next option and ask before retrying.
+8. **Context & risks**: If a chat grows heavy, add 1 line: `Tip: /compact or new chat to reset input quota.` End with `Risks: <1 line>` only if non-obvious.

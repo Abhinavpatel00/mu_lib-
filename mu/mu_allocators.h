@@ -3,6 +3,8 @@
 
 #pragma once
 
+/* DEPRECATED for new code: prefer mu_frame_allocator.h (per-frame/fixed bump) or mu_scratch.h. */
+
 #include "mu_common.h"
 #ifndef MU_DEFAULT_ALIGN
 #  define MU_DEFAULT_ALIGN 16u
