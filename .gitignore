@@ -1,11 +1,26 @@
-perf_test/bench_fast_math
-perf_test/test_alloc_stats
-perf_test/test_bignum
-perf_test/test_fast_math
-perf_test/test_malloc_count
-perf_test/test_spatial_hash2
-perf_test/test_bench
-perf_test/test_macros_opaque
-perf_test/test_turns
-perf_test/bench_cold_warm
-perf_test/bench_alignment
+# ---- Never commit binaries or build products -------------------------------
+*.o
+*.a
+*.so
+*.so.*
+*.exe
+*.out
+*.d
+build/
+
+# perf_test/ builds its executables in place, so whitelist the sources instead
+# of trying to name every binary: anything else in perf_test/ is uncommittable.
+perf_test/*
+!perf_test/*.c
+!perf_test/*.h
+!perf_test/Makefile
+!perf_test/*.sh
+!perf_test/*.s
+!perf_test/*.csv
+!perf_test/*.md
+
+# ---- Editors / system -------------------------------------------------------
+.*.sw[a-z]
+*~
+__pycache__/
+*.pyc
