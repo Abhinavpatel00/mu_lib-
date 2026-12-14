@@ -255,6 +255,56 @@ MU_API uint32_t mu_audio_group_voice_count(const mu_audio_context *ctx, mu_weak_
 MU_API void mu_audio_render(mu_audio_context *ctx, float *stereo_out, uint32_t frames);
 MU_API uint32_t mu_audio_active_voices(const mu_audio_context *ctx);
 
+/* ---------------------------------------------------------------------------
+ * Lock-free audio capture (mic -> SPSC ring -> DSP/consumer thread)
+ * --------------------------------------------------------------------------- */
+typedef enum mu_audio_input_preset
+{
+    MU_AUDIO_INPUT_DEFAULT = 0,
+    MU_AUDIO_INPUT_GENERIC,
+    MU_AUDIO_INPUT_CAMCORDER,
+    MU_AUDIO_INPUT_VOICE_RECOGNITION,
+    MU_AUDIO_INPUT_VOICE_COMMUNICATION,
+    MU_AUDIO_INPUT_UNPROCESSED,
+    MU_AUDIO_INPUT_VOICE_PERFORMANCE
+} mu_audio_input_preset;
+
+typedef struct mu_audio_capture_config
+{
+    uint32_t sample_rate;         /* 0 selects 48000 Hz */
+    uint32_t channels;            /* 0 selects 1 (mono); supports 1 or 2 */
+    mu_audio_input_preset preset; /* Android AAudio input preset */
+    float gain;                   /* <= 0 selects 1.0f; e.g. 8.0f (+18 dB) for UNPROCESSED */
+} mu_audio_capture_config;
+
+typedef struct mu_audio_capture
+{
+    ma_device device;
+    mu_spsc spsc;
+    uint32_t ring_capacity;
+    uint32_t sample_rate;
+    uint32_t channels;
+    mu_audio_input_preset preset;
+    mu_atomic32_t paused;
+    mu_atomic32_t gain_bits;
+    uint32_t initialized;
+    uint32_t device_started;
+} mu_audio_capture;
+
+MU_API mu_audio_result mu_audio_capture_init(mu_audio_capture *cap,
+    const mu_audio_capture_config *config, uint32_t ring_capacity_samples);
+MU_API mu_audio_result mu_audio_capture_init_static(mu_audio_capture *cap,
+    const mu_audio_capture_config *config, float *ring_buf, uint32_t ring_capacity_samples);
+MU_API mu_audio_result mu_audio_capture_start(mu_audio_capture *cap);
+MU_API void mu_audio_capture_shutdown(mu_audio_capture *cap);
+MU_API void mu_audio_capture_set_paused(mu_audio_capture *cap, uint32_t paused);
+MU_API void mu_audio_capture_set_gain(mu_audio_capture *cap, float gain);
+MU_API uint32_t mu_audio_capture_push_samples(mu_audio_capture *cap,
+    const float *samples, uint32_t sample_count);
+MU_API uint32_t mu_audio_capture_read(mu_audio_capture *cap,
+    float *out_samples, uint32_t max_samples);
+MU_API uint32_t mu_audio_capture_available(const mu_audio_capture *cap);
+
 MU_END_EXTERN_C
 
 #ifdef MU_AUDIO_IMPLEMENTATION
@@ -1097,6 +1147,174 @@ MU_API void mu_audio_render(mu_audio_context *ctx, float *stereo_out, uint32_t f
 MU_API uint32_t mu_audio_active_voices(const mu_audio_context *ctx)
 {
     return ctx ? mu_atomic32_load_acquire(&ctx->active_voice_snapshot) : 0u;
+}
+
+static uint32_t mu_audio__f2u(float f)
+{
+    uint32_t u;
+    MU_MEMCPY(&u, &f, sizeof(u));
+    return u;
+}
+
+static float mu_audio__u2f(uint32_t u)
+{
+    float f;
+    MU_MEMCPY(&f, &u, sizeof(f));
+    return f;
+}
+
+static ma_aaudio_input_preset mu_audio__map_preset(mu_audio_input_preset p)
+{
+    switch (p)
+    {
+    case MU_AUDIO_INPUT_GENERIC:             return ma_aaudio_input_preset_generic;
+    case MU_AUDIO_INPUT_CAMCORDER:           return ma_aaudio_input_preset_camcorder;
+    case MU_AUDIO_INPUT_VOICE_RECOGNITION:   return ma_aaudio_input_preset_voice_recognition;
+    case MU_AUDIO_INPUT_VOICE_COMMUNICATION: return ma_aaudio_input_preset_voice_communication;
+    case MU_AUDIO_INPUT_UNPROCESSED:         return ma_aaudio_input_preset_unprocessed;
+    case MU_AUDIO_INPUT_VOICE_PERFORMANCE:   return ma_aaudio_input_preset_voice_performance;
+    case MU_AUDIO_INPUT_DEFAULT:
+    default:                                 return ma_aaudio_input_preset_default;
+    }
+}
+
+MU_API uint32_t mu_audio_capture_push_samples(mu_audio_capture *cap,
+    const float *samples, uint32_t sample_count)
+{
+    if (!cap || !cap->initialized || !samples || !sample_count) return 0u;
+    if (mu_atomic32_load_relaxed(&cap->paused)) return 0u;
+    float g = mu_audio__u2f(mu_atomic32_load_relaxed(&cap->gain_bits));
+    if (g == 1.0f) return mu_spsc_push_batch(&cap->spsc, samples, sample_count);
+
+    float scaled[1024];
+    uint32_t pushed_total = 0u;
+    uint32_t pos = 0u;
+    while (pos < sample_count)
+    {
+        uint32_t n = sample_count - pos;
+        if (n > 1024u) n = 1024u;
+        for (uint32_t i = 0u; i < n; ++i) scaled[i] = samples[pos + i] * g;
+        uint32_t pushed = mu_spsc_push_batch(&cap->spsc, scaled, n);
+        pushed_total += pushed;
+        if (pushed < n) break;
+        pos += n;
+    }
+    return pushed_total;
+}
+
+static void mu_audio__capture_callback(ma_device *device, void *output,
+                                       const void *input, ma_uint32 frames)
+{
+    (void)output;
+    mu_audio_capture *cap = (mu_audio_capture *)device->pUserData;
+    if (!input || !frames) return;
+    (void)mu_audio_capture_push_samples(cap, (const float *)input,
+                                        (uint32_t)frames * cap->channels);
+}
+
+static mu_audio_result mu_audio__capture_setup(mu_audio_capture *cap,
+    const mu_audio_capture_config *config)
+{
+    uint32_t rate = (config && config->sample_rate) ? config->sample_rate : 48000u;
+    uint32_t ch   = (config && config->channels) ? config->channels : 1u;
+    if (!mu_audio__valid_rate(rate) || (ch != 1u && ch != 2u))
+        return MU_AUDIO_INVALID_ARGUMENT;
+    float gain = (config && config->gain > 0.0f) ? config->gain : 1.0f;
+    if (!mu_audio__valid_gain(gain)) return MU_AUDIO_INVALID_ARGUMENT;
+    cap->sample_rate = rate;
+    cap->channels = ch;
+    cap->preset = config ? config->preset : MU_AUDIO_INPUT_DEFAULT;
+    mu_atomic32_init(&cap->paused, 0u);
+    mu_atomic32_init(&cap->gain_bits, mu_audio__f2u(gain));
+    cap->initialized = 1u;
+    return MU_AUDIO_OK;
+}
+
+MU_API mu_audio_result mu_audio_capture_init(mu_audio_capture *cap,
+    const mu_audio_capture_config *config, uint32_t ring_capacity_samples)
+{
+    if (!cap || !ring_capacity_samples) return MU_AUDIO_INVALID_ARGUMENT;
+    MU_MEMSET(cap, 0, sizeof(*cap));
+    mu_audio_result r = mu_audio__capture_setup(cap, config);
+    if (r != MU_AUDIO_OK) return r;
+    if (!mu_spsc_init(&cap->spsc, (uint32_t)sizeof(float), ring_capacity_samples))
+    {
+        cap->initialized = 0u;
+        return MU_AUDIO_INVALID_ARGUMENT;
+    }
+    cap->ring_capacity = mu_spsc_capacity(&cap->spsc);
+    return MU_AUDIO_OK;
+}
+
+MU_API mu_audio_result mu_audio_capture_init_static(mu_audio_capture *cap,
+    const mu_audio_capture_config *config, float *ring_buf, uint32_t ring_capacity_samples)
+{
+    if (!cap || !ring_buf || !ring_capacity_samples) return MU_AUDIO_INVALID_ARGUMENT;
+    MU_MEMSET(cap, 0, sizeof(*cap));
+    mu_audio_result r = mu_audio__capture_setup(cap, config);
+    if (r != MU_AUDIO_OK) return r;
+    if (!mu_spsc_init_static(&cap->spsc, ring_buf, (uint32_t)sizeof(float), ring_capacity_samples))
+    {
+        cap->initialized = 0u;
+        return MU_AUDIO_INVALID_ARGUMENT;
+    }
+    cap->ring_capacity = ring_capacity_samples;
+    return MU_AUDIO_OK;
+}
+
+MU_API mu_audio_result mu_audio_capture_start(mu_audio_capture *cap)
+{
+    if (!cap || !cap->initialized) return MU_AUDIO_NOT_INITIALIZED;
+    if (cap->device_started) return MU_AUDIO_INVALID_ARGUMENT;
+    ma_device_config cfg = ma_device_config_init(ma_device_type_capture);
+    cfg.capture.format = ma_format_f32;
+    cfg.capture.channels = cap->channels;
+    cfg.sampleRate = cap->sample_rate;
+    cfg.aaudio.inputPreset = mu_audio__map_preset(cap->preset);
+    cfg.dataCallback = mu_audio__capture_callback;
+    cfg.pUserData = cap;
+    if (ma_device_init(NULL, &cfg, &cap->device) != MA_SUCCESS) return MU_AUDIO_DEVICE_ERROR;
+    if (ma_device_start(&cap->device) != MA_SUCCESS)
+    {
+        ma_device_uninit(&cap->device);
+        return MU_AUDIO_DEVICE_ERROR;
+    }
+    cap->device_started = 1u;
+    return MU_AUDIO_OK;
+}
+
+MU_API void mu_audio_capture_shutdown(mu_audio_capture *cap)
+{
+    if (!cap || !cap->initialized) return;
+    if (cap->device_started) ma_device_uninit(&cap->device);
+    mu_spsc_destroy(&cap->spsc);
+    cap->initialized = 0u;
+    cap->device_started = 0u;
+}
+
+MU_API void mu_audio_capture_set_paused(mu_audio_capture *cap, uint32_t paused)
+{
+    if (!cap || !cap->initialized) return;
+    mu_atomic32_store_relaxed(&cap->paused, paused ? 1u : 0u);
+}
+
+MU_API void mu_audio_capture_set_gain(mu_audio_capture *cap, float gain)
+{
+    if (!cap || !cap->initialized || !mu_audio__valid_gain(gain)) return;
+    mu_atomic32_store_relaxed(&cap->gain_bits, mu_audio__f2u(gain));
+}
+
+MU_API uint32_t mu_audio_capture_read(mu_audio_capture *cap,
+    float *out_samples, uint32_t max_samples)
+{
+    if (!cap || !cap->initialized || !out_samples || !max_samples) return 0u;
+    return mu_spsc_pop_batch(&cap->spsc, out_samples, max_samples);
+}
+
+MU_API uint32_t mu_audio_capture_available(const mu_audio_capture *cap)
+{
+    if (!cap || !cap->initialized) return 0u;
+    return mu_spsc_count(&cap->spsc);
 }
 
 #endif /* MU_AUDIO_IMPLEMENTATION */

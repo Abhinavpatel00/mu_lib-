@@ -235,6 +235,22 @@ int main(void)
     assert(pthread_join(thread, NULL) == 0);
 
     mu_audio_shutdown(&audio);
+
+    /* Capture ring + gain + pause path (offline push without device). */
+    float cap_ring[64];
+    mu_audio_capture cap;
+    mu_audio_capture_config ccfg = { 48000u, 1u, MU_AUDIO_INPUT_UNPROCESSED, 8.0f };
+    assert(mu_audio_capture_init_static(&cap, &ccfg, cap_ring, 64u) == MU_AUDIO_OK);
+    float src[4] = { 0.1f, -0.2f, 0.25f, -0.5f };
+    assert(mu_audio_capture_push_samples(&cap, src, 4u) == 4u);
+    assert(mu_audio_capture_available(&cap) == 4u);
+    float dst[4] = { 0 };
+    assert(mu_audio_capture_read(&cap, dst, 4u) == 4u);
+    nearf(dst[0], 0.8f); nearf(dst[1], -1.6f); nearf(dst[2], 2.0f); nearf(dst[3], -4.0f);
+    mu_audio_capture_set_paused(&cap, 1u);
+    assert(mu_audio_capture_push_samples(&cap, src, 4u) == 0u);
+    mu_audio_capture_shutdown(&cap);
+
     puts("mu_audio tests: PASS");
     return 0;
 }

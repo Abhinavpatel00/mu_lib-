@@ -27,3 +27,4 @@
 - **`mu_csr.h`**: `mu_csr_init(&g); mu_csr_build(&g, n, a, b, m, ...); mu_csr_degree(&g, u); mu_csr_row_begin(&g, u); mu_csr_row_end(&g, u); mu_csr_destroy(&g);`
 - **`mu_sort.h`**: `mu_radix_sort_u32(keys, payload, n); mu_radix_sort_u64(keys, payload, n); mu_radix_sort_f32(keys, payload, n); mu_radix_sort_i32(keys, payload, n);`
 - **`mu_spsc_queue.h`**: `mu_spsc_init(&q, elem_sz, cap); mu_spsc_push(&q, &e); mu_spsc_pop(&q, &out); mu_spsc_push_batch(&q, ptr, n); mu_spsc_pop_batch(&q, out, max); mu_spsc_destroy(&q);`
+- **`mu_cpu.h`**: `mu_cpu_info ci = mu_cpu_probe(); uint64_t caps = mu_cpu_caps(); MU_CPU_TARGET("avx2,fma")` (probe once at startup, dispatch at coarse batch boundaries).

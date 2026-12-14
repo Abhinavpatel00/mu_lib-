@@ -38,6 +38,7 @@
 #endif
 
 #include "mu/mu_common.h"
+#include "mu/mu_cpu.h"
 #include "mu/mu_debug_break.h"
 #include "mu/mu_allocators.h"
 #include "mu/mu_alloc_stats.h"

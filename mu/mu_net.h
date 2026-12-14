@@ -56,6 +56,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -312,6 +313,52 @@ MU_INLINE bool mu_net__fill_addr(struct sockaddr_in *addr, uint32_t ip_host_orde
     addr->sin_port = htons(port);
     addr->sin_addr.s_addr = htonl(ip_host_order);
     return true;
+}
+
+/*
+ * Send `buf` to the directed broadcast address of every UP, non-loopback IPv4
+ * interface (ip | ~netmask), then once to limited broadcast (255.255.255.255)
+ * as a fallback. A single limited-broadcast send follows the *default route*:
+ * that is fine on a Wi-Fi client (default route is the router) but on a phone
+ * in hotspot/AP mode the default route is cellular, so the beacon never
+ * reaches the tethered guests. Directed broadcasts follow each connected
+ * route instead and are delivered on the AP subnet.
+ * Returns the number of successful sends. Called once per second (beacon).
+ */
+MU_INLINE uint32_t mu_net__send_bcast_all(int fd, const void *buf, size_t len, uint16_t port)
+{
+    struct ifaddrs *list = NULL;
+    struct ifaddrs *cur;
+    uint32_t sent = 0;
+    if (getifaddrs(&list) != 0)
+        return 0;
+    for (cur = list; cur; cur = cur->ifa_next) {
+        uint32_t ip, mask, bcast;
+        struct sockaddr_in addr;
+        if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!cur->ifa_netmask || !(cur->ifa_flags & IFF_UP) ||
+            (cur->ifa_flags & IFF_LOOPBACK))
+            continue;
+        ip = ntohl(((struct sockaddr_in *)cur->ifa_addr)->sin_addr.s_addr);
+        mask = ntohl(((struct sockaddr_in *)cur->ifa_netmask)->sin_addr.s_addr);
+        if (((ip >> 24) & 0xFFu) == 127u || mask == 0xFFFFFFFFu)
+            continue; /* loopback or /32: no broadcast address */
+        bcast = ip | ~mask;
+        if (bcast == ip)
+            continue;
+        mu_net__fill_addr(&addr, bcast, port);
+        if (sendto(fd, buf, len, 0, (struct sockaddr *)&addr, sizeof(addr)) >= 0)
+            sent++;
+    }
+    freeifaddrs(list);
+    {
+        struct sockaddr_in addr;
+        mu_net__fill_addr(&addr, 0xFFFFFFFFu, port);
+        if (sendto(fd, buf, len, 0, (struct sockaddr *)&addr, sizeof(addr)) >= 0)
+            sent++;
+    }
+    return sent;
 }
 
 /* Returns fd+1, or 0 on failure. port 0 leaves it ephemeral (no bind). */
@@ -715,14 +762,12 @@ MU_INLINE uint32_t mu_net_poll(mu_net * MU_RESTRICT net, uint64_t now_ms)
     if (net->role == MU_NET_ROLE_HOST && net->disc_fd > 0 &&
         now_ms >= net->next_beacon_ms) {
         uint8_t beacon[12];
-        struct sockaddr_in addr;
         beacon[0] = 'M'; beacon[1] = 'U'; beacon[2] = 'H'; beacon[3] = 'B';
         mu_net__put_u32_le(beacon + 4, net->room_code);
         mu_net__put_u16_le(beacon + 8, net->tcp_port);
         mu_net__put_u16_le(beacon + 10, net->udp_port);
-        mu_net__fill_addr(&addr, 0xFFFFFFFFu, net->disc_port);
-        (void)sendto((int)(net->disc_fd - 1), beacon, sizeof(beacon), 0,
-                     (struct sockaddr *)&addr, sizeof(addr));
+        (void)mu_net__send_bcast_all((int)(net->disc_fd - 1), beacon, sizeof(beacon),
+                                    net->disc_port);
         net->next_beacon_ms = now_ms + MU_NET_BEACON_MS;
     }
 
