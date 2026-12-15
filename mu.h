@@ -155,6 +155,15 @@
 #include "mu/ai/mu_playermodel.h"
 #include "mu/ai/mu_rhea.h"
 #include "mu/mu_reaction_diffusion.h"
+#include "mu/mu_sci.h"
+#include "mu/mu_econ.h"
+#include "mu/mu_mod.h"
+#include "mu/mu_offline.h"
+#include "mu/mu_job_board.h"
+#include "mu/mu_loot.h"
+#include "mu/mu_path2d.h"
+#include "mu/mu_popup.h"
+#include "mu/mu_draw2d.h"
 
 /* mu/mu_bench.h is deliberately NOT in the umbrella: it defines a benchmark
  * registry and a main(), so it belongs in exactly one translation unit of a

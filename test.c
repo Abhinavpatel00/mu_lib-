@@ -1762,6 +1762,350 @@ static void check_mu_reaction_diffusion(void)
     mu_rd_destroy(&g);
 }
 
+static void check_mu_sci(void)
+{
+    char buf[64];
+
+    mu_sci z = mu_sci_zero();
+    CHECK(mu_sci_is_zero(z));
+    CHECK(mu_sci_to_double(z) == 0.0);
+    mu_sci_format(z, buf, sizeof(buf), 2u);
+    CHECK(strcmp(buf, "0") == 0);
+
+    mu_sci a = mu_sci_from_parts(1234.0, 0);
+    CHECK(a.e == 3 && fabs(a.m - 1.234) < 1e-12);
+    mu_sci_format(a, buf, sizeof(buf), 2u);
+    CHECK(strcmp(buf, "1.23K") == 0);
+
+    /* Rounding boundary: 999.999K -> 1.00M */
+    mu_sci edge = mu_sci_from_parts(9.99999, 5);
+    mu_sci_format(edge, buf, sizeof(buf), 2u);
+    CHECK(strcmp(buf, "1.00M") == 0);
+
+    /* aa suffix at 1e15, ab at 1e18, fallback sci past zz */
+    mu_sci aa = mu_sci_from_parts(2.5, 15);
+    mu_sci_format(aa, buf, sizeof(buf), 1u);
+    CHECK(strcmp(buf, "2.5aa") == 0);
+
+    mu_sci huge = mu_sci_from_parts(3.45, 5000);
+    mu_sci_format(huge, buf, sizeof(buf), 2u);
+    CHECK(strcmp(buf, "3.45e5000") == 0);
+
+    /* Arithmetic across huge exponents */
+    mu_sci x = mu_sci_from_parts(3.0, 400);
+    mu_sci y = mu_sci_from_parts(7.0, 400);
+    mu_sci sum = mu_sci_add(x, y);
+    CHECK(sum.e == 401 && fabs(sum.m - 1.0) < 1e-12);
+
+    mu_sci prod = mu_sci_mul(mu_sci_from_parts(4.0, 300), mu_sci_from_parts(5.0, 200));
+    CHECK(prod.e == 501 && fabs(prod.m - 2.0) < 1e-12);
+
+    mu_sci quot = mu_sci_div(prod, mu_sci_from_parts(8.0, 250));
+    CHECK(quot.e == 250 && fabs(quot.m - 2.5) < 1e-12);
+
+    CHECK(mu_sci_is_zero(mu_sci_sub_clamp(x, y)));
+    CHECK(mu_sci_cmp(mu_sci_from_parts(2.0, 500), mu_sci_from_parts(9.0, 499)) > 0);
+    CHECK(mu_sci_cmp(mu_sci_neg(x), x) < 0);
+
+    mu_sci p2 = mu_sci_pow_u64(mu_sci_from_double(10.0), 1000u);
+    CHECK(p2.e == 1000 && fabs(p2.m - 1.0) < 1e-9);
+}
+
+static void check_mu_econ(void)
+{
+    mu_sci base = mu_sci_from_double(100.0);
+    double rate = 1.15;
+
+    /* Zero/single bulk buy and rate == 1.0 */
+    CHECK(mu_sci_is_zero(mu_econ_bulk_cost(base, rate, 0u, 0u)));
+    mu_sci c0 = mu_econ_cost(base, rate, 0u);
+    CHECK(fabs(mu_sci_to_double(c0) - 100.0) < 1e-9);
+    mu_sci flat_bulk = mu_econ_bulk_cost(base, 1.0, 5u, 7u);
+    CHECK(fabs(mu_sci_to_double(flat_bulk) - 700.0) < 1e-9);
+
+    /* Bulk cost matches manual sum for first 10 levels */
+    mu_sci manual = mu_sci_zero();
+    for (uint64_t lvl = 3u; lvl < 13u; ++lvl)
+        manual = mu_sci_add(manual, mu_econ_cost(base, rate, lvl));
+    mu_sci closed = mu_econ_bulk_cost(base, rate, 3u, 10u);
+    double rel_err = fabs(mu_sci_to_double(closed) - mu_sci_to_double(manual)) / mu_sci_to_double(manual);
+    CHECK(rel_err < 1e-9);
+
+    /* Exact boundary check on max_buy */
+    uint64_t mb_exact = mu_econ_max_buy(closed, base, rate, 3u);
+    CHECK(mb_exact == 10u);
+    uint64_t mb_short = mu_econ_max_buy(mu_sci_mul_f64(closed, 0.9999), base, rate, 3u);
+    CHECK(mb_short == 9u);
+    CHECK(mu_econ_max_buy(mu_sci_from_double(50.0), base, rate, 0u) == 0u);
+
+    /* Milestones & next_milestone */
+    uint32_t m_lvls[4] = { 10u, 25u, 50u, 100u };
+    float    m_mult[4] = { 2.0f, 2.0f, 3.0f, 5.0f };
+    CHECK(mu_econ_milestone_mult(m_lvls, m_mult, 4u, 0u) == 1.0);
+    CHECK(mu_econ_milestone_mult(m_lvls, m_mult, 4u, 50u) == 12.0);
+    CHECK(mu_econ_next_milestone(m_lvls, 4u, 25u) == 2u);
+    CHECK(mu_econ_next_milestone(m_lvls, 4u, 100u) == 4u);
+
+    /* Softcap & prestige */
+    CHECK(mu_econ_softcap(50.0, 100.0, 0.5) == 50.0);
+    CHECK(fabs(mu_econ_softcap(400.0, 100.0, 0.5) - 200.0) < 1e-9);
+    mu_sci pg = mu_econ_prestige_gain(mu_sci_from_double(1e9), mu_sci_from_double(1e6), 0.5, mu_sci_from_double(10.0));
+    CHECK(fabs(mu_sci_to_double(pg) - 21.0) < 1e-9);
+}
+
+static void check_mu_mod(void)
+{
+    /* Test > 64 stats so multi-word dirty_bits is exercised */
+    enum { STAT_COUNT = 70u, BUFF_CAP = 16u };
+    mu_mod_table t;
+    mu_buff_pool bp;
+    CHECK(mu_mod_table_init(&t, STAT_COUNT));
+    CHECK(mu_buff_pool_init(&bp, BUFF_CAP));
+
+    mu_mod_set_base(&t, 0u, 10.0);
+    mu_mod_add_perm(&t, 0u, MU_MOD_FLAT, 5.0);     /* 15 */
+    mu_mod_add_perm(&t, 0u, MU_MOD_ADD_PCT, 1.0);  /* * 2 = 30 */
+    mu_mod_add_perm(&t, 0u, MU_MOD_MUL, 3.0);      /* * 3 = 90 */
+
+    mu_mod_set_base(&t, 68u, 2.0);
+    mu_mod_flush(&t, &bp);
+    CHECK(fabs(mu_mod_get(&t, 0u) - 90.0) < 1e-12);
+    CHECK(fabs(mu_mod_get(&t, 68u) - 2.0) < 1e-12);
+
+    /* Timed buffs: 2x mul for 5s + +100% add_pct for 2s */
+    CHECK(mu_buff_push(&bp, &t, 0u, MU_MOD_MUL, 2.0, 5.0));
+    CHECK(mu_buff_push(&bp, &t, 0u, MU_MOD_ADD_PCT, 1.0, 2.0));
+    mu_mod_flush(&t, &bp);
+    /* (10 + 5) * (1 + 1 + 1) * (3 * 2) = 15 * 3 * 6 = 270 */
+    CHECK(fabs(mu_mod_get(&t, 0u) - 270.0) < 1e-12);
+
+    /* Tick 3s: 2s buff expires (swap-removed), 5s buff remains (2s left) */
+    CHECK(mu_buff_tick(&bp, &t, 3.0) == 1u);
+    CHECK(bp.count == 1u);
+    mu_mod_flush(&t, &bp);
+    /* (10 + 5) * (1 + 1) * (3 * 2) = 180 */
+    CHECK(fabs(mu_mod_get(&t, 0u) - 180.0) < 1e-12);
+
+    /* Tick 3s: remaining buff expires -> exact return to 90.0 */
+    CHECK(mu_buff_tick(&bp, &t, 3.0) == 1u);
+    CHECK(bp.count == 0u);
+    mu_mod_flush(&t, &bp);
+    CHECK(fabs(mu_mod_get(&t, 0u) - 90.0) < 1e-12);
+
+    mu_buff_pool_destroy(&bp);
+    mu_mod_table_destroy(&t);
+}
+
+typedef struct TestOfflineAcc {
+    double   total_dt;
+    uint32_t calls;
+} TestOfflineAcc;
+
+static void test_offline_step_cb(double dt, void* ctx)
+{
+    TestOfflineAcc* acc = (TestOfflineAcc*)ctx;
+    acc->total_dt += dt;
+    ++acc->calls;
+}
+
+static void check_mu_offline(void)
+{
+    /* Clock skew guard */
+    mu_offline_delta d_skew = mu_offline_compute_delta(2000, 1500, 5u, 3600u);
+    CHECK(d_skew.skew_detected == 1u && d_skew.clamped_seconds == 0u);
+
+    /* Below threshold */
+    mu_offline_delta d_small = mu_offline_compute_delta(1000, 1003, 5u, 3600u);
+    CHECK(d_small.below_threshold == 1u && d_small.clamped_seconds == 0u);
+
+    /* Capped */
+    mu_offline_delta d_cap = mu_offline_compute_delta(1000, 10000, 5u, 3600u);
+    CHECK(d_cap.capped == 1u && d_cap.raw_seconds == 9000u && d_cap.clamped_seconds == 3600u);
+
+    mu_sci earned = mu_offline_earn_sci(mu_sci_from_double(10.0), d_cap.clamped_seconds, 0.5);
+    CHECK(fabs(mu_sci_to_double(earned) - 18000.0) < 1e-9);
+
+    TestOfflineAcc acc = { 0.0, 0u };
+    uint32_t steps = mu_offline_simulate(d_cap.clamped_seconds, 1.0, 100u, test_offline_step_cb, &acc);
+    CHECK(steps == 100u && acc.calls == 100u && fabs(acc.total_dt - 3600.0) < 1e-9);
+
+    mu_offline_delta d_live = mu_offline_since(mu_wall_unix_s() - 10, 5u, 3600u);
+    CHECK(d_live.skew_detected == 0u && d_live.clamped_seconds >= 10u && d_live.clamped_seconds <= 12u);
+}
+
+static void check_mu_job_board(void)
+{
+    mu_slot_pool slots;
+    CHECK(mu_slot_pool_init(&slots, 4u));
+    mu_slot_set_cap(&slots, 0u, 2u);
+    CHECK(mu_slot_reserve(&slots, 0u));
+    CHECK(mu_slot_reserve(&slots, 0u));
+    CHECK(!mu_slot_reserve(&slots, 0u));
+    mu_slot_release(&slots, 0u);
+    CHECK(mu_slot_has_free(&slots, 0u));
+    mu_slot_pool_destroy(&slots);
+
+    mu_job_board jb;
+    CHECK(mu_job_board_init(&jb, 8u));
+    mu_job_id j1 = mu_job_post(&jb, 10u, 100u, 1u, 2.0f);
+    mu_job_id j2 = mu_job_post(&jb, 11u, 101u, 5u, 1.0f); /* higher priority */
+    mu_job_id j3 = mu_job_post(&jb, 12u, 102u, 1u, 3.0f);
+    CHECK(mu_job_valid(&jb, j1) && mu_job_valid(&jb, j2) && mu_job_valid(&jb, j3));
+
+    /* Cancel j3 from pending; verify handle invalidated */
+    CHECK(mu_job_release(&jb, j3));
+    CHECK(!mu_job_valid(&jb, j3));
+    CHECK(!mu_job_release(&jb, j3));
+
+    /* Claim highest priority first (j2) */
+    mu_job_id claimed = MU_JOB_INVALID;
+    CHECK(mu_job_claim_next(&jb, 7u, &claimed) && claimed == j2);
+    CHECK(mu_job_claim_next(&jb, 8u, &claimed) && claimed == j1);
+    CHECK(!mu_job_claim_next(&jb, 9u, &claimed));
+
+    mu_job_id ready_ids[4];
+    CHECK(mu_job_tick(&jb, 1.0f, ready_ids, 4u) == 1u);
+    CHECK(ready_ids[0] == j2);
+    CHECK(mu_job_tick(&jb, 1.0f, ready_ids, 4u) == 1u);
+    CHECK(ready_ids[0] == j1);
+
+    uint32_t tid = 0u, oid = 0u, wid = 0u;
+    CHECK(mu_job_take_ready(&jb, &tid, &oid, &wid));
+    CHECK(tid == 10u && oid == 100u && wid == 8u); /* j1 has lower seq=1 */
+    CHECK(mu_job_take_ready(&jb, &tid, &oid, &wid));
+    CHECK(!mu_job_take_ready(&jb, &tid, &oid, &wid));
+    CHECK(!mu_job_valid(&jb, j1) && !mu_job_valid(&jb, j2));
+    mu_job_board_destroy(&jb);
+}
+
+static void check_mu_loot(void)
+{
+    double weights[4] = { 70.0, 20.0, 9.0, 1.0 };
+    mu_loot_table lt;
+    CHECK(mu_loot_init(&lt, 4u));
+    CHECK(mu_loot_build(&lt, weights, 4u));
+
+    mu_pcg32 rng;
+    mu_pcg32_init(&rng, 12345ULL, 1ULL);
+    uint32_t counts[4] = { 0u, 0u, 0u, 0u };
+    for (uint32_t i = 0u; i < 10000u; ++i) {
+        uint32_t r = mu_loot_roll(&lt, &rng);
+        CHECK(r < 4u);
+        ++counts[r];
+    }
+    CHECK(counts[0] > counts[1] && counts[1] > counts[2] && counts[2] > counts[3]);
+    CHECK(counts[0] > 6500u && counts[0] < 7500u);
+
+    /* Pity test: hard_pity = 5 guarantees index 3 by roll 5 */
+    mu_pity_state pity = { 0u, 5u };
+    uint8_t is_rare[4] = { 0u, 0u, 0u, 1u };
+    uint32_t got_rare = 0u;
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if (mu_loot_roll_pity(&lt, &rng, &pity, is_rare, 3u) == 3u)
+            got_rare = 1u;
+    }
+    CHECK(got_rare == 1u);
+
+    /* Unique reroll: mark 0,1,2 owned -> must return 3 */
+    uint64_t owned = (1ULL << 0u) | (1ULL << 1u) | (1ULL << 2u);
+    CHECK(mu_loot_roll_unique(&lt, &rng, &owned, 8u) == 3u);
+
+    mu_loot_destroy(&lt);
+}
+
+static void check_mu_path2d(void)
+{
+    mu_grid g;
+    CHECK(mu_grid_init(&g, 16u, 16u, 4u));
+    /* Build a wall at x=2, y=0..3 leaving gap at y=4 */
+    for (int32_t y = 0; y < 4; ++y)
+        mu_grid_set(&g, 2, y, 1u);
+
+    mu_astar2d_node nodes[64];
+    mu_astar2d_heap_item heap[256];
+    mu_astar2d_scratch sc;
+    mu_astar2d_scratch_init(&sc, nodes, 64u, heap, 256u);
+
+    mu_path2d_pos path[32];
+    mu_path2d_pos start = { 0, 0 };
+    mu_path2d_pos goal  = { 4, 0 };
+    uint32_t plen = mu_astar2d_find(&sc, 0, 0, 8u, 8u, start, goal, false,
+                                    mu_path2d_mu_grid_empty_walkable, &g, path, 32u);
+    CHECK(plen > 4u && plen <= 16u);
+    CHECK(path[0].x == 0 && path[0].y == 0);
+    CHECK(path[plen - 1u].x == 4 && path[plen - 1u].y == 0);
+
+    /* Multi-goal flow field toward (4,0) and (0,4) */
+    uint16_t fdist[64];
+    int8_t fdx[64], fdy[64];
+    int32_t fq[64];
+    mu_flow2d flow;
+    mu_flow2d_init_static(&flow, 0, 0, 8u, 8u, fdist, fdx, fdy, fq);
+    mu_path2d_pos goals[2] = { { 4, 0 }, { 0, 4 } };
+    mu_flow2d_build(&flow, goals, 2u, false, mu_path2d_mu_grid_empty_walkable, &g);
+
+    int32_t cx = 1, cy = 1;
+    uint32_t steps = 0u;
+    int32_t nx = 0, ny = 0;
+    while (mu_flow2d_step(&flow, cx, cy, &nx, &ny) && steps < 32u) {
+        cx = nx;
+        cy = ny;
+        ++steps;
+    }
+    CHECK((cx == 0 && cy == 4) || (cx == 4 && cy == 0));
+
+    mu_grid_destroy(&g);
+}
+
+static void check_mu_popup(void)
+{
+    mu_popups pp;
+    CHECK(mu_popups_init(&pp, 8u));
+    CHECK(mu_popups_spawn_rise(&pp, 10.0f, 20.0f, 0.0f, -40.0f, 1.0f, 1.0f,
+                               0xFFFFFFFFu, MU_EASE_LINEAR, 1u, "+1.2K"));
+    CHECK(mu_popups_spawn_fly(&pp, 0.0f, 0.0f, 100.0f, 0.0f, 0.0f, -50.0f, 2.0f,
+                              1.5f, 0xFFD700FFu, MU_EASE_OUT_QUAD, 2u, "+50"));
+    CHECK(pp.count == 2u);
+    CHECK(strcmp(mu_popups_text(&pp, 0u), "+1.2K") == 0);
+
+    /* Tick 0.5s: rise is halfway up (10, 0), fly is moving */
+    CHECK(mu_popups_tick(&pp, 0.5f) == 0u);
+    CHECK(fabsf(pp.x[0] - 10.0f) < 1e-4f && fabsf(pp.y[0] - 0.0f) < 1e-4f);
+    CHECK(mu_popups_alpha(&pp, 0u) > 0.4f && mu_popups_alpha(&pp, 0u) < 0.6f);
+
+    /* Tick 0.6s: rise (1.0s) expires and swap-removes; fly becomes index 0 */
+    CHECK(mu_popups_tick(&pp, 0.6f) == 1u);
+    CHECK(pp.count == 1u);
+    CHECK(strcmp(mu_popups_text(&pp, 0u), "+50") == 0);
+
+    CHECK(mu_popups_tick(&pp, 1.0f) == 1u);
+    CHECK(pp.count == 0u);
+    mu_popups_destroy(&pp);
+}
+
+static void check_mu_draw2d(void)
+{
+    mu_draw2d d;
+    CHECK(mu_draw2d_init(&d, 256u, 512u));
+    uint32_t col = mu_rgba8(255u, 200u, 100u, 255u);
+    uint32_t out = mu_rgba8(40u, 30u, 20u, 255u);
+
+    mu_draw2d_rect(&d, 0.0f, 0.0f, 10.0f, 20.0f, col);
+    CHECK(d.vtx_count == 4u && d.idx_count == 6u);
+
+    mu_draw2d_outlined_round_rect(&d, 10.0f, 10.0f, 40.0f, 30.0f, 6.0f, 2.0f, 3u, col, out);
+    CHECK(d.vtx_count > 4u && d.idx_count > 6u);
+
+    mu_draw2d_ring_arc(&d, 50.0f, 50.0f, 8.0f, 12.0f, 0.0f, MU_DRAW2D_PI, 8u, col);
+    CHECK(d.vtx_count <= d.vtx_cap && d.idx_count <= d.idx_cap);
+    for (uint32_t i = 0u; i < d.idx_count; ++i)
+        CHECK(d.idx[i] < d.vtx_count);
+
+    mu_draw2d_reset(&d);
+    CHECK(d.vtx_count == 0u && d.idx_count == 0u);
+    mu_draw2d_destroy(&d);
+}
+
 int main(void)
 {
     printf("=== mu macros ===\n");
@@ -3304,6 +3648,15 @@ int main(void)
     check_mu_stochastic_grammar();
     check_mu_lsystem();
     check_mu_reaction_diffusion();
+    check_mu_sci();
+    check_mu_econ();
+    check_mu_mod();
+    check_mu_offline();
+    check_mu_job_board();
+    check_mu_loot();
+    check_mu_path2d();
+    check_mu_popup();
+    check_mu_draw2d();
 
     if (failures == 0)
         printf("\nAll checks passed.\n");

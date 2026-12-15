@@ -458,26 +458,26 @@ MU_INLINE mu_f32x4 mu_f32x4_cmplt(mu_f32x4 a, mu_f32x4 b)
 MU_INLINE mu_f32x4 mu_f32x4_and(mu_f32x4 a, mu_f32x4 b)
 {
     mu_f32x4 r;
-    r.v = vandq_f32(a.v, b.v);
+    r.v = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a.v), vreinterpretq_u32_f32(b.v)));
     return r;
 }
-/* (~a) & b  ==  b & ~a == vbicq_f32(b, a)  — operands are swapped vs SSE. */
+/* (~a) & b  ==  b & ~a == vbicq_u32(b, a)  — operands are swapped vs SSE. */
 MU_INLINE mu_f32x4 mu_f32x4_andnot(mu_f32x4 a, mu_f32x4 b)
 {
     mu_f32x4 r;
-    r.v = vbicq_f32(b.v, a.v);
+    r.v = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(b.v), vreinterpretq_u32_f32(a.v)));
     return r;
 }
 MU_INLINE mu_f32x4 mu_f32x4_or(mu_f32x4 a, mu_f32x4 b)
 {
     mu_f32x4 r;
-    r.v = vorrq_f32(a.v, b.v);
+    r.v = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(a.v), vreinterpretq_u32_f32(b.v)));
     return r;
 }
 MU_INLINE mu_f32x4 mu_f32x4_xor(mu_f32x4 a, mu_f32x4 b)
 {
     mu_f32x4 r;
-    r.v = veorq_f32(a.v, b.v);
+    r.v = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(a.v), vreinterpretq_u32_f32(b.v)));
     return r;
 }
 
