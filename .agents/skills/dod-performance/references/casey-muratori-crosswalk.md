@@ -5,25 +5,26 @@ for several rules here. This page maps each lesson to the rule that enforces it
 and the `mu_*` piece that implements it, so nobody re-derives the doctrine or
 re-implements the tool.
 
-The talks are evidence and procedure; `AGENTS.md` §1 is still the authority.
+The talks are evidence and procedure; `AGENTS.md` §1 is still the authority
+(`docs/DOD_REFERENCE.md` §1 carries the longer rationale).
 
 | Talk / essay | Lesson | Enforced in | Exists today |
 |---|---|---|---|
-| **"Clean" Code, Horrible Performance** | Organize by operation, not type. Fuse cases that differ only by a coefficient into a table; duplicating a hot loop for another layout is not a DRY violation. | `AGENTS.md` §4.4, §4.9, §12.6 | plain C; no library piece needed |
-| **Waste** / **Removing Waste** | Five multipliers, in order: waste, IPC, SIMD, cache, threads. Delete redundant work before accelerating what remains. | `AGENTS.md` §1 R12, §2.5 | method only |
-| **Instructions Per Clock** / **Analyzing Dependency Chains** | Break serial chains with 4–8 independent accumulators; Estrin over Horner. | `AGENTS.md` §5.9 | `perf_test/bench_branch_ilp_alu.c` |
-| **In-order Interleaving** / **Block Interleaving** | Independent streams keep the scheduler fed; round-robin and block interleaving trade register pressure against cache footprint. | `AGENTS.md` §5.9 | no dedicated bench |
-| **Single Instruction, Multiple Data** / Part 5 SIMD | Predicate → mask → blend, branchless abs, shuffles, transpose, gather. | `AGENTS.md` §7 | `mu/mu_simd.h` (4-wide baseline); wider kernels stay at the call site |
-| **Caching** / **Cache Sets and Indexing** / **Unaligned Load Penalties** | Locality before instruction count; pad power-of-two pitches; unaligned loads that cross a line are not free. | `AGENTS.md` §2.5, §6.1, §6.12 | `mu/mu_columnar.h`; `perf_test/bench_alignment.c` measures the split-load cost |
-| **Repetition Testing** | Report cold and warm separately; latency floors come from the minimum over many repetitions, not one lucky run. | `AGENTS.md` §2.6 | `mu/mu_bench.h` (median of batch means, stability cutoff, faults/RSS); `perf_test/bench_cold_warm.c` |
-| **Page Faults** / **Powerful Page Mapping** / **Faster Reads with Large Pages** | First touch costs a fault; huge pages cut TLB and prefetch boundaries. | `AGENTS.md` §2.6, §6.13, §9.8 | `mu_bench_os_counters_now()` (minor/major faults, RSS); `mu/mu_vm.h`, `mu/mu_vm_arena.h` |
-| **Memory-Mapped Files** / **2x Faster File Reads** / **Overlapping File Reads** | Map instead of copy; overlap I/O with computation. | `AGENTS.md` §6.13 | `mu/mu_files.h` (`mu_files_mmap_read`), `mu/mu_mmap_store.h` |
-| **Reading ASM** / **Estimating Cycles** / **How to Use uops.info** | Read the hot loop; instruction costs come from the target µarch, not memory. | `AGENTS.md` §2.6, §12.7 | `perf_test/` + `perf annotate` workflow; `mu_bench --pmu` for cycles/instructions/IPC |
-| **Selectively Preventing Optimizations** / **Dead Code Elimination Prevention** | A store to a static nothing reads is dead; `volatile` is not a barrier; `-flto` can defeat a local asm barrier. | `AGENTS.md` §2.6 | `MU_OPAQUE(x)` / `MU_SINK(x)` in `mu_macros.h`; `MU_BENCH_DO_NOT_OPTIMIZE` stays benchmark-local; `perf_test/test_macros_opaque.c` |
-| **Branchless Absolute Value** / **SIMD Predicates** | Predication and masks instead of data-dependent branches. | `AGENTS.md` §5.3, §7 | `mu/mu_simd.h` |
-| **Turns are Better than Radians** | Wrap angles in turns at API boundaries; convert at the libm call. | `AGENTS.md` §12.14 | `mu/mu_math.h` (`mu_turn_wrap`, `mu_turn_delta`, `mu_turn_lerp`, `mu_sin_turns`, `mu_cos_turns`, `mu_atan2_turns`, radian conversions); `perf_test/test_turns.c` |
-| **The Pit of Success** | The fast, correct path is the default, not an opt-in. | `AGENTS.md` §12.6 | `mu_bench` auto-sizing; `mu_vm_arena` one-call reserve/commit |
-| **Performance Excuses Debunked** | "Fast enough" and "the compiler will handle it" are hypotheses until measured. | `AGENTS.md` §2.4, §2.6 | method only |
+| **"Clean" Code, Horrible Performance** | Organize by operation, not type. Fuse cases that differ only by a coefficient into a table; duplicating a hot loop for another layout is not a DRY violation. | `docs/DOD_REFERENCE.md` §4.4, §4.9, §12.6 | plain C; no library piece needed |
+| **Waste** / **Removing Waste** | Five multipliers, in order: waste, IPC, SIMD, cache, threads. Delete redundant work before accelerating what remains. | `docs/DOD_REFERENCE.md` §1 R12, §2.5 | method only |
+| **Instructions Per Clock** / **Analyzing Dependency Chains** | Break serial chains with 4–8 independent accumulators; Estrin over Horner. | `docs/DOD_REFERENCE.md` §5.9 | `perf_test/bench_branch_ilp_alu.c` |
+| **In-order Interleaving** / **Block Interleaving** | Independent streams keep the scheduler fed; round-robin and block interleaving trade register pressure against cache footprint. | `docs/DOD_REFERENCE.md` §5.9 | no dedicated bench |
+| **Single Instruction, Multiple Data** / Part 5 SIMD | Predicate → mask → blend, branchless abs, shuffles, transpose, gather. | `docs/DOD_REFERENCE.md` §7 | `mu/mu_simd.h` (4-wide baseline); wider kernels stay at the call site |
+| **Caching** / **Cache Sets and Indexing** / **Unaligned Load Penalties** | Locality before instruction count; pad power-of-two pitches; unaligned loads that cross a line are not free. | `docs/DOD_REFERENCE.md` §2.5, §6.1, §6.12 | `mu/mu_columnar.h`; `perf_test/bench_alignment.c` measures the split-load cost |
+| **Repetition Testing** | Report cold and warm separately; latency floors come from the minimum over many repetitions, not one lucky run. | `docs/DOD_REFERENCE.md` §2.6 | `mu/mu_bench.h` (median of batch means, stability cutoff, faults/RSS); `perf_test/bench_cold_warm.c` |
+| **Page Faults** / **Powerful Page Mapping** / **Faster Reads with Large Pages** | First touch costs a fault; huge pages cut TLB and prefetch boundaries. | `docs/DOD_REFERENCE.md` §2.6, §6.13, §9.8 | `mu_bench_os_counters_now()` (minor/major faults, RSS); `mu/mu_vm.h`, `mu/mu_vm_arena.h` |
+| **Memory-Mapped Files** / **2x Faster File Reads** / **Overlapping File Reads** | Map instead of copy; overlap I/O with computation. | `docs/DOD_REFERENCE.md` §6.13 | `mu/mu_files.h` (`mu_files_mmap_read`), `mu/mu_mmap_store.h` |
+| **Reading ASM** / **Estimating Cycles** / **How to Use uops.info** | Read the hot loop; instruction costs come from the target µarch, not memory. | `docs/DOD_REFERENCE.md` §2.6, §12.7 | `perf_test/` + `perf annotate` workflow; `mu_bench --pmu` for cycles/instructions/IPC |
+| **Selectively Preventing Optimizations** / **Dead Code Elimination Prevention** | A store to a static nothing reads is dead; `volatile` is not a barrier; `-flto` can defeat a local asm barrier. | `docs/DOD_REFERENCE.md` §2.6 | `MU_OPAQUE(x)` / `MU_SINK(x)` in `mu_macros.h`; `MU_BENCH_DO_NOT_OPTIMIZE` stays benchmark-local; `perf_test/test_macros_opaque.c` |
+| **Branchless Absolute Value** / **SIMD Predicates** | Predication and masks instead of data-dependent branches. | `docs/DOD_REFERENCE.md` §5.3, §7 | `mu/mu_simd.h` |
+| **Turns are Better than Radians** | Wrap angles in turns at API boundaries; convert at the libm call. | `docs/DOD_REFERENCE.md` §12.14 | `mu/mu_math.h` (`mu_turn_wrap`, `mu_turn_delta`, `mu_turn_lerp`, `mu_sin_turns`, `mu_cos_turns`, `mu_atan2_turns`, radian conversions); `perf_test/test_turns.c` |
+| **The Pit of Success** | The fast, correct path is the default, not an opt-in. | `docs/DOD_REFERENCE.md` §12.6 | `mu_bench` auto-sizing; `mu_vm_arena` one-call reserve/commit |
+| **Performance Excuses Debunked** | "Fast enough" and "the compiler will handle it" are hypotheses until measured. | `docs/DOD_REFERENCE.md` §2.4, §2.6 | method only |
 
 ## Implemented, with local evidence
 

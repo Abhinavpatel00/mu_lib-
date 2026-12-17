@@ -13,7 +13,7 @@ description: >
 
 # Skill: Data-Oriented Multithreading, Lock-Free & Fibers in C (Separated Module)
 
-> **Prime Separation Rule (`AGENTS.md` Part II):**
+> **Prime Separation Rule (`docs/DOD_REFERENCE.md` Part II):**
 > NEVER use threads to compensate for bloated AoS structs, pointer chasing, or scalar branches. Optimize single-core layout and SIMD **first** (`dod-performance` + `simd-hardware-c`). Keep single-threaded transform kernels 100% pure (`void transform(T * restrict out, const T * restrict in, size_t n)`) and compose multithreading in a **separate scheduling/dispatch layer** over disjoint `[begin, end)` slices!
 
 ---
@@ -36,7 +36,7 @@ description: >
 ## 2. Operating Procedure
 
 ### Step 1 — Partition Data Ownership First ("Don't Share")
-1. Size worker threads to **physical CPU cores** (avoid running heavy AVX2/memory-bound workers on sibling HyperThreads sharing the same 48 KB L1d cache and store buffer).
+1. Size worker threads to **physical CPU cores** (avoid running heavy AVX2/memory-bound workers on sibling HyperThreads sharing the same 48 KB L1d cache and store buffer). Detect topology rather than trusting `nproc`: inspect `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`, `lscpu -e`, or add a small probe; pin hot workers (`taskset -c`, `sched_setaffinity`) only when measurements justify it.
 2. Split arrays into disjoint slices aligned to **64-byte cache-line boundaries** (`grain >= 1024` elements, `>= 25 µs` work per job).
 3. For variable-count outputs (parallel filter/cull), use **2-pass prefix sum**:
    - Pass 1: Each worker counts survivors into local register `count[w]`.
@@ -50,12 +50,15 @@ description: >
    - `memory_order_relaxed` for independent stats/IDs.
    - `memory_order_acquire` / `memory_order_release` for queue handoffs, seqlocks, and pointer publication (compiles to plain `mov` on x86-64 TSO — zero `mfence`!).
    - Reserve `memory_order_seq_cst` strictly for Dekker-style Chase-Lev last-element steal races.
+4. **Budget atomic instruction cost.** An uncontended `lock add`/`cmpxchg` is ~20 cycles; contended, it can exceed 100 cycles and serializes the line. `mfence` is ~30 cycles; `xchg` and `cmpxchg` carry an implicit lock. On x86-64, acquire/release are plain moves; a `seq_cst` store costs `xchg`/`mfence`. Never put an atomic RMW on a hot per-element path or a line shared with read-only fields — batch into local registers/arenas and publish once.
+5. **Spin with backoff, not with fire.** Spinlocks must be TTAS (`mu_spinlock` does this) and use `mu_cpu_relax()` (`pause`/`yield`) between attempts; add exponential backoff or hand off to a futex/condvar beyond a short threshold so a descheduled holder does not burn a core (especially on SMT siblings sharing an execution unit). Verify contention with `perf lock stat` / `perf c2c`, not by assuming `pause` fixes it.
 
-### Step 3 — Use `mylib` Concurrency Primitives
+### Step 3 — Use `mu` (`mu_lib`) Concurrency Primitives
+- `mu_atomic.h` (C11 atomic wrappers, `mu_cpu_relax()`, acquire/release barriers)
 - `mu_task_scheduler.h` (`mu_sched_parallel_for`, task priorities, completion counters)
 - `mu_thread_system.h` (worker pool + atomics)
 - `mu_spsc_queue.h` / `mu_mpmc_queue.h` (bounded lock-free queues)
-- `mu_sync.h` (`mu_seqlock`, lightweight spin/Parker primitives)
+- `mu_sync.h` (`mu_spinlock`, `mu_rwlock`, `mu_seqlock`; spinlocks use TTAS + pause)
 - `mu_deferred_free.h` (epoch-based safe memory reclamation)
 - `mu_slab.h` (per-thread fast-path + remote-free slab allocator)
 - See `tasks_not_threads/` (`01_task_pool.c` .. `08_memory_model.c`) and `references/lockfree-fibers-kernel.md` for complete reference patterns.

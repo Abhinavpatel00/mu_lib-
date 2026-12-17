@@ -246,7 +246,12 @@ roles concurrently. Classic use: recycling entity/instance slots in a pool.
 
 ---
 
-## mu_min_containers.h — standalone minimalist containers
+## mu_min_containers.h — standalone minimalist containers (historical)
+
+> **Not shipped in the current tree.** `mu/mu_min_containers.h` is not present
+> under `mu/` (it survives only in `perf_test/.before_mu/` as a baseline).
+> Use `mu_array.h` for stretchy buffers and `mu_hash_table.h` / `mu_swiss_map.h`
+> for hash maps. The notes below are kept for historical comparison.
 
 A dependency-free subset with a slightly different style (`MUC_API`,
 `MUC_MALLOC` overrides). Useful when you want just the basics without the
@@ -306,6 +311,6 @@ No allocation, no growth: you own the arrays, capacity is yours to plan.
   intrusive index-list idea as `mu_string.h`, separate implementation for
   standalone use.
 
-Choose one family per project: `mu_array.h`+`mu_string.h` inside `mu.h`, or
-`mu_min_containers.h` standalone — mixing both in one file works but
-multiplies container concepts.
+Historically this section was used as the dependency-free alternative to
+`mu_array.h` + `mu_string.h`; in the current tree, use `mu_array.h` and
+`mu_string.h` inside `mu.h` (or `mu_hash_table.h` for maps).

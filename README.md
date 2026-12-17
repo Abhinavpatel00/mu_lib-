@@ -1,4 +1,4 @@
-# mylib (`mu`)
+# mu_lib (`mu`)
 
 A C99 single-header collection of data structures, allocators, math, ECS, and
 concurrency primitives for engine and tools code. One umbrella header:

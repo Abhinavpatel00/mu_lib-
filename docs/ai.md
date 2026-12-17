@@ -71,7 +71,7 @@ mu_replay_record(&replay, tick, packed_inputs);
 - **`mu_replay` under all of it.** Inputs + state digests + rollback: the
   netcode contract in its smallest honest form. Pair with `mu_fixed` for
   deterministic math and `mu_save` for persistence.
-- **Determinism rule (AGENTS.md 3.18):** AI modules take an explicit
+- **Determinism rule (`DOD_REFERENCE.md` §3.18):** AI modules take an explicit
   `uint32_t* rng` (or a stream) and never call the platform RNG. Same seed,
   same behavior, across `-O0/-O2/-O3` and across the C99/C++14 TUs.
 

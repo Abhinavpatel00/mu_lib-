@@ -295,9 +295,8 @@ stays visible and `largest_continuous_range` is always exact.
 High-performance SwissTable open-addressed maps and sets live in `mu_hash_table.h`
 (`mu_ht_*`, `MU_HT_DEFINE_MAP` / `MU_HT_DEFINE_SET`) and `mu_swiss_map.h`
 (`mu_swiss_map`, `mu_swiss_set` + SoA `mu_dense_map`, 64B cache-aligned with
-lookup prefetching). Standalone minimalist `mu_hash64` lives in
-`mu_min_containers.h` ([containers.md](containers.md)), and static-key `mu_phf`
-minimal perfect hash lives in `mu_perfect_hash.h`.
+lookup prefetching). Static-key `mu_phf` minimal perfect hash lives in
+`mu_perfect_hash.h`.
 
 ### `mu_ht_*` (`mu_hash_table.h`) — generic & built-in SwissTable maps and sets
 
@@ -358,7 +357,7 @@ my_imap_destroy(&imap);
 | General typed map / set, strings, destructors, allocators | `mu_ht_*` / `MU_HT_DEFINE_MAP` (`mu_hash_table.h`) |
 | Fixed caller-owned buffer, `u64 -> u64` | `mu_swiss_map_init_static` (`mu_swiss_map.h`) |
 | Dense SoA `u64 -> u64` iteration + lookup | `mu_dense_map` (`mu_swiss_map.h`) |
-| Minimal standalone header without `mu.h` | `mu_hash64` (`mu_min_containers.h`) |
+| Custom key/value type or destructor hooks | `MU_HT_DEFINE_MAP` / `_EX` (`mu_hash_table.h`) |
 | Static keys, O(1) perfect lookup | `mu_phf` (`mu_perfect_hash.h`) |
 
 ### `mu_phf` — runtime u64 minimal perfect hash

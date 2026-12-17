@@ -15,7 +15,8 @@ description: >
 # Skill: chunked text buffers
 
 Load `dod-performance` first — this skill is a specialization of it, not a
-replacement. `AGENTS.md` remains the style contract.
+replacement. `AGENTS.md` is the short style contract; `docs/DOD_REFERENCE.md`
+is the long reference manual (all `§X` citations below mean that file).
 
 ## Routing
 
@@ -37,8 +38,8 @@ a **102 KB** file — 5176 bytes per single-byte insert. Scaling the fill target
 with document size cut that 7.5× and made editing **1.49× faster** with the
 index completely untouched. No amount of index tuning recovers a 64× copy.
 
-This is `AGENTS.md` §2.5 (bandwidth first) applied to a domain where it is
-routinely forgotten, because the literature emphasizes the tree.
+This is `docs/DOD_REFERENCE.md` §2.5 (bandwidth first) applied to a domain
+where it is routinely forgotten, because the literature emphasizes the tree.
 
 ## Non-negotiables for this domain
 

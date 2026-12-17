@@ -3,6 +3,12 @@
 Companion to `.agents/skills/dod-performance/SKILL.md`. Condensed rules,
 defaults, formulas and diagrams. Full narrative: project-root `dodnotes.txt`.
 
+> **Numbers are local evidence, not specifications.** Every ratio in §15 was
+> measured on the machine and flags recorded in `perf_test/PERF_PROOFS.md`.
+> Treat it as a hypothesis for your CPU, compiler and working set; rerun the
+> proof before quoting it. An AVX-512 kernel can lose to AVX2 on a hybrid client
+> CPU, and a wider vector never fixes a bandwidth-bound loop.
+
 ---
 
 ## 1. Core transformations
@@ -337,18 +343,20 @@ MICROARCHITECTURE & VM:
 
 HIGH-PERF DATA STRUCTURES (`mu/*.h` Wave 3):
   Contiguous CSR Graph (mu_csr)         32.72x vs pointer-chased heap graph
-  Flat SIMD SwissTable (mu_swiss_map)    6.44x lookup vs mu_hash32 (% cap)
+  Flat SIMD SwissTable (mu_swiss_map)    6.44x lookup vs legacy open-address baseline
   mu_dense_map Contiguous SoA Values   178.17x iteration vs sparse hash scan
   Eytzinger BFS + Prefetch (mu_eytzinger)5.92x vs std::lower_bound (16 MB)
   16-Ary Cache-Line AVX2 S+Tree          9.79x vs std::lower_bound (16 MB)
   AVX2 Split-Block Bloom (mu_bloom)      8.31x vs 6-probe scalar mu_bloom
   4-Level HierBitset (mu_hier_bitset)  318.68x vs flat 16.7M bitset (sparse)
   Roaring Hybrid (8KB Bitset + u16[])  209.45x vs sorted uint32[] merge
-  Static Xor8 / BFuse8 (mu_xor_filter)   5.37x + 38% smaller vs scalar Bloom
+  Static Xor8 (mu_xor_filter)            5.37x + 38% smaller vs scalar Bloom
   1-Hist LSD Radix + FloatFlip (mu_sort)18.67x vs libc qsort() on f32
   SoA 4-Heap / Timer Wheel              2.25x / 15.42x vs AoS binary heap
 
 COMPILER, LOOP TILING & SPECIAL ISA:
+  Runtime dispatch (mu_cpu)              cache mu_cpu_caps() once; MU_CPU_TARGET variants + fallback
+  AVX-512 vs AVX2 on hybrid client        measure both; E-cores may lack AVX-512 / downclock
   Loop Interchange i-k-j / 4x16 Tile    20.07x / 44.13x vs naive i-j-k GEMM
   3-Lane CRC32C / 4-Lane AES-NI Hash    32.28x / 76.59x vs FNV-1a (54.8 GB/s)
   Lemire SIMD StreamVByte (mu_fast_codec)43.93x vs Protobuf LEB128 (5.6B ints/s)

@@ -98,7 +98,7 @@ Project layout for a C game:
   sim/              movement, collision, gameplay, ai
   anim/             curves, blending, skinning
   assets/           manifest, loaders, offline conversion
-  math/             vec/mat/transform (or crop from mylib/cglm)
+  math/             vec/mat/transform (or use cglm / mu_ecs transforms)
   plat/             window, input, files, timers
 ```
 

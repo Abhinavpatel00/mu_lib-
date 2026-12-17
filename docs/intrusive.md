@@ -1,4 +1,4 @@
-# Intrusive data structures (`mu_dlist.h`, and the rule in AGENTS.md 3.15)
+# Intrusive data structures (`mu_dlist.h`, and the rule in `DOD_REFERENCE.md` §3.15)
 
 **Rule:** if an object has to be a member of a container, the link goes *inside*
 the object. The container owns no nodes and allocates nothing.
@@ -76,7 +76,7 @@ than the lower bound, and the lower bound is what a reader should plan with.
 
 * An object in several containers needs several links (one per container) - fine, but count the bytes.
 * Objects shorter-lived than their membership (temporary lookup keys).
-* Hot SoA streams where a link field would break unit stride (AGENTS.md 3.2 wins).
+* Hot SoA streams where a link field would break unit stride (`DOD_REFERENCE.md` §3.2 wins).
 * Anything that gets shallow-copied: two copies would share the same links.
 
 ## See also

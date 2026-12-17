@@ -15,16 +15,17 @@ description: >
 # Skill: Data-Oriented Game Engine, End to End
 
 This skill composes a whole real-time game/engine. It is **built on**
-`dod-performance`: load and apply that skill first, plus `mu_lib/AGENTS.md`
-§0–§1 only (see loading note below). Everything
-in `dod-performance` — existence-based processing, branch discipline, SoA,
-arenas, ownership-based concurrency, measure-first — is assumed here. This
-skill only adds the **game-level composition**: how the pieces fit together,
-in what order, and where the classic performance traps are.
+`dod-performance`: load and apply that skill first, plus the short contract
+`AGENTS.md` §1 only (see loading note below). Everything in `dod-performance` —
+existence-based processing, branch discipline, SoA, arenas, ownership-based
+concurrency, measure-first — is assumed here. This skill only adds the
+**game-level composition**: how the pieces fit together, in what order, and
+where the classic performance traps are.
 
-Load `mu_lib/AGENTS.md` §0–§1 always, then only the section for your
-subsystem (router table in `mugfx/AGENTS.md`). Never read `AGENTS.md` or
-`dodnotes.txt` whole (~79K tokens); grep `dodnotes.txt` for your topic.
+Load `AGENTS.md` §1 always, then only the `docs/DOD_REFERENCE.md` section for
+your subsystem (router table in `mugfx/AGENTS.md`). Never read
+`docs/DOD_REFERENCE.md` or `dodnotes.txt` whole (~79K tokens); grep
+`dodnotes.txt` for your topic.
 
 ---
 
@@ -233,15 +234,16 @@ See `dod-performance` step 7 and `references/subsystem-recipes.md`.
 
 ---
 
-## 4. Use `mylib` (`mu`) — the engine's standard library
+## 4. Use `mu` (`mu_lib`) — the engine's standard library
 
-Never hand-roll a container or allocator; extend `mylib` instead. Game-relevant
+Never hand-roll a container or allocator; extend `mu` instead. Game-relevant
 primitives (verified against the headers):
 
 | Engine need | Use |
 |---|---|
 | Entities (id + generation) | `mu_ecs_*` or `mu_bulk_storage_*` + `mu_sparse_set_*` |
 | Component tables | SoA arrays + `mu_sparse_set` / `mu_sparse_set_at` dense iteration |
+| Typed SoA columns (64 B aligned) | `mu_columnar.h` |
 | Transforms (SoA + hierarchy) | `mu_ecs_transform_*` (index links, propagate) |
 | Dense active sets | `mu_sparse_set_*` |
 | Visibility / flags | `mu_bitset_*` (`next_set_bit`, `for_each`, set algebra) |
@@ -249,25 +251,32 @@ primitives (verified against the headers):
 | Mesh↔material, tag buckets | `mu_multi_index_*` |
 | Variable children (nodes, edges, bones) | `mu_chunked_u32_array_*` |
 | Packed strings (names, paths) | `mu_string_arena_*` |
-| Frame/level/ring memory | `mu_arena`, `mu_linear_allocator`, `mu_ring_allocator` |
+| Frame/level/ring memory | `mu_arena`, `mu_linear_allocator`, `mu_ring_allocator`, `mu_vm_arena.h` |
 | Fixed-size object pools | `mu_pool_*` |
-| Variable allocations, streaming | `mu_buddy_*`, `offset_allocator.h` |
-| Leak/corruption tracking | `mu_mmgr.h` |
+| Variable allocations, streaming | `mu_buddy_*`, `mu/mu_offset_allocator.h` |
+| Leak/corruption tracking | `mu/mu_mmgr.h` |
+| Broad phase / spatial index | `mu_spatial_hash.h`, `mu_spatial_array.h` |
+| Static graph / adjacency | `mu_csr.h` |
+| Open set / priority queues | `mu_indexed_heap.h`, `mu_four_heap.h` |
+| Timers / scheduled events | `mu_timer_wheel.h`, `mu_rog_scheduler_*` |
+| Read-mostly shared tables | `mu_sync.h` (`mu_seqlock`), `mu_deferred_free.h` (epoch RCU) |
+| Cross-thread pipes / per-thread slabs | `mu_spsc_queue.h`, `mu_slab.h` |
 | Deterministic RNG (replays, gen) | `mu_pcg32_*` |
 | World noise (terrain, warp, fBm) | `mu_noise_math.h` |
 | Grids, FOV, LOS, A*, BFS/Dijkstra maps | `mu_roguelike.h` |
 | Tick/scheduled events | `mu_rog_scheduler_*` |
 | Jobs/parallel systems | `mu_task_scheduler.h` (`mu_sched_*`) |
 | Worker pool + atomics | `mu_thread_system.h` (`mu_ts_*`) |
+| Runtime ISA dispatch (cache `mu_cpu_caps()`) | `mu/mu_cpu.h` |
+| Frame/system timing & benchmark harness | `MU_SCOPE_TIMER`, `mu_time_now()`, `mu_bench.h` |
 | Quantization for GPU attributes | `mu_bitpacking.h` |
-| Frame/system timing | `MU_SCOPE_TIMER`, `mu_time_now()` |
 
 Flow fields: build them as **Dijkstra/BFS maps** from the goal
 (`mu_rog_dijkstra_map8`, `mu_rog_bfs_distance4`) over a grid of `mu_rog_grid_u8`,
 then store one direction/step cost per cell. All units read the same field —
 no per-unit pathfinding.
 
-If a primitive is missing, add a small reusable one under `mylib/mu/` with the
+If a primitive is missing, add a small reusable one under `mu/` with the
 `MU_API`/`MU_STATIC` linkage model, `mu_malloc` overrides and `MU_ASSERT` on
 contract violations.
 
@@ -336,7 +345,7 @@ MEMORY / CONCURRENCY
 
 PROCESS
 [ ] measured frame time on the real workload, before and after changes
-[ ] compiles warning-clean; mylib used, not reinvented
+[ ] compiles warning-clean; `mu` used, not reinvented
 ```
 
 ---
@@ -348,7 +357,8 @@ PROCESS
 - `references/subsystem-recipes.md` — ECS, collision/flow fields, animation,
   culling, LOD, renderer batching/instancing, GPU layout, streaming, profiling.
 - Skill `dod-performance` — the underlying rules (load this first).
-- Project root `mu_lib/AGENTS.md` (§0–§1 always; sections on demand) and
-  `dodnotes.txt` (grep by topic, never whole) — the full doctrine.
-- `mylib/docs/` — per-module details (`ecs.md`, `concurrency.md`, `roguelike.md`,
+- Project root `AGENTS.md` (§1 always; the short contract) and
+  `docs/DOD_REFERENCE.md` (sections on demand) — the full doctrine.
+- `dodnotes.txt` (grep by topic, never whole) — human-readable DOD notes.
+- `docs/` — per-module details (`ecs.md`, `concurrency.md`, `roguelike.md`,
   `math.md`, `containers.md`, `sets-and-ids.md`, `allocators.md`).

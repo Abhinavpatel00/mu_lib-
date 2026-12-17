@@ -1,17 +1,20 @@
-# AGENTS.md — Data-Oriented C for Maximum Performance
+# DOD Reference — Data-Oriented C for Maximum Performance
 
-> **What this file is.** The single code contract for this repository and for
-> every project that vendors it (including `mugfx`). Operating instructions for
-> any AI agent or human writing C here: one person's C style, the
-> Data-Oriented Design (DOD) doctrine, and the rules for using the bundled
-> `mylib` (`mu`).
+> **What this file is.** The long-form reference manual behind `../AGENTS.md`
+> (the short, normative contract) for this repository and for every project that
+> vendors it (including `mugfx`). It carries the C style, the Data-Oriented
+> Design (DOD) doctrine, the hardware models, and the rules for using the
+> bundled `mu` library. **Every `§X` citation in `.agents/skills/**` means this
+> file.** The old filename was `AGENTS.md`; the short contract kept that name.
 >
 > **Prime directive:** lay data out for the loop you will run, remove every
 > branch the layout makes unnecessary, own your memory explicitly, reduce
 > dependencies, and measure everything you claim.
 >
 > **Scope and precedence.**
-> - **§1 is the contract.** Sixteen numbered rules. Binding.
+> - **`../AGENTS.md` §1 is the contract.** Sixteen numbered rules. Binding.
+>   §1 below restates them with the full rationale; if the two disagree, the
+>   short contract wins.
 > - **§12–§15 are the detail** behind those rules: style mechanics, `mu` usage,
 >   anti-patterns, review checklist. Also binding.
 > - **§2–§11, §16–§19 and Part II are reference.** They explain the theory,
@@ -24,7 +27,7 @@
 >   backend constraints). It may not keep a local copy of these rules.
 >
 > **How to read it.**
-> - Writing or changing code → §0–§1 always, then the linked section, then §15.
+> - Writing or changing code → `../AGENTS.md` always, then the linked section here, then §15.
 > - Choosing a container or allocator → §13.1.
 > - Reviewing before "done" → §15.
 > - Optimizing → §2.4–§2.6 for the method, then the relevant §3–§11 section.
@@ -32,18 +35,19 @@
 >
 > **Contents.** §0 summary · §1 rules · §2 workflow · §3 layout · §4 existence ·
 > §5 branches · §6 memory · §7 SIMD · §8 concurrency pointer · §9 allocation ·
-> §10 search/sort · §11 simulation · §12 C style · §13 `mylib` · §14 anti-patterns ·
+> §10 search/sort · §11 simulation · §12 C style · §13 `mu` · §14 anti-patterns ·
 > §15 checklist · §16 examples · §17 philosophy · §18 industry playbook ·
 > §19 benchmark proofs · Part II multithreading.
 >
 > **Companion documents (procedures and evidence, not additional rules):**
 > - `dodnotes.txt` — the human-readable DOD, hardware, SIMD & data-structure notes.
-> - `perf_test/PERF_PROOFS.md` — runnable C microbenchmark proofs (`make run-proofs`, `make run-mt-proofs`).
+> - `perf_test/PERF_PROOFS.md` — runnable C microbenchmark proofs (`make -C perf_test run-proofs`, `make -C perf_test run-mt-proofs`).
 > - `.agents/skills/dod-performance/SKILL.md` — single-threaded DOD & memory layout.
 > - `.agents/skills/simd-hardware-c/SKILL.md` — x86-64 microarchitecture, SWAR, BMI2, AVX2/AVX-512.
 > - `.agents/skills/game-engine-dod/SKILL.md` — frame, ECS, culling, animation, rendering.
 > - `.agents/skills/multithreading-dod/SKILL.md` — strict Part II companion.
-> - `docs/making_a_demo.txt` — adding a graphics demo or prototype.
+> - `.agents/skills/text-buffer-dod/SKILL.md` — chunked text buffers / editor latency.
+> - `docs/README.md` — per-module documentation index.
 >
 > **Structural rule on multithreading:** single-threaded desktop hardware
 > efficiency (cache lines, TLB, ILP, branchless execution, full SIMD) always
@@ -66,7 +70,7 @@ branch-light, dependency-light. Represent state by **existence** (table
 membership, bitsets, sparse sets) instead of by flags and `switch`es. Use
 **IDs/handles** instead of long-lived pointers. Prefer **static, fixed-capacity,
 or arena-backed** storage. When a reusable primitive is missing, **add it to
-`mylib`** rather than hand-rolling a one-off. Then **measure** — the compiler
+`mu`** rather than hand-rolling a one-off. Then **measure** — the compiler
 can eliminate instructions, but it cannot rescue a fundamentally poor data
 layout.
 
@@ -120,8 +124,8 @@ is the authority. A rule is conditional on the workload only where it says so.
     passes and recomputation before accelerating what remains; no optimization
     without a number, and close the loop with a re-measure. → §2.4, §2.5, §2.6
 
-13. **Prefer `mylib`.** If it lacks a primitive, add a small reusable one to
-    `mylib`; never invent a competing allocation or ownership model locally.
+13. **Prefer `mu`.** If it lacks a primitive, add a small reusable one to
+    `mu`; never invent a competing allocation or ownership model locally.
     → §13
 
 14. **Do not blindly apply any rule.** SIMD, SoA, branchless code and
@@ -664,7 +668,7 @@ for (size_t w = 0; w < WORDS; ++w)
     xr[w] = casts_shadow[w] & visible_mask[w];
 ```
 
-Use `mylib`'s `mu_bitset` when you need growth, set algebra and iteration
+Use `mu`'s `mu_bitset` when you need growth, set algebra and iteration
 (§13). Use raw word arrays when the size is fixed and you want maximum control.
 
 ### 4.3 Represent sparse states by existence
@@ -1618,18 +1622,18 @@ When searching sorted arrays larger than L2 (`> 1 MB`):
 
 ### 10.12 Linux Kernel Cache-Aligned Range & Index Trees (Maple Tree & XArray)
 
-*(Sources: Linux Kernel 6.1+ `lib/maple_tree.c` (Liam Howlett & Matthew Wilcox), `lib/xarray.c`, `mu_radix_tree.h`, `mu_interval_map.h`)*
+*(Sources: Linux Kernel 6.1+ `lib/maple_tree.c` (Liam Howlett & Matthew Wilcox), `lib/xarray.c`; no dedicated `mu_radix_tree.h`/`mu_interval_map.h` ships in the current tree)*
 
 Linux replaced `vm_area_struct` red-black trees (`rbtree`, 24B/node, pointer-chasing every level) with the **Maple Tree**:
 - **256-byte (`4 × 64B` cache-line) nodes** with branching factor **10–16** (internal) and **16–31** (leaf), storing disjoint non-overlapping key ranges `[piv_i, piv_{i+1})` directly in flat pivot+slot arrays.
-- Dense integer ID -> pointer lookup uses **XArray** (`64`-slot radix nodes = `6` bits per level, cache-line friendly, zero hash collisions) — implemented in `mylib` via `mu_radix_tree.h` and `mu_int_trie.h`.
+- Dense integer ID -> pointer lookup uses **XArray** (`64`-slot radix nodes = `6` bits per level, cache-line friendly, zero hash collisions). `mu` does not ship a dedicated XArray/radix-tree container; use `mu_dense_map`/`mu_swiss_map`, a flat ID-indexed array, or vendor one when the range demands it.
 
-### 10.13 Register-Blocked AVX2 Split-Block Bloom Filters & Static Xor8 / Binary Fuse Filters
+### 10.13 Register-Blocked AVX2 Split-Block Bloom Filters & Static Xor8 Filter
 
 *(Sources: Putze et al., Apache Parquet Split-Block Bloom Filter, Graf & Lemire 'Xor Filters' / 'Binary Fuse Filters', `mu_bloom.h`; **3.43× faster (`2.56 ns` = 391M queries/s vs `8.78 ns`)** in `perf_test/bench_highperf_ds.c` Case 3)*
 
 - **Dynamic Membership (`mu_bloom.h` / AVX2 Split-Block):** A classic `k = 6` Bloom filter touches **6 random cache lines per query** (`6` L3/DRAM misses!). Instead, route `hash_hi` to **one single 32-byte (or 64-byte) block**, generate an 8-lane 1-bit-per-lane mask via odd-multiplier SIMD hashing (`_mm256_mullo_epi32(h, K) >> 27`), and test all 8 probes in **one cache line and one `_mm256_testc_si256` (`vptest`) instruction**!
-- **Immutable Static Membership:** Use **Daniel Lemire's Xor8 or Binary Fuse8 Filter** — uses only `~8.7–9.8 bits/key` (~30% smaller than Classic Bloom at 0.39% FP rate) and tests `fp == (F[h0] ^ F[h1] ^ F[h2])` in **3 independent parallel loads** (full MLP, zero branches!).
+- **Immutable Static Membership:** Use **Daniel Lemire's Xor8 filter** (`mu_xor8_filter` in `mu_xor_filter.h`) — uses only `~9.84 bits/key` (~30% smaller than Classic Bloom at 0.39% FP rate) and tests `fp == (F[h0] ^ F[h1] ^ F[h2])` in **3 independent parallel loads** (full MLP, zero branches!). Binary Fuse8 (`mu_bfuse8_filter`) is **not implemented** in the current tree; vendor it or add it before referencing it.
 
 ### 10.14 4-Level 64-Ary Summary Hierarchical Bitset (`mu_hier_bitset.h`)
 
@@ -1654,7 +1658,7 @@ Prefer flat arrays (`array_push` + swap-remove) or index lists (`mu_index_list`)
 1. **Compute ALL 4 byte-pass histograms (`hist[4][256] = 4 KB`, fits in L1d!) in ONE single scan** over `src[]` before scattering.
 2. **Zero-Pass Skip:** If `hist[pass][byte_of_first_elem] == count`, all keys share identical byte `pass` (e.g. high byte `0x00`) — **skip that pass completely in O(1)**!
 3. **Sort `float` depths with integer Radix Sort (`Michael Herf FloatFlip`):** IEEE-754 floats already sort lexicographically when positive; flip all bits if negative (`mask = -(int32_t)(u >> 31) | 0x80000000u; sortable = u ^ mask;`) to map `[-inf, +inf]` monotonically onto `[0, 0xFFFFFFFFu]`, sort with LSD Radix, and unflip (`u ^ (((u >> 31) - 1u) | 0x80000000u)` — **`18.67×` faster than `qsort`** in `mu_radix_sort_f32_scratch`!).
-4. **In-Place SIMD Quicksort / Quickselect (`numpy/x86-simd-sort`, `3–8×` vs `std::sort`):** When `O(N)` radix scratch space is undesirable or `nth_element` (`qselect`), `partial_sort` (`partial_qsort`), or `argsort` is needed over numeric primitives (`f32/f64/i32/u32/i64/u64`), AVX-512 `vcompressps`/`vpcompressd` partitioning + bitonic networks avoid comparison branches. **Critical caveats:** not stable; passing `NaN` with `hasnan=false` is **Undefined Behaviour**; `qsort(..., hasnan=true)` canonicalizes NaN payloads to `quiet_NaN`, and `argsort` silently degrades to scalar `std::sort` when NaN is present.
+4. **In-Place SIMD Quicksort / Quickselect (external — not shipped in `mu`):** `mu_sort.h` ships radix sort only. When `O(N)` radix scratch space is undesirable or `nth_element` (`qselect`), `partial_sort` (`partial_qsort`), or `argsort` is needed over numeric primitives (`f32/f64/i32/u32/i64/u64`), `numpy/x86-simd-sort` (`3–8×` vs `std::sort`) uses AVX-512 `vcompressps`/`vpcompressd` partitioning + bitonic networks to avoid comparison branches. Vendor it or add a vetted primitive before relying on those APIs. **Critical caveats:** not stable; passing `NaN` with `hasnan=false` is **Undefined Behaviour**; `qsort(..., hasnan=true)` canonicalizes NaN payloads to `quiet_NaN`, and `argsort` silently degrades to scalar `std::sort` when NaN is present.
 
 ### 10.17 4-Ary Cache-Friendly Heaps (`mu_four_heap.h`), Timer Wheels (`mu_timer_wheel.h`) & Wide BVH4/BVH8 (`mu_bvh.h`)
 
@@ -2032,13 +2036,18 @@ color = target_create(gpu, &desc);
 ### 12.7 Compiler flags and invariants
 
 ```sh
-cc -std=c99 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -march=native \
-   -D_POSIX_C_SOURCE=199309L      # needed by mu_perf.h on glibc
+# Correctness gate (consumer compatibility; not a performance profile)
+cc -std=c99 -O2 -Wall -Wextra -Werror -fno-strict-aliasing
+# Performance claims (perf_test/Makefile profile; never compare across profiles)
+cc -std=c11 -O3 -march=native -Wall -Wextra -Werror
+# Float audit: add -Wdouble-promotion
 ```
 
-- `-O3` / `-march=native` when you have measured; verify with `-fopt-info-vec`.
-- `assert` / `MU_ASSERT` for table invariants in debug builds only.
-- `MU_STATIC_ASSERT` for layout facts (struct sizes, power-of-two caps).
+- `-O3` / `-march=native` when you have measured; verify with `-fopt-info-vec` (GCC) or `-Rpass=loop-vectorize` (Clang). `-march=native` is for local benchmarks only; shipped binaries need a baseline + runtime dispatch (`mu_cpu.h`, §12.11).
+- No global `-ffast-math`: it silently reassociates FP, breaks NaN/Inf checks and reproducibility. Use `mu_fast_math.h` or intrinsics with a stated input range/error budget.
+- `mu_macros.h` defines `_POSIX_C_SOURCE 200809L`; include a `mu` header before libc. No `-D_POSIX_C_SOURCE=199309L` is needed.
+- `assert` / `MU_ASSERT` for table invariants in debug builds only; never measure under ASan/UBSan/TSan.
+- `MU_STATIC_ASSERT` for layout facts (struct sizes, power-of-two caps); `MU_ASSUME` / `MU_UNREACHABLE` only when proven.
 - No `int` in serialized structs — fixed-width integers everywhere.
 
 ### 12.8 Comments
@@ -2081,7 +2090,7 @@ explaining an invariant, a tradeoff, or a hardware reason is gold.
    - Confirm `< 0.1%` branch taken probability on Intel via `perf record -c 1000 -e '{BR_INST_RETIRED.NEAR_TAKEN:upp,BR_INST_RETIRED.NOT_TAKEN:upp,cycles:u}'` (shifting macrofused `cmp/test` counts onto the adjacent conditional jump!), or statically on any arch via GCC `-g -fdump-tree-profile_estimate-lineno -dumpdir dump/`.
 5. **Runtime CPU Multi-Versioning & Dispatch Traps (`target_clones` vs `__builtin_cpu_supports`):**
    - **Mechanism A (`__attribute__((target_clones("default","avx2,fma","avx512f")))`):** Works **only** on plain auto-vectorized C (does NOT widen `_mm256_*` intrinsics!), **must** be non-`static` AND `__attribute__((noinline))` so the IFUNC `.resolver` is emitted (`objdump -t app | grep .resolver`), and GCC rejects `"x86-64-v3"`/`"v4"` strings in `target_clones`. Avoid IFUNCs in `.so` shared libraries (early dynamic-relocation init-order hazard).
-   - **Mechanism B (`__builtin_cpu_supports` + `static __attribute__((target(...)))` variants or separate `.c` TUs):** Required for explicit intrinsics and `.so` libraries (check widest first: `"x86-64-v4"` → `"x86-64-v3"` → `"x86-64-v2"` → scalar; on Arm Linux use `getauxval(AT_HWCAP)`). Watch exact ISA flags: `_mm512_popcnt_epi8/16` requires **`avx512bitalg` + `avx512bw`** (`avx512vpopcntdq` only covers 32/64-bit `epi32/64`!).
+   - **Mechanism B (`mu_cpu.h` / `__builtin_cpu_supports` + `static __attribute__((target(...)))` variants or separate `.c` TUs):** Required for explicit intrinsics and `.so` libraries (check widest first: `"x86-64-v4"` → `"x86-64-v3"` → `"x86-64-v2"` → scalar; on Arm Linux use `getauxval(AT_HWCAP)`). In `mu`, call `mu_cpu_caps()` once at startup and cache the result: it currently calls `mu_cpu_probe()` (CPUID/XGETBV) on every invocation. Tag kernel definitions with `MU_CPU_TARGET("avx2,fma")` / `MU_CPU_TARGET("avx512f,avx512bw,avx512vl")` and always compile/test a scalar or SSE2 fallback. Hybrid client CPUs may expose AVX-512 on P-cores but not E-cores; pin the test and A/B AVX-512 against AVX2. Watch exact ISA flags: `_mm512_popcnt_epi8/16` requires **`avx512bitalg` + `avx512bw`** (`avx512vpopcntdq` only covers 32/64-bit `epi32/64`!).
 
 ### 12.12 Whole-Program Build Flags: LTO, PGO, `-fno-plt` & Post-Link `BOLT`
 
@@ -2183,11 +2192,11 @@ unless opacity protects an invariant.
 
 ---
 
-## 13. `mylib` (`mu`) — the standard library. Use it.
+## 13. `mu` (`mu_lib`) — the standard library. Use it.
 
-**Rule:** prefer `mylib` for data structures and allocators. If `mylib` lacks a
+**Rule:** prefer `mu` for data structures and allocators. If `mu` lacks a
 primitive that the data-oriented design needs, **add a small reusable primitive
-to `mylib`** (e.g. under `mylib/mu/`) rather than introducing an ad-hoc
+to `mu`** (e.g. under `mu/`) rather than introducing an ad-hoc
 container or a competing allocation/ownership model. External libraries should
 not dictate engine architecture.
 
@@ -2200,21 +2209,20 @@ Include the core with the umbrella header:
 Subsystems are separate single headers:
 
 ```c
-#include "mu_ecs.h"               /* entities, pools, transforms, prefabs */
-#include "mu_thread_system.h"     /* worker pool + atomics                 */
-#include "mu_task_scheduler.h"    /* priorities, groups, parallel_for      */
-#include "allocators.h"           /* arena, pool, buddy                    */
-#include "offset_allocator.h"     /* two-level bin free-space allocator    */
-#include "mu_mmgr.h"              /* leak/corruption tracking malloc shim   */
-#include "mu_min_containers.h"    /* standalone stretchy buffer + hash64    */
-#include "mu_geometric_algebra.h" /* PGA / conformal math (needs cglm)      */
-#include "mu_noise_math.h"        /* value/perlin/simplex/worley/fBm/warp   */
-#include "mu_roguelike.h"         /* grid gen, FOV, pathing, tick scheduler  */
+#include "mu/mu_ecs.h"               /* entities, pools, transforms, prefabs */
+#include "mu/mu_thread_system.h"     /* worker pool + atomics                 */
+#include "mu/mu_task_scheduler.h"    /* priorities, groups, parallel_for      */
+#include "mu/allocators.h"           /* arena, pool, buddy                    */
+#include "mu/mu_offset_allocator.h"  /* two-level bin free-space allocator    */
+#include "mu/mu_mmgr.h"              /* leak/corruption tracking malloc shim   */
+#include "mu/mu_geometric_algebra.h" /* PGA / conformal math (needs cglm)      */
+#include "mu/mu_noise_math.h"        /* value/perlin/simplex/worley/fBm/warp   */
+#include "mu/mu_roguelike.h"         /* grid gen, FOV, pathing, tick scheduler  */
 ```
 
 ### 13.1 Pick by access pattern (Verified Exact `mu/*.h` Header Matrix)
 
-| Need / Access Pattern | Exact `mylib` Header (`mu/*.h`) | Hardware Why |
+| Need / Access Pattern | Exact `mu` Header (`mu/*.h`) | Hardware Why |
 |---|---|---|
 | Dense hot dynamic array | `mu_array.h` / `mu_line_array.h` | Contiguous unit-stride L1/L2 prefetcher stream |
 | Cache-line chunked stable array | `mu_chunked_array.h` | Zero-move growth across fixed power-of-2 chunks |
@@ -2222,7 +2230,7 @@ Subsystems are separate single headers:
 | Non-owning typed slice (`<= 16B` ABI) | `mu_span.h` | LLVM `ArrayRef`: `{ ptr, count }` in 2 registers, zero copy |
 | Stable handles + holes + generations | `mu_bulk_storage.h` / `mu_id_pool.h` / `mu_id_alloc.h` | Dense/slot pool + generation counter (zero ABA dangling ptrs) |
 | Sparse active IDs in `[0, MAX)` | `mu_sparse_set.h` / `mu_sparse_array.h` | O(1) membership + packed dense iteration (`121.72×` at 1%) |
-| Fast flat open-addressed hash table | `mu_hash_table.h` / `mu_swiss_map.h` / `mu_min_containers.h` | Generic `mu_ht_*` & `mu_swiss_map` 16-way SIMD H2 ctrl (`6.67×–7.13×`); `mu_dense_map` SoA iter (`178.2×`) |
+| Fast flat open-addressed hash table | `mu_hash_table.h` / `mu_swiss_map.h` | Generic `mu_ht_*` & `mu_swiss_map` 16-way SIMD H2 ctrl (`6.67×–7.13×`); `mu_dense_map` SoA iter (`178.2×`) |
 | Zero-collision static key lookup | `mu_perfect_hash.h` | Deterministic O(1) minimal perfect hash for static keys |
 | Static sorted search (> L2/L3 cache) | `mu_eytzinger.h` / `mu_sorted_map.h` / `mu_range_remap.h` | BFS `mu_eytzinger_u32/u64` (`2.52×`) & 16-ary AVX2 `mu_stree16_i32` (`4.99×`) |
 | `key -> many values` | `mu_multi_index.h` | Flat pool-backed posting lists without per-node `malloc` |
@@ -2454,7 +2462,7 @@ PROCESS
 [ ] Before/after measurements exist (MU_SCOPE_TIMER or profiler).
 [ ] Assembly of the hot 5% inspected.
 [ ] Compiles warning-clean with -Wall -Wextra -Werror.
-[ ] Missing primitive added to mylib, not reinvented locally.
+[ ] Missing primitive added to `mu`, not reinvented locally.
 ```
 
 ---
@@ -2685,7 +2693,7 @@ Then measure.
 
 Every major technique in this repository traces directly to battle-tested desktop systems engineering:
 
-| Source / Codebase | Core Techniques Adopted Here & in `mylib` |
+| Source / Codebase | Core Techniques Adopted Here & in `mu` |
 |---|---|
 | **Mike Acton** *(Insomniac Games, CppCon 2014)* | Three Big Lies of OOP; Hot/Cold struct splitting (`7.07×`); cache-line utilization arithmetic; transforming arrays of homogeneous inputs; "where there is one, there are many." |
 | **Richard Fabian** *('Data-Oriented Design')* | Existence-based processing (`121.72×` at 1% active); relational 1NF–BCNF table normalization; table-driven FSMs (evaluate-then-commit); hierarchical/collective LOD & JIT mementos. |
@@ -2699,8 +2707,8 @@ Every major technique in this repository traces directly to battle-tested deskto
 | **EA Frostbite** *(Battlefield / FrameGraph)* | Flat SoA AABB streams + prebound P-vertex SIMD frustum/Hi-Z culling outputting visibility bitsets (`16.13×`); FrameGraph transient memory aliasing (`30–50%` RAM saved); 64-bit packed sort keys (`shader|mat|depth`) + LSD radix sort (`9.53×`). |
 | **Valve** *(Sergiy Migdalskiy GDC 2015 & Christer Ericson)* | Physics cache/TLB/SIMD discipline; explicit MSHR prefetch lookahead; quantized 6-byte `uint16_t` AABBs (`4×` cache density); flat CSR graphs (`32.72×`); Linear BVH. |
 | **id Software** *(Quake -> id Tech 7)* | Modern `_mm256_rsqrt_ps` + 1 FMA NR (`6.70×` over `sqrtf`, replacing legacy GPR-stalling `0x5f3759df`); Morton swizzled virtual textures; render-world / game-world command snapshot decoupling; fiber jobs. |
-| **Intel** *(ISPC, Embree, MoonRay, `intel-performance-skills`)* | Vector-width tiled `AoSoA8` / `AoSoA16` (`3.96×`); wide SIMD `BVH4`/`BVH8`; non-temporal `_mm256_stream_ps` (`1.63×` hot-L2 survival); AVX-512 `vpcompressd` & `vpopcntq` (`94.7 GB/s`); 10-step **Zipper** SIMD upconversion; Corsix `VPCLMULQDQ+CRC32C` (`64–97 GB/s`); `x86-simd-sort` (`3–8×`); `perf annotate` / `perf c2c --double-cl` / 1-vs-N dual-profile jumper workflows & CV thundering-herd fixes. |
-| **LLVM** *(`llvm/ADT` Programmer's Manual)* | `SmallVector<T, N>` inline buffer (`mu_small_vec.h`, `1.59×`); `SmallPtrSet`; flat quadratic-probed `DenseMap`; hash-cached single-alloc `StringMap`; `PointerIntPair` low-bit pointer tagging; non-owning `ArrayRef`/`StringRef` (`mu_span.h`, `mu_str.h`); `BumpPtrAllocator`. |
+| **Intel** *(ISPC, Embree, MoonRay, `intel-performance-skills`)* | Vector-width tiled `AoSoA8` / `AoSoA16` (`3.96×`); wide SIMD `BVH4`/`BVH8`; non-temporal `_mm256_stream_ps` (`1.63×` hot-L2 survival); AVX-512 `vpcompressd` & `vpopcntq` (`94.7 GB/s`); 10-step **Zipper** SIMD upconversion; Corsix `VPCLMULQDQ+CRC32C` (`64–97 GB/s`); `x86-simd-sort` (`3–8×`, external C++ library not shipped in `mu`); `perf annotate` / `perf c2c --double-cl` / 1-vs-N dual-profile jumper workflows & CV thundering-herd fixes. |
+| **LLVM** *(`llvm/ADT` Programmer's Manual)* | `SmallVector<T, N>` inline buffer (`mu_small_vec.h`, `1.59×`); `SmallPtrSet`; flat quadratic-probed `DenseMap`; hash-cached single-alloc `StringMap`; `PointerIntPair` low-bit pointer tagging; non-owning `ArrayRef` (`mu_span.h`); `BumpPtrAllocator`. |
 | **GitHub High-Perf DS Research** | Abseil AVX2 **SwissTable** 1-byte H2 SIMD group probing (`2.40×` lookup); Martin Leitner-Ankerl **`unordered_dense`** (`60.19×` iteration); Khuong & Morin **Eytzinger** BFS + prefetch (`5.92×`); Sergey Slotin **16-ary AVX2 S+Tree** (`9.79×`); `wyhash` 128-bit multiply mixer; **4-Level `HierBitset`** (`318.68×`). |
 
 ---

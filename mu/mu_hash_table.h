@@ -3,7 +3,7 @@
 #define MU_HASH_TABLE_H
 
 /*
- * mu_hash_table.h — High-Performance SwissTable Hash Table & Set for mylib
+ * mu_hash_table.h — High-Performance SwissTable Hash Table & Set for mu_lib
  *
  * Features:
  *   - SwissTable open-addressing with 7-bit H2 metadata fingerprints & triangular probing

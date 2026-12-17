@@ -27,4 +27,6 @@
 - **`mu_csr.h`**: `mu_csr_init(&g); mu_csr_build(&g, n, a, b, m, ...); mu_csr_degree(&g, u); mu_csr_row_begin(&g, u); mu_csr_row_end(&g, u); mu_csr_destroy(&g);`
 - **`mu_sort.h`**: `mu_radix_sort_u32(keys, payload, n); mu_radix_sort_u64(keys, payload, n); mu_radix_sort_f32(keys, payload, n); mu_radix_sort_i32(keys, payload, n);`
 - **`mu_spsc_queue.h`**: `mu_spsc_init(&q, elem_sz, cap); mu_spsc_push(&q, &e); mu_spsc_pop(&q, &out); mu_spsc_push_batch(&q, ptr, n); mu_spsc_pop_batch(&q, out, max); mu_spsc_destroy(&q);`
-- **`mu_cpu.h`**: `mu_cpu_info ci = mu_cpu_probe(); uint64_t caps = mu_cpu_caps(); MU_CPU_TARGET("avx2,fma")` (probe once at startup, dispatch at coarse batch boundaries).
+- **`mu_columnar.h`**: `mu_col_desc d[] = {{sizeof(float),"x"},{sizeof(uint32_t),"id"}}; mu_col_table_init(&t, d, 2, cap); mu_col_table_push_row(&t, vals, &row); mu_col_table_sum_f32(&t, 0); mu_col_table_filter_f32_gt(&t, col, thresh, out, cap); mu_col_table_swap_remove(&t, row); mu_col_table_destroy(&t);`
+- **`mu_bench.h`**: `MU_BENCH(suite, name) { ... } MU_BENCH_MAIN()`; `MU_BENCH_EX(suite, name, ops)`; `MU_BENCH_DO_NOT_OPTIMIZE(x); MU_BENCH_BARRIER(); mu_bench_os_counters_now(&c);`
+- **`mu_cpu.h`**: `uint64_t caps = mu_cpu_caps(); mu_cpu_info ci = mu_cpu_probe(); MU_CPU_TARGET("avx2,fma")` — **`mu_cpu_caps()` calls `mu_cpu_probe()` (CPUID/XGETBV) every call; cache the result once at startup**, never per element. Tag explicit kernels with `MU_CPU_TARGET(...)` and keep a scalar/SSE2 fallback.

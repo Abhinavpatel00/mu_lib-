@@ -1,4 +1,4 @@
-# Allocators: `mu/allocators.h`, `mu/offset_allocator.h`, `mu/mu_mmgr.h`
+# Allocators: `mu/allocators.h`, `mu/mu_offset_allocator.h`, `mu/mu_mmgr.h`
 
 Three layers of memory management, from "which block do I hand out" to "who
 leaked what, where, and when."
@@ -158,7 +158,7 @@ the buddy is for generality, not for churn.
 
 ---
 
-## mu/offset_allocator.h — two-level bin allocator (inspired by Sebastian Aaltonen offset allocator)
+## mu/mu_offset_allocator.h — two-level bin allocator (inspired by Sebastian Aaltonen offset allocator)
 
 General-purpose sub-allocator with **waste-free size classes** and O(1)
 alloc/free. Used for GPU-style allocations where you need `void`-free

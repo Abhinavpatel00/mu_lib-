@@ -12,7 +12,9 @@ description: >
 # Skill: Desktop x86-64 Hardware, SWAR & Full SIMD (AVX2 / AVX-512) in C
 
 > **Separation Rule:** This skill covers **single-core hardware, cache/VM, ALU/ILP, SWAR, and SIMD execution ONLY**. Keep multithreading strictly separate (use `.agents/skills/multithreading-dod/SKILL.md` only after single-core throughput is saturated).
-> Every pattern here is empirically proven in `perf_test/` (`perf_test/PERF_PROOFS.md`).
+> Every pattern here has a harness entry in `perf_test/PERF_PROOFS.md`. Ratios are
+> local evidence from that machine/compiler/flags; rerun before quoting them on
+> another CPU, and A/B AVX2 vs AVX-512 on hybrid client parts.
 
 ---
 
@@ -33,8 +35,8 @@ description: >
 ## 2. Step-by-Step SIMD & Hardware Optimization Procedure
 
 ### Step 1 — Fix Memory Layout & Alignment Before Writing Intrinsics
-1. Align hot arrays to **64 bytes** (`MU_ALIGN(64)` / `aligned_alloc(64, ...)`), and pad element counts up to a multiple of `8` (AVX2) or `16` (AVX-512) with harmless sentinel values (`0.0f`, `+FLT_MAX`) so the hot loop runs **zero scalar tail branches**.
-2. Choose **SoA** for 1–6 linear streams (`11.50×`), **Tiled `AoSoA8`/`AoSoA16`** for 6–20 field packet access (`3.96×`), or **in-register 8×8 AVX2 shuffle transpose** (`2.94×`) when consuming external AoS buffers — NEVER `_mm256_i32gather_ps` on contiguous structs!
+1. Align hot arrays to **64 bytes** (`MU_ALIGN(64)` / `MU_CACHE_ALIGNED_MALLOC`), and pad element counts up to a multiple of `8` (AVX2) or `16` (AVX-512) with harmless sentinel values (`0.0f`, `+FLT_MAX`) so the hot loop runs **zero scalar tail branches**. The padding must be owned capacity (or use AVX-512 masked tails); never read past the caller's allocation.
+2. Choose **SoA** for 1–6 linear streams (`11.50×`), **Tiled `AoSoA8`/`AoSoA16`** for 6–20 field packet access (`3.96×`), or **in-register 8×8 AVX2 shuffle transpose** (`2.94×`) when consuming external AoS buffers — NEVER `_mm256_i32gather_ps` on contiguous structs (gather is microcoded and slower than a transpose plus contiguous loads).
 3. Mark all non-overlapping pointers `MU_RESTRICT`.
 
 ### Step 2 — Saturate Execution Ports & Eliminate Scalar Bottlenecks
@@ -70,12 +72,88 @@ See `references/avx2-avx512-kernels.md` for copy-paste C kernels:
 
 ---
 
-## 3. Critical AVX2 / AVX-512 & Compiler Codegen Pitfalls to Avoid
+## 3. Compiler Gates, Runtime Dispatch & Denormals
+
+**Flag ↔ intrinsic gate.** Every intrinsic has a minimum ISA flag; compiling a
+TU with only `-O3` makes GCC/Clang reject it or emit a legal but slow
+fallback. Match the flag to the narrowest instruction you use:
+
+| Intrinsic / instruction family | Minimum flags | Notes |
+|---|---|---|
+| SSE2 (`_mm_*` baseline, `pshufb` is SSSE3) | `-msse2` (implicit on x86-64) | `_mm_shuffle_epi8` needs `-mssse3`; `_mm_blendv_ps` needs `-msse4.1` |
+| POPCNT / CRC32C / AES / PCLMUL | `-mpopcnt`, `-msse4.2`, `-maes`, `-mpclmul` | Do not assume `__POPCNT__` from `-march=native` in shipped code |
+| AVX / FMA / AVX2 / BMI1 / BMI2 | `-mavx`, `-mfma`, `-mavx2`, `-mbmi`, `-mbmi2` | `-march=x86-64-v3` is the portable AVX2 baseline |
+| AVX-512 F / BW / VL / VNNI | `-mavx512f`, `-mavx512bw`, `-mavx512vl`, `-mavx512vnni` | `_mm512_popcnt_epi8/16` needs `avx512bitalg` + `avx512bw`, not `avx512vpopcntdq` |
+| AVX-512 BITALG / VPOPCNTDQ | `-mavx512bitalg`, `-mavx512vpopcntdq` | `vpopcntq` is 64-bit lanes only |
+| VPCLMULQDQ / GFNI | `-mvpclmulqdq -mgfni` (+ AVX-512F/VL for 256/512-bit) | `-mavx512vl` controls 128/256-bit forms |
+| AVX-512 VNNI / AMX | `-mavx512vnni`, `-mamx-*` | Check OS/XCR0 state (`mu_cpu_caps()` does this) |
+
+**Runtime dispatch with `mu_cpu.h`.** Build the baseline binary for x86-64
+(SSE2) and add explicit variants tagged `MU_CPU_TARGET("avx2,fma")` or
+`MU_CPU_TARGET("avx512f,avx512bw,avx512vl")`. Select once at startup:
+
+```c
+uint64_t caps = mu_cpu_caps();   /* CPUID/XGETBV — cache it, never per-element */
+use_avx2 = (caps & (MU_CPU_AVX2 | MU_CPU_FMA)) == (MU_CPU_AVX2 | MU_CPU_FMA);
+```
+
+`mu_cpu_caps()` currently calls `mu_cpu_probe()` on every call, so store its
+result in your app/engine init state; do not call it inside a dispatch loop.
+Keep a scalar/SSE2 fallback compiled and test it (GCC/Clang `-mno-avx2`, or
+force the scalar path). `-march=native` is for local benchmarks only; a
+shipped binary using it can SIGILL on an older CPU. `__builtin_cpu_supports`
+is GCC/Clang-only; on MSVC use `__cpuid`/`_xgetbv` or a `mu_cpu.h` probe.
+`target_clones` works only on plain auto-vectorized C (never widens explicit
+`_mm256_*`), must be non-static + `noinline`, and is best avoided in `.so`
+libraries (IFUNC init-order hazard).
+
+**Hybrid and AVX-512 caveats.** On hybrid client CPUs (Alder Lake/Raptor Lake,
+some Zen 5 mobile), E-cores may lack AVX-512 even when P-cores have it; pin
+measurements to one core class and dispatch per-core or use AVX2 as the
+portable ceiling. AVX-512 can downclock or trade lower clocks for width; always
+A/B AVX2 vs AVX-512 on the target rather than assuming ZMM wins. Prefer
+`permutex2var`/masked ops over gather; keep AVX-512 code out of mixed
+VEX/legacy-SSE hot paths.
+
+**Denormals / FTZ-DAZ.** Audio filters, physics damping, and exponential decay
+tails drift into subnormal floats, where x86 microcode can cost 100+ cycles
+per operation. At a subsystem boundary set MXCSR flush-to-zero and
+denormals-are-zero:
+
+```c
+_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+```
+
+Restore the previous mode on exit, and document that subnormals become zero.
+Keep strict IEEE mode for saves, serialization, deterministic replays, and
+cross-platform checks. Never enable global `-ffast-math`; if a kernel needs
+relaxed math, compile that function/TU with an explicit flag and a stated
+input range/error budget.
+
+**Type-punning and diagnostics.** Casting `float*` to `uint32_t*` or `__m256*`
+violates strict aliasing even when the address is aligned; use `memcpy` (the
+compiler lowers it to a register move) or a documented union where the ABI
+allows it. Read the compiler's vectorizer report before hand-writing SIMD:
+GCC `-fopt-info-vec-optimized -fopt-info-vec-missed`; Clang
+`-Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize`;
+then confirm the loop in `objdump -d --no-show-raw-insn`.
+
+**SWAR and pointer fields.** SWAR (bit-parallel word tricks) is for fixed-width
+byte/bit classification, prefix parity, popcount, and small-field packing;
+it is not a substitute for a clear scalar loop unless measured. Hot rows should
+store 32-bit indices/offsets instead of 64-bit pointers: pointers double the
+cache footprint and create relocation/ownership work. Use pointers only in
+call-scoped APIs and owner tables.
+
+---
+
+## 4. Critical AVX2 / AVX-512 & Compiler Codegen Pitfalls to Avoid
 
 1. **The AVX2 128-Bit Lane Trap:** `_mm256_shuffle_epi8`, `_mm256_packus_epi32`, `_mm256_unpacklo_ps`, and `_mm256_alignr_epi8` operate **independently within the low 128-bit lane and high 128-bit lane**! Use `_mm256_permutevar8x32_epi32` (`vpermd`), `_mm256_permute4x64_epi64` (`vpermq`), or `_mm256_permute2x128_si256` when lanes must cross `[127:0] <-> [255:128]`.
 2. **The "Vectorized" Float-Reduction Serial Chain Trap:** Without `-fassociative-math` (or `#pragma omp simd reduction(+:sum)`), IEEE-754 forbids reassociating `(a + b) + c`. Clang/GCC may print `remark: vectorized loop` while emitting packed `vmulps` feeding a **serial chain of scalar `vaddss`** — running at scalar `fadd` latency! Always unroll 4–8 vector accumulators explicitly in C (deterministic & fast without `-ffast-math`).
 3. **Runtime Alias Versioning & the In-Place (`a == c`) Fallback Trap:** Without `MU_RESTRICT`, Clang/GCC often vectorize `a[i] = b[i]*s + c[i]` behind a runtime pointer-overlap check. Distinct buffers run at full SIMD speed, **but calling in-place (`a == c`, i.e., `saxpy`) fails the check and silently drops to the scalar fallback (`5.29×` slower in L1!)** — use dedicated `MU_RESTRICT` in-place kernels or `vectorize(assume_safety)`.
-4. **Never Sprinkle `__builtin_prefetch` on Linear Streams:** Software prefetch on unit-stride arrays wastes load/AGU ports, bloats uops, and **mistrains hardware stream prefetchers** (Lee et al. TACO'12). Reserve `MU_PREFETCH` strictly for irregular/tree/index-gather hops (`nodes[idx[i + dist]]`).
-5. **Missing `vzeroupper` (`other_assists.avx_to_sse`) & Silicon Quirks:** Writing `ymm0–15` or `zmm0–15` dirties upper bits, causing a multi-hundred-cycle save/restore on the **first legacy non-VEX SSE instruction** afterward! Verify `avx_to_sse == 0` via `perf stat -e other_assists.avx_to_sse,other_assists.sse_to_avx ./bin`; emit `_mm256_zeroupper()` before exits/callbacks to SSE code, and in inline `asm` clobber **all** `ymm0–15` (or `"zmm0".."zmm15"` — tracked separately by GCC/Clang; `zmm16–31` need no `vzeroupper`). Beware Skylake AVX-512 license throttling phases, `tzcnt`/`lzcnt`/`popcnt` false output dependencies, and hardware **zero-store elimination** (always fill benchmark arrays with non-zero patterns like `(i & 7) * 0.25f`!).
+4. **Never Sprinkle `__builtin_prefetch` on Linear Streams:** Software prefetch on unit-stride arrays wastes load/AGU ports, bloats uops, and **mistrains hardware stream prefetchers** (Lee et al. TACO'12). Reserve `MU_PREFETCH` strictly for irregular/tree/index-gather hops (`nodes[idx[i + dist]]`). Tune the lead distance: start at ~8–32 loop iterations (enough to cover DRAM latency), prefetch a few lines ahead for wide nodes, and stop once the data is in L1. Verify the emitted prefetch count in `objdump`; an L1-hit prefetch is wasted work.
+5. **Missing `vzeroupper` (`other_assists.avx_to_sse`), Gathers & Silicon Quirks:** Writing `ymm0–15` or `zmm0–15` dirties upper bits; the **first legacy non-VEX SSE instruction** afterward can incur a significant assist/transition on some µarchitectures (the old multi-hundred-cycle penalty is smaller on newer cores, but the safe boundary rule still holds). Verify `avx_to_sse == 0` via `perf stat -e other_assists.avx_to_sse,other_assists.sse_to_avx ./bin`; emit `_mm256_zeroupper()` before exits/callbacks to SSE code, and in inline `asm` clobber **all** `ymm0–15` (or `"zmm0".."zmm15"` — tracked separately by GCC/Clang; `zmm16–31` need no `vzeroupper`). Do not put `vzeroupper` in every inner-loop iteration; it is a boundary cost, not an optimization barrier. `_mm256_i32gather_ps` on contiguous AoS is microcoded and slow — transpose to SoA or use scalar loads; gather only wins for truly sparse random indices, and even then prefetch may beat it. Beware Skylake AVX-512 license throttling phases and hybrid E-core AVX-512 absence, `tzcnt`/`lzcnt`/`popcnt` false output dependencies, and hardware **zero-store elimination** (always fill benchmark arrays with non-zero patterns like `(i & 7) * 0.25f`!).
 6. **Quantized Dot Products (`VNNI` / `SDOT` / `AMX`):** For `int8` inference/DSP, `AVX-512 VNNI` (`vpdpbusd`) and Arm `SDOT` give `4×` MACs/instruction + `4×` less bandwidth (on pre-VNNI AVX2, `vpmaddubsw` saturates signed `int16` and requires `u8 * i8` + zero-point compensation).
 7. **Verify Compiler Codegen & Pair `llvm-mca` with Counters:** `llvm-mca` ignores the front end and caches; check front-end/DSB loops with `uiCA` (note Skylake 32B JCC erratum `-mbranches-within-32B-boundaries`) and measure real timings with `MU_BENCH_DO_NOT_OPTIMIZE(res)` + `MU_OPAQUE(ptr)` under the Seven-Field Rule.

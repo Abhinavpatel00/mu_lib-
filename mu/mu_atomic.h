@@ -3,7 +3,7 @@
 #define MU_ATOMIC_H
 
 /*
- * mu_atomic.h -- the ONE atomic implementation for all of mylib.
+ * mu_atomic.h -- the ONE atomic implementation for all of mu_lib.
  *
  * WHY one file: atomics are where "works on x86, breaks on ARM" bugs live.
  * Three copies (mu_ts_atomic*, mu_atomic_u32, mu_atomic32_t) each with their

@@ -1,7 +1,7 @@
 # `mu_bench.h` - micro-benchmark harness
 
 A single-header benchmark framework in the spirit of ubench.h, with the defaults
-chosen to enforce AGENTS.md 2.6 rather than to look flattering.
+chosen to enforce `DOD_REFERENCE.md` §2.6 rather than to look flattering.
 
 ```c
 #define MU_BENCH_IMPLEMENTATION 1

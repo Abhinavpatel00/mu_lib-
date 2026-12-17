@@ -167,11 +167,11 @@ make run-mt-proofs   # Generates results_mt_proofs.csv (Suite 5, multithreading)
 | **8. Set Intersection** *(1M Universe, Mixed)* | Sorted `uint32[]` Two-Pointer Merge | `3.117` | `6.55` | `320.8 Me/s` | `1.00x` | `16602` |
 | *(Daniel Lemire `RoaringBitmap`)* | Roaring Hybrid (`8KB` Bitset + `uint16[]`) | `0.015` | `0.03` | `67.19 Ge/s` | **209.45x** | `16602` |
 
-### Suite 7: Real `mylib` (`mu.h` + `mu.c`) Upgrades & New Data Structures (`bench_mylib_upgrade.c`)
+### Suite 7: Real `mu_lib` (`mu.h` + `mu.c`) Upgrades & New Data Structures (`bench_mylib_upgrade.c`)
 
-Benchmarks the actual `mylib` headers (`mu.h` + `mu.c`) against pre-upgrade `mylib` implementations and standard C baselines under `-O3 -march=native -Werror`:
+Benchmarks the actual `mu_lib` headers (`mu.h` + `mu.c`) against pre-upgrade baseline implementations and standard C baselines under `-O3 -march=native -Werror`:
 
-| `mylib` Module / Data Structure | Baseline -> Upgraded / New `mu_*` Implementation | Baseline | `mylib` Result | Speedup |
+| `mu_lib` Module / Data Structure | Baseline -> Upgraded / New `mu_*` Implementation | Baseline | `mu_lib` Result | Speedup |
 |---|---|---:|---:|---:|
 | **`mu/mu_sort.h`** *(262K `u64` keys)* | Legacy 8-pass `mu_radix_sort_u64` -> `mu_radix_sort_u64_scratch` (1-hist + uniform-byte skip) | `40.99 ns/key` | `21.59 ns/key` | **1.90x** |
 | **`mu/mu_sort.h`** *(262K `float` keys)* | `libc qsort` -> `mu_radix_sort_f32_scratch` (Herf `FloatFlip` + 1-hist LSD radix) | `144.26 ns/key` | `7.73 ns/key` | **18.67x** |

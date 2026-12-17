@@ -1,7 +1,7 @@
 # Chunked text buffers — design, sizing, invariants, testing
 
 Evidence base: `mu_ted` (two-level segment array) and `mu_loom` (B+tree,
-fanout 16) in `mylib/mu/`, seven optimization rounds, and an external
+fanout 16) in `mu/`, seven optimization rounds, and an external
 head-to-head against Ropey, JumpRope, Crop and rune's gap buffer on
 [rope-benches](https://github.com/josephg/rope-benches). Numbers below are
 measured on this project, not quoted.
@@ -159,7 +159,7 @@ exposed one.**
   result against the recorded `endContent` byte-for-byte, then time it.
 * **Report ns/patch** for traces and ns/op for micro-ops; geomean for ratios;
   ≥21 paired randomized round-robin reps; min for latency floors; CV alongside
-  (`AGENTS.md` §2.6.3).
+  (`docs/DOD_REFERENCE.md` §2.6).
 * **A/B against a fixed baseline include tree**, never against a rebuild of
   the same header. Keep the pre-change header in a separate include root.
 * **Profile with the real op mix.** A harness at 55 % undo versus a benchmark

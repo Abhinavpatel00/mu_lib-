@@ -4,11 +4,11 @@
      (https://github.com/intel/intel-performance-skills, (C) 2026 Intel
      Corporation, MIT). The three-tier routing idea and the quick-match table
      format are theirs. The rows below are ours: every pattern Intel catalogs
-     was already documented in `AGENTS.md`, most in more depth, so this file
+     was already documented in `docs/DOD_REFERENCE.md`, most in more depth, so this file
      imports the *index*, not the content. -->
 
-`AGENTS.md` is nearly 2,800 lines and `dod-performance/SKILL.md` is a procedure. Neither
-answers "I am looking at this symptom — which rule applies?" This file does.
+`docs/DOD_REFERENCE.md` is ~2,900 lines and `dod-performance/SKILL.md` is a procedure.
+Neither answers "I am looking at this symptom — which rule applies?" This file does.
 Load it first, match a row, then read only the cited section.
 
 **Do not fix from memory.** The cited section carries the mechanism, the
@@ -24,7 +24,7 @@ no root). Source signals are the primary trigger, not a fallback.
 
 | Signal in the code | Rule | Read |
 |---|---|---|
-| `for (rows) if (row.flag) ...`, `switch (row.type)` in a per-row loop | Flag / enum-as-flow — split tables, specialize the kernel | `AGENTS.md` §1 #3, §4.1, §4.4, §4.5 |
+| `for (rows) if (row.flag) ...`, `switch (row.type)` in a per-row loop | Flag / enum-as-flow — split tables, specialize the kernel | `docs/DOD_REFERENCE.md` §1 #3, §4.1, §4.4, §4.5 |
 | `switch (type)` cases differ only by a coefficient | Fuse into a table; duplicate the missing field so one expression covers all cases | §4.9 |
 | `->next`, `->child`, `node->parent` walked in a hot loop | Pointer chasing — arrays, CSR, wide nodes | §6.2, §10.15, §10.17 |
 | One FP accumulator: `sum += a[i]*b[i]`, running max/min | Serial dependency chain — 4–8 accumulators, Estrin | §5.9 |
@@ -43,7 +43,7 @@ no root). Source signals are the primary trigger, not a fallback.
 | Nullable field for optional data | Optional = membership in another table | §4.3, §12.5 |
 | `bool` array used as a processing filter | Bitset / sparse set / existence table | §4.1, §4.2, §10.14 |
 | Index built before any query needs it | Build indexes for hot repeated queries only | §10.2 |
-| `qsort` / `std::sort` on numeric keys | Radix (`mu_sort.h`) or SIMD quicksort | §10.16, §10.7 |
+| `qsort` / `std::sort` on numeric keys | Radix (`mu_sort.h`); SIMD quicksort is external (`numpy/x86-simd-sort`, not shipped) | §10.16, §10.7 |
 | Function named `crc32c`, `cosine_similarity`, `hamming`, `jaccard`, `iou` | Known kernel — SIMD replacement exists | §7.15, §7.16 |
 | Hand-written hash table | SwissTable / `unordered_dense` | §10.10, §13.1 |
 | Linear/binary search over >1 MB static sorted data | Eytzinger + prefetch, or 16-ary S+Tree | §10.11 |
@@ -55,9 +55,20 @@ no root). Source signals are the primary trigger, not a fallback.
 | `notify_all` / `pthread_cond_broadcast` to a pool | Thundering herd | §M.11, §18 |
 | Global `count++` / atomic on a stats field | Per-CPU / per-thread stats, reduce at read | §M.2, §18 |
 | Hot symbol lives in a system `.so` | Check the installed version before optimizing our code | §2.6 (the `libcrypto` pre-3.3 case) |
-| Same literal repeated with no name (`0.58f`, `780.0f`, `1u << 5`) | Name the decision; `static const` by default, macro only for preprocessor/multi-token use | `AGENTS.md` §12.13, skill §2 rule 12 |
+| Same literal repeated with no name (`0.58f`, `780.0f`, `1u << 5`) | Name the decision; `static const` by default, macro only for preprocessor/multi-token use | `docs/DOD_REFERENCE.md` §12.13, skill §2 rule 12 |
 | Angle wrapped with `fmodf(x, 2π)` or π constants in caller code | Store turns at boundaries; convert at the libm call | §12.14 |
 | Two hot loops share a body but use different layouts | Intentional duplication, not a DRY violation | §12.6 |
+| `float` math with `0.0`, `1.0`, `double` temporaries, or `printf("%f")` in the loop | Double promotion — stay in `float`; compile kernels with `-Wdouble-promotion` | §12.7 |
+| `sinf`/`cosf`/`powf`/`expf`/`logf` per element | Libm call — vector math, rational approximation, or turns at the API | §12.14, §7.16 |
+| `_mm256_i32gather_ps` on contiguous/AoS data, or random-index gather | Gather is slow and microcoded; transpose to SoA or use scalar loads | §6.14, §7.7 |
+| Function pointer, vtable, or callback invoked per element | Indirect call — specialize, batch by callee, or replace with a coefficient table | §4.9, §5.1 |
+| `%` or `/` by a loop-invariant value | Hoist the reciprocal / Lemire; the compiler may not strength-reduce | §5.10 |
+| Hot struct has C bitfields or straddles a 64 B line | Packing/RMW and split loads — explicit masks + padding/alignment | §3.2, §6.12 |
+| Large `float tmp[N]` / `char buf[N]` local in a hot function | Stack probe, cache footprint, stack overflow — arena or caller scratch | §9.1, §9.7 |
+| Signed overflow, shift `>=` width, or pointer cast used for type punning | Undefined behaviour — unsigned math, `memcpy`, or a union with a documented ABI | §12.7 |
+| Shipping `-march=native` binary, or AVX-512 assumed on every x86 | Illegal instruction / hybrid downclock — runtime dispatch + scalar/SSE2 fallback | §12.11 |
+| `restrict` on a kernel that is also called in-place | Lying `restrict` is UB; add an in-place variant | §6.4 |
+| Audio/physics decay tails fall into subnormal range | Denormal stalls — FTZ/DAZ at the subsystem boundary, strict IEEE for saves | §7.16 |
 
 ## B. From a profile — when a PMU is available
 
@@ -78,8 +89,8 @@ no root). Source signals are the primary trigger, not a fallback.
 | `BR_INST_RETIRED.NEAR_TAKEN` high on an error path | Confirm <0.1 % taken rate, then `cold` | §5.12, §12.11 |
 
 No PMU? Substitute `-g -fdump-tree-profile_estimate-lineno -dumpdir dump/` for
-branch-probability questions (works on any arch, no counters), and the
-cache-line LRU simulator in `editor-ds/loom/cache_sim.c` for locality questions.
+branch-probability questions (works on any arch, no counters), and
+`perf_test/bench_memory_cache.c` / `bench_cold_warm.c` for locality questions.
 Neither substitutes for a wall-clock A/B.
 
 ## C. Worth fixing without profiling confirmation
@@ -111,16 +122,18 @@ fix, not skipping the measurement.
 
 This section has no counterpart in Intel's catalog. It exists because we
 already paid for these measurements. Re-proposing them wastes a round.
+Ratios are local evidence from the listed harness; rerun on your CPU/flags
+before treating them as a target.
 
 | Tried | Result | Evidence |
 |---|---|---|
-| SoA hot-field mirror beside `mu_ted`'s AoS segments, 5 variants | **0.84–0.90×** on range_edit. The segment header shares a cache line with the `offs[]` the descent reads anyway. The maintain-but-never-read control still lost ⇒ cost is write-side rebuild, not read-side misses. | `docs/ROUND4_SOA_REJECTED.md` |
-| `mu_loom` fanout 32 | Lost | `docs/ROUND3_LOCAL_SPLIT.md` |
-| Whole-region balanced chunking in `mu_loom` | 8955 vs 4272 ns greedy. Balancing *only* the 2-leaf split case is a win. | `docs/ROUND3_LOCAL_SPLIT.md` |
-| Branchless `__find64` | No effect | round-3 notes |
+| SoA hot-field mirror beside `mu_ted`'s AoS segments, 5 variants | **0.84–0.90×** on range_edit. The segment header shares a cache line with the `offs[]` the descent reads anyway. The maintain-but-never-read control still lost ⇒ cost is write-side rebuild, not read-side misses. | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
+| `mu_loom` fanout 32 | Lost | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
+| Whole-region balanced chunking in `mu_loom` | 8955 vs 4272 ns greedy. Balancing *only* the 2-leaf split case is a win. | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
+| Branchless `__find64` | No effect | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
 | Software prefetch on a unit-stride stream | Never helps; the hardware prefetcher already covers it | §6.14 |
-| Deferring `trim_tail_start` to segment exit to fix the lost line start | Fixed **zero** failures. Real cause was the boundary start in `seg_insert`. | `docs/ROUND6_ADAPTIVE_SEG.md` |
-| AVX-512 `unpacklo/hi_epi32` + `shuffle_i32x4` to interleave two arrays | Cannot produce `o0,l0,o1,l1,…`. Use two `permutex2var_epi32`. | round-3 notes |
+| Deferring `trim_tail_start` to segment exit to fix the lost line start | Fixed **zero** failures. Real cause was the boundary start in `seg_insert`. | `text-buffer-dod/references/chunked-text-buffers.md` §5 |
+| AVX-512 `unpacklo/hi_epi32` + `shuffle_i32x4` to interleave two arrays | Cannot produce `o0,l0,o1,l1,…`. Use two `permutex2var_epi32`. | local measurement (no artifact in tree) |
 
 ## E. Where the write-time checklist lives
 
@@ -128,9 +141,9 @@ Intel splits review-time and write-time guidance into separate files. Ours is
 already split, just not by filename:
 
 * **Writing new code** → `dod-performance/SKILL.md` Steps 1–6 (in order).
-* **Reviewing code you are about to call done** → `AGENTS.md` §15 and
+* **Reviewing code you are about to call done** → `docs/DOD_REFERENCE.md` §15 and
   `SKILL.md` §6.
-* **Choosing a container** → `AGENTS.md` §13.1, `references/mu-map.md`.
+* **Choosing a container** → `docs/DOD_REFERENCE.md` §13.1, `references/mu-map.md`.
 * **Writing SIMD** → load `simd-hardware-c`, then §7.14 and §7.16.
 * **Anything multithreaded** → stop, finish single-core first, then load
   `multithreading-dod` and Part II.

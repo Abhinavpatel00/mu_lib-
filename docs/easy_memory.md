@@ -1,9 +1,9 @@
 # `easy_memory` vs `mu/` — what we do not have, and whether it is worth having
 
 Reference: [EasyMem/easy_memory](https://github.com/EasyMem/easy_memory) (MIT),
-single-header C, read at `/home/user/easy_memory`. Per AGENTS.md it is an
-algorithmic reference, not a vendored API: nothing here is being copied in, and
-none of its `em_*` symbols should appear in `mu/`.
+single-header C, read at `/home/user/easy_memory`. Per `../AGENTS.md` and
+`DOD_REFERENCE.md` it is an algorithmic reference, not a vendored API: nothing
+here is being copied in, and none of its `em_*` symbols should appear in `mu/`.
 
 Short version: it is a better *general-purpose* allocator than anything we ship,
 by a wide margin on API and by a real margin on fragmentation, and it costs

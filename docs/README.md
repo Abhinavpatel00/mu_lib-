@@ -27,7 +27,6 @@ Standalone opt-in subsystems not included by `mu.h`:
 #include "mu/mu_vm_arena.h"          /* monotonic VM-backed bump arena            */
 #include "mu/mu_offset_allocator.h"  /* two-level bin free-space allocator        */
 #include "mu/mu_mmgr.h"              /* leak/corruption tracking malloc shim      */
-#include "mu/mu_min_containers.h"    /* standalone stretchy buffer + hash64       */
 #include "mu/mu_csr.h"               /* compressed sparse row static graphs       */
 #include "mu/mu_sorted_map.h"        /* static/sorted parallel arrays map         */
 #include "mu/mu_intern.h"            /* string interner -> dense uint32 ids       */
@@ -58,7 +57,7 @@ be included in either order without type, function, or macro collisions.
 |-----|----------|
 | [core.md](core.md) | `mu/mu_common.h` macros, bit intrinsics, `mu/mu_allocators.h` (linear/ring), `mu/mu_perf.h` (`rdtsc`), `mu/mu_profile.h` (`MU_TRACE_SCOPE` Chrome JSON), `mu/mu_pcg.h` |
 | [alloc-stats.md](alloc-stats.md) | `mu/mu_alloc_stats.h`: opt-in per-allocator current/peak/cumulative accounting without global malloc interposition |
-| [intrusive.md](intrusive.md) | `mu/mu_dlist.h`: intrusive doubly-linked list, the AGENTS.md 3.15 rule, and the measured intrusive-vs-node-owning numbers |
+| [intrusive.md](intrusive.md) | `mu/mu_dlist.h`: intrusive doubly-linked list, the `DOD_REFERENCE.md` §3.15 rule, and the measured intrusive-vs-node-owning numbers |
 | [skiplist.md](skiplist.md) | `mu/mu_skiplist.h`: intrusive skip list with widths (order statistics), pooled recycled level blocks, embedded nodes |
 | [bench.md](bench.md) | `mu/mu_bench.h`: ubench-style micro-benchmark harness, the input-operand barrier, auto-sized batches, 99% CI, CSV |
 | [log.md](log.md) | `mu/mu_log.h`: levels, per-category thresholds, 4 sink kinds, ring buffer, structured kv, compile-time strip |
@@ -80,8 +79,8 @@ be included in either order without type, function, or macro collisions.
 | [debug-break.md](debug-break.md) | `mu/mu_debug_break.h`: portable software breakpoint / `MU_DEBUG_BREAK()` |
 | [allocators.md](allocators.md) | `mu/allocators.h` arena/pool/buddy, `mu/mu_offset_allocator.h`, `mu/mu_mmgr.h` |
 | [easy_memory.md](easy_memory.md) | gap analysis vs [EasyMem/easy_memory](https://github.com/EasyMem/easy_memory): the three gaps and what happened to each — tail scratchpad shipped (`mu_arena_alloc_top`, 2.128 vs 2.126 ns), alignment-quality tie-break measured and shipped *off* (identical grants, 2.7–17.5% more visits), per-block 32 B header and LLRB declined; fragmentation numbers (73.9% vs 68.5% payload density) |
-| [containers.md](containers.md) | `array`, `mu_span`, `mu_string_arena`, `mu_pool_link`/lists/freelists, `mu/mu_min_containers.h` |
-| [sets-and-ids.md](sets-and-ids.md) | `mu_bitset`, `mu_sparse_set`, `mu_bulk_storage`, `mu_id_pool`, `mu_handle_pool`, `mu_bplus_tree`, `mu_stable_vec`, `mu_columnar`, hash tables (`mu_ht_*`, `mu_swiss_map`, `mu_swiss_set`, `mu_dense_map`, `mu_hash64`, `mu_phf`), `mu_multi_index`, `mu_chunked_u32_array` |
+| [containers.md](containers.md) | `array`, `mu_span`, `mu_string_arena`, `mu_pool_link`/lists/freelists; historical `mu_min_containers.h` note |
+| [sets-and-ids.md](sets-and-ids.md) | `mu_bitset`, `mu_sparse_set`, `mu_bulk_storage`, `mu_id_pool`, `mu_handle_pool`, `mu_bplus_tree`, `mu_stable_vec`, `mu_columnar`, hash tables (`mu_ht_*`, `mu_swiss_map`, `mu_swiss_set`, `mu_dense_map`, `mu_phf`), `mu_multi_index`, `mu_chunked_u32_array` |
 | [worklist.md](worklist.md) | `mu_worklist`: unique double-ended work queue |
 | [sparse-array.md](sparse-array.md) | `mu_sparse_array`: paged 64-bit sparse array with stable addresses |
 | [slab.md](slab.md) | `mu_slab`: fixed-size block allocator with per-thread caches |

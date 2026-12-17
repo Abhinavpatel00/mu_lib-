@@ -1,10 +1,10 @@
-# mylib (`mu`) API Map
+# mu (`mu_lib`) API Map
 
 Companion to `.agents/skills/dod-performance/SKILL.md`. Verified from the
-headers in `mylib/`. Full documentation: `mylib/docs/`.
+headers in `mu/`. Full documentation: `docs/`.
 
 **Rule:** use `mu` for containers, allocators and primitives. If a primitive is
-missing, add a small reusable one under `mylib/mu/` — do not add a competing
+missing, add a small reusable one under `mu/` — do not add a competing
 container or allocator family to engine code.
 
 ---
@@ -12,24 +12,23 @@ container or allocator family to engine code.
 ## Include map
 
 ```c
-#include "mu.h"                    /* umbrella: core, containers, allocators,
-                                      bitsets, spans, RNG, perf, hash tables */
-#include "mu_ecs.h"                /* entities, pools, transforms, prefabs */
-#include "mu_thread_system.h"      /* worker pool + atomics */
-#include "mu_task_scheduler.h"     /* priorities, groups, parallel_for */
-#include "allocators.h"            /* arena, fixed pool, buddy */
-#include "offset_allocator.h"      /* two-level bin free-space allocator */
-#include "mu_mmgr.h"               /* leak/corruption tracking malloc shim */
-#include "mu_min_containers.h"     /* standalone stretchy buffer + hash64 */
-#include "mu_geometric_algebra.h"  /* PGA / conformal math (needs cglm) */
-#include "mu_noise_math.h"         /* value/perlin/simplex/worley/fBm/warp */
-#include "mu_roguelike.h"          /* grid gen, FOV, pathing, tick scheduler */
+#include "mu.h"                       /* umbrella: core, containers, allocators,
+                                         bitsets, spans, RNG, perf, hash tables */
+#include "mu/mu_ecs.h"                /* entities, pools, transforms, prefabs */
+#include "mu/mu_thread_system.h"      /* worker pool + atomics */
+#include "mu/mu_task_scheduler.h"     /* priorities, groups, parallel_for */
+#include "mu/allocators.h"            /* arena, fixed pool, buddy */
+#include "mu/mu_offset_allocator.h"   /* two-level bin free-space allocator */
+#include "mu/mu_mmgr.h"               /* leak/corruption tracking malloc shim */
+#include "mu/mu_geometric_algebra.h"  /* PGA / conformal math (needs cglm) */
+#include "mu/mu_noise_math.h"         /* value/perlin/simplex/worley/fBm/warp */
+#include "mu/mu_roguelike.h"          /* grid gen, FOV, pathing, tick scheduler */
 ```
 
 Linkage: define `MU_STATIC` for single-TU static symbols; `MU_DLL_EXPORT` /
 `MU_DLL_IMPORT` on Windows. Override `mu_malloc` / `mu_free` (and
 `MU_TS_MALLOC`, `MUC_MALLOC`, `MU_ECS_MALLOC`) before including to redirect
-allocation. `mu_malloc.h` overrides are macros, not vtables.
+allocation. Allocation overrides in `mu_macros.h` are macros, not vtables.
 
 ---
 
@@ -46,6 +45,8 @@ MU_ALIGN_UP(x,a); MU_ALIGN_DOWN(x,a);
 MU_BIT(n); MU_HAS_FLAG/SET_FLAG/CLEAR_FLAG(x, flag);
 MU_OFFSET_OF(T, m); MU_CONTAINER_OF(p, T, m);
 MU_STATIC_ASSERT(cond, msg);
+MU_ASSUME(x); MU_UNREACHABLE(msg); MU_COLD; MU_HOT;
+MU_OPAQUE(x); MU_SINK(x); MU_CACHE_ALIGNED_MALLOC(bytes);
 MU_UNUSED(x); MU_NOOP();
 
 int mu_trailing_zeroes_u64(uint64_t x);   /* 64 if x == 0 */
@@ -162,32 +163,39 @@ stable across growth; raw pointers do not. Iteration is a sparse scan — use
 
 ---
 
-## Hash tables
+## Hash tables (`mu/mu_hash_table.h`, `mu/mu_swiss_map.h`)
 
 ```c
-/* quick u64→u64, no count/remove/resize; keys must not equal 0 */
-hash_t h; hash_init(&h, 1024);
-hash_put(&h, key, value); uint64_t v = hash_get(&h, key, fallback); hash_free(&h);
+/* Generic SwissTable map/set: 16-wide SSE2/NEON group probe, 7-bit H2,
+   triangular probing, no tombstones, one contiguous allocation. */
+MU_HT_DEFINE_MAP(my_map, uint32_t, float, hash_fn, eq_fn);
+my_map_t m; my_map_init(&m);
+my_map_put(&m, key, val); float *p = my_map_get(&m, key);
+my_map_get_or(&m, key, fallback); my_map_contains(&m, key);
+my_map_del(&m, key); my_map_clear(&m); my_map_destroy(&m);
+my_map_len(&m); my_map_cap(&m); my_map_load_factor(&m); my_map_memory_bytes(&m);
+MU_HT_FOREACH(&m, idx) { /* iterate live entries */ }
+/* Entry API: my_map_entry(&m, key) -> { key, val, index, inserted } */
+/* Destructors: MU_HT_DEFINE_MAP_EX / MU_HT_DEFINE_SET_EX */
 
-/* owning u64→u32, fixed capacity, removal via backshift repair */
-mu_hash32_t h32; mu_hash32_init(&h32, 1024);
-mu_hash32_set/remove/clear/destroy(&h32, key);
-uint32_t out; mu_hash32_get(&h32, key, &out);   /* true/false, no magic 0 */
-mu_hash32_count/capacity(&h32); mu_hash32_contains(&h32, key);
+/* Built-ins: mu_ht_u64_t, mu_ht_i64_t, mu_ht_u32_t, mu_ht_u64_u32_t,
+   mu_ht_ptr_t, mu_ht_str_t, mu_ht_u64_set_t, mu_ht_str_set_t */
+mu_ht_u64_t m64; mu_ht_u64_init(&m64);
+mu_ht_u64_put(&m64, k, v); uint64_t *pv = mu_ht_u64_get(&m64, k);
+mu_ht_u64_del(&m64, k); mu_ht_u64_destroy(&m64);
 
-/* non-owning static: caller-provided arrays, no alloc, no growth, no remove */
-uint64_t keys[256]; uint32_t vals[256];
-mu_hash32_static_t hs; mu_hash32_static_init(&hs, keys, vals, 256);
-mu_hash32_static_set(&hs, key, value); uint32_t v = mu_hash32_static_get(&hs, key);
-
-/* u64→u64 with tombstones + rehash at 70% */
-mu_hash64_init(&h64, 16); mu_hash64_set(&h64, key, value);
-mu_hash64_get(&h64, key, &out); mu_hash64_get_or(&h64, key, fallback);
-mu_hash64_remove(&h64, key); mu_hash64_clear/free(&h64);
+/* u64→u64 Swiss map with SoA/dense option (returns bool, out-param) */
+mu_swiss_map sm; mu_swiss_map_init(&sm, expected_items);
+mu_swiss_map_set(&sm, k64, v64); mu_swiss_map_get(&sm, k64, &out);
+mu_swiss_map_remove(&sm, k64); mu_swiss_map_destroy(&sm);
 ```
 
-Notes: `hash_t` has no `count`/`remove`; `mu_hash32_set` asserts against a full
-table (capacity planning, not resize); reserved keys must be avoided.
+Notes: `MU_HT_DEFINE_MAP` names methods `PREFIX_init/put/get/get_or/contains/del/
+clear/destroy/len/cap/entry/clone`; `get` returns a pointer, `get_or` returns a
+value. `mu_swiss_map_get` returns `bool` and writes the value through `out_val`;
+it does not silently return zero. Per-collection seed/allocator hooks:
+`PREFIX_init_with`. A `mu_ht_*` table can grow; `reserve(&t, min_entries)`
+avoids rehash during a load.
 
 ---
 
@@ -472,8 +480,9 @@ uint64_t t0 = mu_time_now();        /* nanoseconds on POSIX, QPC ticks on Window
 double   f  = mu_time_freq();
 ```
 
-On glibc, strict `-std=c99` needs `-D_POSIX_C_SOURCE=199309L` for
-`clock_gettime`.
+Include a `mu` header before libc: `mu_macros.h` defines `_POSIX_C_SOURCE
+200809L` (and `_DEFAULT_SOURCE`), so `clock_gettime` is exposed without a
+`-D_POSIX_C_SOURCE=199309L` build flag.
 
 ---
 
@@ -485,6 +494,7 @@ On glibc, strict `-std=c99` needs `-D_POSIX_C_SOURCE=199309L` for
 - **Graphs, Spatial, Heaps, Timers & Sorting:** `mu/mu_csr.h` (Compressed Sparse Row static graph `32.72×`), `mu/mu_dag.h`, `mu/mu_toposort.h`, `mu/mu_spatial_hash.h` & `mu/mu_spatial_array.h` (2-pass prefix-sum CSR grids), `mu/mu_rb_tree.h`, `mu/mu_sort.h` (1-scan histogram + uniform-byte pass-skipping `mu_radix_sort_u32/u64_scratch` + Herf `FloatFlip` `mu_radix_sort_f32` `18.67×` vs `qsort`), `mu/mu_four_heap.h` (SoA 4-ary cache-line min-heap `2.25×`), `mu/mu_indexed_heap.h`, `mu/mu_timer_wheel.h` (O(1) 4-level × 64-slot bitmasked hierarchical timer wheel `15.42×`), `mu/mu_worklist.h` (Mesa `u_worklist` FIFO + bitset dedup), `mu/mu_union_find.h`.
 - **SIMD, Codecs, Hashing, Packing, RNG & Profiling:** `mu/mu_simd.h` (`mu_f32x4` + 8-wide AVX2/FMA `mu_f32x8`, `rsqrt_nr`, `mu_f32x8_transpose8`), `mu/mu_fast_codec.h` (`mu_wyhash64`, AES-NI/CRC32C `mu_hash_bytes_fast` `54.3 GB/s`, Lemire `mu_fastmod_u32`/`mu_fastrange32`, BMI2/dilated 2D & 3D Morton codes, and SIMD `pshufb` `mu_streamvbyte_encode/decode_u32`), `mu/mu_bitpacking.h`, `mu/mu_pcg.h`, `mu/mu_rand.h`, `mu/mu_perf.h`, `mu/mu_profile.h`, `mu/mu_stats.h`.
 - **Separated Concurrency (`multithreading-dod`):** `mu/mu_atomic.h`, `mu/mu_spsc_queue.h` (acquire/release + Rigtorp shadow-cached + batched `mu_spsc_push_batch`/`pop_batch` `127.1×`), `mu/mu_sync.h` (`seqlock` `27.4×`), `mu/mu_deferred_free.h` (epoch RCU reclamation), `mu/mu_slab.h` & `mu/mu_slab_manager.h` (SLUB/Mesa per-thread lockless freelist `932.8×`), `mu/mu_task_scheduler.h`, `mu/mu_thread_system.h`.
+- **Runtime Dispatch & Benchmarking:** `mu/mu_cpu.h` (`mu_cpu_probe`, `mu_cpu_caps`, `MU_CPU_TARGET`; `mu_cpu_caps()` re-probes CPUID/XGETBV every call, so cache it at startup), `mu/mu_bench.h` (`MU_BENCH_DO_NOT_OPTIMIZE`, `MU_BENCH_BARRIER`, stats, faults/RSS, optional PMU).
 
 ---
 

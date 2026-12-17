@@ -16,15 +16,15 @@
 #endif
 
 /*
- * mu_macros.h — the single macro layer for all of mylib.
+ * mu_macros.h — the single macro layer for all of mu_lib.
  *
- * Every mylib header (the core mu/ family and the standalone modules)
+ * Every mu_lib header (the core mu/ family and the standalone modules)
  * includes this file instead of defining its own INLINE / ASSERT / MALLOC
  * family.
  *
  * Conventions:
  *   - Every macro is wrapped in `#ifndef MU_X`, so a user can override it by
- *     defining it before including any mylib header.
+ *     defining it before including any mu_lib header.
  *   - All public macros are prefixed `MU_`. There are no per-module variants
  *     (no MU_TS_INLINE, MUC_MALLOC, MU_ECS_FREE, ...).
  *   - `MU_INLINE` already means `static inline`; do not write `static MU_INLINE`.
@@ -283,7 +283,7 @@
 
 /* --------------------------------------------------------------------------
  * Allocation and memory.
- *   Route ALL mylib allocation through these so a single override redirects
+ *   Route ALL mu_lib allocation through these so a single override redirects
  *   the whole library.
  * -------------------------------------------------------------------------- */
 

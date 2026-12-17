@@ -159,7 +159,7 @@ the intrinsic count.
 ## 3. Backends
 
 `AVX-512F → AVX2+FMA → SSE2 → scalar`, selected entirely by `-march=`. No
-runtime dispatch, no IFUNC (AGENTS.md §12.11). `MU_MATH_SCALAR` forces the
+runtime dispatch, no IFUNC (`DOD_REFERENCE.md` §12.11). `MU_MATH_SCALAR` forces the
 portable path on any target, so the scalar reference can be built on the same
 box and diffed against the SIMD path — that is how the four-backend gate runs,
 and it is what caught a transpose bug in the scalar `mu_mat4_mul`.
