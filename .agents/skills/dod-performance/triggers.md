@@ -55,7 +55,7 @@ no root). Source signals are the primary trigger, not a fallback.
 | `notify_all` / `pthread_cond_broadcast` to a pool | Thundering herd | §M.11, §18 |
 | Global `count++` / atomic on a stats field | Per-CPU / per-thread stats, reduce at read | §M.2, §18 |
 | Hot symbol lives in a system `.so` | Check the installed version before optimizing our code | §2.6 (the `libcrypto` pre-3.3 case) |
-| Same literal repeated with no name (`0.58f`, `780.0f`, `1u << 5`) | Name the decision; `static const` by default, macro only for preprocessor/multi-token use | `docs/DOD_REFERENCE.md` §12.13, skill §2 rule 12 |
+| Same literal repeated with no name (`0.58f`, `780.0f`, `1u << 5`) | Name the decision; `static const` by default, macro only for preprocessor/multi-token use | `AGENTS.md` §1 #16, `docs/DOD_REFERENCE.md` §12.13 |
 | Angle wrapped with `fmodf(x, 2π)` or π constants in caller code | Store turns at boundaries; convert at the libm call | §12.14 |
 | Two hot loops share a body but use different layouts | Intentional duplication, not a DRY violation | §12.6 |
 | `float` math with `0.0`, `1.0`, `double` temporaries, or `printf("%f")` in the loop | Double promotion — stay in `float`; compile kernels with `-Wdouble-promotion` | §12.7 |
@@ -140,9 +140,9 @@ before treating them as a target.
 Intel splits review-time and write-time guidance into separate files. Ours is
 already split, just not by filename:
 
-* **Writing new code** → `dod-performance/SKILL.md` Steps 1–6 (in order).
-* **Reviewing code you are about to call done** → `docs/DOD_REFERENCE.md` §15 and
-  `SKILL.md` §6.
+* **Writing new code** → `dod-performance/SKILL.md` Steps 1–7 (in order).
+* **Reviewing code you are about to call done** → `AGENTS.md` §4 and
+  `docs/DOD_REFERENCE.md` §15.
 * **Choosing a container** → `docs/DOD_REFERENCE.md` §13.1, `references/mu-map.md`.
 * **Writing SIMD** → load `simd-hardware-c`, then §7.14 and §7.16.
 * **Anything multithreaded** → stop, finish single-core first, then load

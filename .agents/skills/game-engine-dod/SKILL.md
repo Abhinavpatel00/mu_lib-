@@ -23,7 +23,7 @@ concurrency, measure-first — is assumed here. This skill only adds the
 where the classic performance traps are.
 
 Load `AGENTS.md` §1 always, then only the `docs/DOD_REFERENCE.md` section for
-your subsystem (router table in `mugfx/AGENTS.md`). Never read
+your subsystem (symptom router in `.agents/skills/dod-performance/triggers.md`). Never read
 `docs/DOD_REFERENCE.md` or `dodnotes.txt` whole (~79K tokens); grep
 `dodnotes.txt` for your topic.
 
@@ -234,40 +234,28 @@ See `dod-performance` step 7 and `references/subsystem-recipes.md`.
 
 ---
 
-## 4. Use `mu` (`mu_lib`) — the engine's standard library
+## 4. Game-Specific `mu` (`mu_lib`) Primitives
 
-Never hand-roll a container or allocator; extend `mu` instead. Game-relevant
-primitives (verified against the headers):
+Never hand-roll a container or allocator; extend `mu` instead (`docs/MU_API_CHEATSHEET.md` lists canonical general containers and allocators: `mu_frame_allocator.h`, `mu_vm_arena.h`, `mu_scratch.h`, `mu_offset_allocator.h`, `mu_swiss_map.h`). Engine-specific primitives:
 
 | Engine need | Use |
 |---|---|
 | Entities (id + generation) | `mu_ecs_*` or `mu_bulk_storage_*` + `mu_sparse_set_*` |
-| Component tables | SoA arrays + `mu_sparse_set` / `mu_sparse_set_at` dense iteration |
-| Typed SoA columns (64 B aligned) | `mu_columnar.h` |
+| Component tables | SoA arrays + `mu_sparse_set_at` or `mu_columnar.h` (64 B aligned) |
 | Transforms (SoA + hierarchy) | `mu_ecs_transform_*` (index links, propagate) |
-| Dense active sets | `mu_sparse_set_*` |
-| Visibility / flags | `mu_bitset_*` (`next_set_bit`, `for_each`, set algebra) |
-| Ranged/resource ids | `mu_id_pool_*` |
 | Mesh↔material, tag buckets | `mu_multi_index_*` |
 | Variable children (nodes, edges, bones) | `mu_chunked_u32_array_*` |
-| Packed strings (names, paths) | `mu_string_arena_*` |
-| Frame/level/ring memory | `mu_arena`, `mu_linear_allocator`, `mu_ring_allocator`, `mu_vm_arena.h` |
-| Fixed-size object pools | `mu_pool_*` |
-| Variable allocations, streaming | `mu_buddy_*`, `mu/mu_offset_allocator.h` |
+| Packed strings (names, paths) | `mu_intern.h` (`uint32_t` IDs) / `mu_string_arena_*` |
 | Leak/corruption tracking | `mu/mu_mmgr.h` |
 | Broad phase / spatial index | `mu_spatial_hash.h`, `mu_spatial_array.h` |
-| Static graph / adjacency | `mu_csr.h` |
 | Open set / priority queues | `mu_indexed_heap.h`, `mu_four_heap.h` |
 | Timers / scheduled events | `mu_timer_wheel.h`, `mu_rog_scheduler_*` |
 | Read-mostly shared tables | `mu_sync.h` (`mu_seqlock`), `mu_deferred_free.h` (epoch RCU) |
-| Cross-thread pipes / per-thread slabs | `mu_spsc_queue.h`, `mu_slab.h` |
+| Cross-thread pipes / per-thread slabs | `mu_spsc_queue.h`, `mu_slab.h` (`mu_slab_manager.h` for GPU heaps) |
 | Deterministic RNG (replays, gen) | `mu_pcg32_*` |
 | World noise (terrain, warp, fBm) | `mu_noise_math.h` |
 | Grids, FOV, LOS, A*, BFS/Dijkstra maps | `mu_roguelike.h` |
-| Tick/scheduled events | `mu_rog_scheduler_*` |
-| Jobs/parallel systems | `mu_task_scheduler.h` (`mu_sched_*`) |
-| Worker pool + atomics | `mu_thread_system.h` (`mu_ts_*`) |
-| Runtime ISA dispatch (cache `mu_cpu_caps()`) | `mu/mu_cpu.h` |
+| Jobs/parallel systems & worker pool | `mu_task_scheduler.h` (`mu_sched_*`), `mu_thread_system.h` (`mu_ts_*`) |
 | Frame/system timing & benchmark harness | `MU_SCOPE_TIMER`, `mu_time_now()`, `mu_bench.h` |
 | Quantization for GPU attributes | `mu_bitpacking.h` |
 
@@ -277,32 +265,12 @@ then store one direction/step cost per cell. All units read the same field —
 no per-unit pathfinding.
 
 If a primitive is missing, add a small reusable one under `mu/` with the
-`MU_API`/`MU_STATIC` linkage model, `mu_malloc` overrides and `MU_ASSERT` on
-contract violations.
+`MU_API`/`MU_STATIC` linkage model, `MU_MALLOC`/`MU_FREE` overrides, and
+`MU_ASSERT` on contract violations.
 
 ---
 
-## 5. Getting it right (the traps)
-
-```
-✗ Variable dt for physics, then wondering why the sim explodes.
-✗ Allocating per frame, or per entity spawn, from the global heap.
-✗ Walking a scene graph / object tree every frame.
-✗ Creating/destroying entities while iterating the table they live in.
-✗ Rendering the whole world then culling in the fragment shader.
-✗ Sorting every draw call individually instead of batching first.
-✗ One giant vertex buffer with interleaved sim+GPU data.
-✗ Per-unit pathfinding instead of a shared flow field.
-✗ Full-detail simulation of things the player cannot perceive.
-✗ Shared mutable state touched by every system.
-✗ Parallelizing a system that mutates global tables.
-✗ Persisting derived state (positions for grid tiles, flags for state).
-✗ No frame/system timers, so every perf claim is a guess.
-```
-
----
-
-## 6. Review checklist before calling the engine "done"
+## 5. Review checklist before calling the engine "done"
 
 ```
 TIME / LOOP

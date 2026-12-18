@@ -2212,7 +2212,9 @@ Subsystems are separate single headers:
 #include "mu/mu_ecs.h"               /* entities, pools, transforms, prefabs */
 #include "mu/mu_thread_system.h"     /* worker pool + atomics                 */
 #include "mu/mu_task_scheduler.h"    /* priorities, groups, parallel_for      */
-#include "mu/allocators.h"           /* arena, pool, buddy                    */
+#include "mu/mu_frame_allocator.h"     /* per-frame / ring bump arena           */
+#include "mu/mu_vm_arena.h"            /* growable VM reserve+commit arena      */
+#include "mu/mu_scratch.h"             /* conflict-free scratch pools           */
 #include "mu/mu_offset_allocator.h"  /* two-level bin free-space allocator    */
 #include "mu/mu_mmgr.h"              /* leak/corruption tracking malloc shim   */
 #include "mu/mu_geometric_algebra.h" /* PGA / conformal math (needs cglm)      */
@@ -2247,7 +2249,7 @@ Subsystems are separate single headers:
 | Deduplicated BFS / compiler worklist | `mu_worklist.h` | Mesa `u_worklist` style FIFO ring + bitset dedup |
 | Connected components | `mu_union_find.h` | Flat path-halving + union-by-rank `uint32_t[]` |
 | Virtual memory giant arena / magic ring | `mu_vm.h` / `mu_vm_arena.h` | `mmap` reserve+commit (`0` realloc) + double-mapped ring (`2.79×`) |
-| Per-frame / general arenas & pools | `mu_frame_allocator.h` / `mu_allocators.h` / `allocators.h` | Bump pointer + O(1) cursor rewind (`6.12×` over `malloc`) |
+| Per-frame / general arenas & pools | `mu_frame_allocator.h` / `mu_scratch.h` | Bump pointer + O(1) cursor rewind (`6.12×` over `malloc`; `allocators.h` / `mu_allocators.h` deprecated) |
 | Sub-allocation / GPU buffer aliasing | `mu_offset_allocator.h` | O(1) two-level segregated fit (`ffs`/`fls` bitmasks, Frostbite style) |
 | Interned / arena strings | `mu_intern.h` / `mu_string.h` | Intern strings to `uint32_t` IDs -> 1-cycle integer compare! |
 | Portable SIMD, codecs, hashing & RNG | `mu_simd.h` / `mu_fast_codec.h` / `mu_bitpacking.h` / `mu_pcg.h` / `mu_perf.h` | `mu_f32x4` & 8-wide `mu_f32x8` + `transpose8`, AES-NI/wyhash (`54.3 GB/s`), `fastmod`, `StreamVByte` |
@@ -2315,9 +2317,9 @@ for (uint32_t n = first;
 mu_chunked_u32_array_push(&poolc, &arr, 42);
 
 /* ---- allocators ----------------------------------------------------- */
-mu_arena arena; mu_arena_alloc(&arena, size, align); mu_arena_reset(&arena);
-mu_pool  p;     mu_pool_init(&p, buf, blk, n);  mu_pool_alloc(&p); mu_pool_free(&p, ptr);
-mu_buddy bb;    mu_buddy_init(&bb, arena_mem, arena_size, leaf, meta, meta_size);
+mu_frame_arena arena; mu_frame_arena_init(&arena, cap); mu_frame_arena_alloc(&arena, size, align); mu_frame_arena_reset(&arena);
+mu_vm_arena    vm;    mu_vm_arena_init(&vm, reserve, chunk); mu_vm_arena_alloc(&vm, size, align); mu_vm_arena_reset(&vm);
+mu_scratch_pool sp;   mu_scratch_pool_init(&sp, mem, bytes); /* mu_scratch_begin / mu_scratch_alloc / mu_scratch_end */
 
 /* ---- RNG: deterministic, seedable (PCG) ----------------------------- */
 mu_pcg32 rng; mu_pcg32_init(&rng, seed, seq);
@@ -2376,8 +2378,9 @@ mu_sched_parallel_for(sched, begin, end, grain,
 mu_sched_counter_wait(&counter);
 ```
 
-Customization is by macros, not vtables (`MU_TS_MALLOC`, `MU_SCHED_*`). Assert
-on contract violations; return `NULL`/`false` for recoverable failures.
+Customization is by macros in `mu_macros.h`, not vtables (`MU_MALLOC`, `MU_FREE`,
+`MU_CACHE_ALIGNED_MALLOC`). Assert on contract violations; return `NULL`/`false`
+for recoverable failures.
 
 ---
 

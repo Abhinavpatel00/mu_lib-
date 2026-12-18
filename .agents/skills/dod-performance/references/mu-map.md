@@ -17,7 +17,9 @@ container or allocator family to engine code.
 #include "mu/mu_ecs.h"                /* entities, pools, transforms, prefabs */
 #include "mu/mu_thread_system.h"      /* worker pool + atomics */
 #include "mu/mu_task_scheduler.h"     /* priorities, groups, parallel_for */
-#include "mu/allocators.h"            /* arena, fixed pool, buddy */
+#include "mu/mu_frame_allocator.h"  /* per-frame / ring bump arena */
+#include "mu/mu_vm_arena.h"         /* growable VM reserve+commit arena */
+#include "mu/mu_scratch.h"          /* conflict-free scratch pools */
 #include "mu/mu_offset_allocator.h"   /* two-level bin free-space allocator */
 #include "mu/mu_mmgr.h"               /* leak/corruption tracking malloc shim */
 #include "mu/mu_geometric_algebra.h"  /* PGA / conformal math (needs cglm) */
@@ -26,9 +28,10 @@ container or allocator family to engine code.
 ```
 
 Linkage: define `MU_STATIC` for single-TU static symbols; `MU_DLL_EXPORT` /
-`MU_DLL_IMPORT` on Windows. Override `mu_malloc` / `mu_free` (and
-`MU_TS_MALLOC`, `MUC_MALLOC`, `MU_ECS_MALLOC`) before including to redirect
-allocation. Allocation overrides in `mu_macros.h` are macros, not vtables.
+`MU_DLL_IMPORT` on Windows. Override `MU_MALLOC` / `MU_FREE` / `MU_REALLOC` /
+`MU_CACHE_ALIGNED_MALLOC` (all routed through `mu_macros.h`) before including
+to redirect allocation. Allocation overrides in `mu_macros.h` are macros, not
+vtables.
 
 ---
 
@@ -486,23 +489,14 @@ Include a `mu` header before libc: `mu_macros.h` defines `_POSIX_C_SOURCE
 
 ---
 
-## Exact `mu/*.h` Single-Header Modules (Verified Against `mu/`)
-
-- **Memory, Arenas & VM:** `mu/mu_vm.h` & `mu/mu_vm_arena.h` (64-bit reserve+commit arena + double-mapped magic ring `2.79×`), `mu/mu_frame_allocator.h` (scoped bump checkpoints `6.12×`), `mu/mu_allocators.h` & `mu/allocators.h`, `mu/mu_offset_allocator.h` (O(1) two-level segregated fit for GPU/FrameGraph aliasing).
-- **Flat Cache-Conscious Containers & Static Search:** `mu/mu_array.h`, `mu/mu_line_array.h`, `mu/mu_chunked_array.h`, `mu/mu_small_vec.h` (LLVM `SmallVector` inline buffer `1.59×`), `mu/mu_swiss_map.h` (`mu_swiss_map` 16-way SIMD H2 flat table `6.44×` + `mu_dense_map` SoA contiguous keys/values `178.2×` iter), `mu/mu_hash_table.h` (division-free `fastrange32` + Knuth Alg. R remove), `mu/mu_perfect_hash.h` (O(1) collision-free static hash), `mu/mu_eytzinger.h` (`mu_eytzinger_u32/u64` BFS layout `2.52×` + `mu_stree16_i32` 16-ary AVX2 B-tree `4.99×`), `mu/mu_sorted_map.h`, `mu/mu_range_remap.h`, `mu/mu_sparse_array.h`, `mu/mu_intern.h` (`uint32_t` string interning), `mu/mu_string.h`.
-- **Bitsets & Probabilistic Filters:** `mu/mu_bitset.h` (AVX-512 `vpopcntq` / AVX2 `vpshufb` `91.1 GB/s` + `11.85×` CTZ scan), `mu/mu_chunked_bitset.h` (512-bit cache-line chunks), `mu/mu_sparse_bitset.h` (Roaring-style adaptive sparse bitset `209.5×`), `mu/mu_hier_bitset.h` (4-level `64⁴` summary bitset `318.7×`), `mu/mu_bitserial.h` (vertical bit-plane SIMD), `mu/mu_bloom.h` (`mu_bloom`, single-hash `mu_bloom_blocked`, and 256-bit AVX2 Split-Block `mu_bloom_simd256` `8.31×`), `mu/mu_xor_filter.h` (Graf & Lemire `9.84 bits/key` static `mu_xor8_filter` `5.37×`).
-- **Graphs, Spatial, Heaps, Timers & Sorting:** `mu/mu_csr.h` (Compressed Sparse Row static graph `32.72×`), `mu/mu_dag.h`, `mu/mu_toposort.h`, `mu/mu_spatial_hash.h` & `mu/mu_spatial_array.h` (2-pass prefix-sum CSR grids), `mu/mu_rb_tree.h`, `mu/mu_sort.h` (1-scan histogram + uniform-byte pass-skipping `mu_radix_sort_u32/u64_scratch` + Herf `FloatFlip` `mu_radix_sort_f32` `18.67×` vs `qsort`), `mu/mu_four_heap.h` (SoA 4-ary cache-line min-heap `2.25×`), `mu/mu_indexed_heap.h`, `mu/mu_timer_wheel.h` (O(1) 4-level × 64-slot bitmasked hierarchical timer wheel `15.42×`), `mu/mu_worklist.h` (Mesa `u_worklist` FIFO + bitset dedup), `mu/mu_union_find.h`.
-- **SIMD, Codecs, Hashing, Packing, RNG & Profiling:** `mu/mu_simd.h` (`mu_f32x4` + 8-wide AVX2/FMA `mu_f32x8`, `rsqrt_nr`, `mu_f32x8_transpose8`), `mu/mu_fast_codec.h` (`mu_wyhash64`, AES-NI/CRC32C `mu_hash_bytes_fast` `54.3 GB/s`, Lemire `mu_fastmod_u32`/`mu_fastrange32`, BMI2/dilated 2D & 3D Morton codes, and SIMD `pshufb` `mu_streamvbyte_encode/decode_u32`), `mu/mu_bitpacking.h`, `mu/mu_pcg.h`, `mu/mu_rand.h`, `mu/mu_perf.h`, `mu/mu_profile.h`, `mu/mu_stats.h`.
-- **Separated Concurrency (`multithreading-dod`):** `mu/mu_atomic.h`, `mu/mu_spsc_queue.h` (acquire/release + Rigtorp shadow-cached + batched `mu_spsc_push_batch`/`pop_batch` `127.1×`), `mu/mu_sync.h` (`seqlock` `27.4×`), `mu/mu_deferred_free.h` (epoch RCU reclamation), `mu/mu_slab.h` & `mu/mu_slab_manager.h` (SLUB/Mesa per-thread lockless freelist `932.8×`), `mu/mu_task_scheduler.h`, `mu/mu_thread_system.h`.
-- **Runtime Dispatch & Benchmarking:** `mu/mu_cpu.h` (`mu_cpu_probe`, `mu_cpu_caps`, `MU_CPU_TARGET`; `mu_cpu_caps()` re-probes CPUID/XGETBV every call, so cache it at startup), `mu/mu_bench.h` (`MU_BENCH_DO_NOT_OPTIMIZE`, `MU_BENCH_BARRIER`, stats, faults/RSS, optional PMU).
+See `docs/MU_API_CHEATSHEET.md` and `AGENTS.md` §3 for the canonical `mu/*.h` matrix and 1-line signatures (avoid deprecated `allocators.h` / `mu_allocators.h`).
 
 ---
 
 ## Building a test
 
 ```sh
-cc -std=c99 -O2 test.c mu/mu_bitset.c mu/mu_sparse_set.c mu/mu_id_pool.c \
-   mu/mu_multi_index.c mu/mu_chunked_array.c mu/mu_bulk_storage.c -o test
-c++ -std=c++17 -O2 -fpermissive -I. test.cpp mu/*.c -o test_cpp
+cc -std=c99 -O2 test.c mu.c -o test
+c++ -std=c++14 -O2 -I. test.cpp mu.c -o test_cpp
 make -C perf_test all run-proofs run-mt-proofs
 ```

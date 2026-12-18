@@ -66,9 +66,7 @@ See `references/avx2-avx512-kernels.md` for copy-paste C kernels:
   - **Single-pass multi-accumulator distance kernels (`Cosine`, `Hamming`, `Jaccard`/`IoU`):** Fuse `dot_ab`, `dot_aa`, `dot_bb` in 1 memory pass (`12` YMM/ZMM FMA accumulators); interleave `AND`+`OR` popcounts in 1 pass (or derive `popcnt(A|B) = popA + popB - popcnt(A&B)` when cardinalities are cached).
 - **10-Step "Zipper Algorithm" for SIMD Width Upconversion (`XMM -> YMM -> ZMM`):**
   1) 3-op VEX + tag integer flag liveness; 2) replicate narrow loop as fallback (prevents OOB on `n % wide != 0`; `vmovaps -> vmovups` unless aligned); 3) unroll wide loop `2×` & double count check; 4) rename 2nd-half dests `ymm0..15 -> ymm16..31`; 5) pairwise swap 2nd-half ops upward (adjusting memory offsets `+32` across `add $32, %ptr`); 6–7) merge integer bumps & vector pairs (checking `vpmovsx`/`zx` sign and intra-128b-lane shuffles vs `vpermd`); 8–10) promote constants (`vinsertf64x4`), fold accumulators (`_mm512_reduce_add_ps`), update clobbers/CPUID/`vzeroupper`, and use AVX-512 `{z}` masked tails (`__mmask16 k = (1u << rem) - 1`).
-- **Compiler/ABI & Runtime Dispatch Unlockers:** Pass `__builtin_assume_aligned(p, 64)` + `if (n & 7) __builtin_unreachable()` to kill scalar peel/tail code; keep value-passed structs `<= 16B` on SysV Linux (`<= 8B` on Win64); build releases with `-O3 -march=native -flto=auto -fno-plt` + PGO. For portable multi-versioning:
-  - `target_clones("default","avx2,fma","avx512f")` works **only** on plain auto-vectorized C (never widens `_mm256_*`!), **must** be non-`static` + `noinline` (`objdump -t bin | grep .resolver`), rejects `"x86-64-v3/v4"` in GCC, and should be avoided in `.so` libs (IFUNC init-order hazard).
-  - Use `__builtin_cpu_supports` + `static __attribute__((target(...)))` variants for intrinsics & `.so` libs (Arm: `getauxval(AT_HWCAP)`). Watch ISA flags: `_mm512_popcnt_epi8/16` needs **`avx512bitalg` + `avx512bw`** (NOT `avx512vpopcntdq`, which is `epi32/64` only!).
+- **Compiler/ABI & Release Hints:** Pass `__builtin_assume_aligned(p, 64)` + `if (n & 7) __builtin_unreachable()` to kill scalar peel/tail code; build shipped releases with `-O3 -flto=auto -fno-plt` + PGO over a baseline ISA + `mu_cpu.h` dispatch (never ship `-march=native` — see §3).
 
 ---
 
@@ -131,20 +129,7 @@ cross-platform checks. Never enable global `-ffast-math`; if a kernel needs
 relaxed math, compile that function/TU with an explicit flag and a stated
 input range/error budget.
 
-**Type-punning and diagnostics.** Casting `float*` to `uint32_t*` or `__m256*`
-violates strict aliasing even when the address is aligned; use `memcpy` (the
-compiler lowers it to a register move) or a documented union where the ABI
-allows it. Read the compiler's vectorizer report before hand-writing SIMD:
-GCC `-fopt-info-vec-optimized -fopt-info-vec-missed`; Clang
-`-Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize`;
-then confirm the loop in `objdump -d --no-show-raw-insn`.
-
-**SWAR and pointer fields.** SWAR (bit-parallel word tricks) is for fixed-width
-byte/bit classification, prefix parity, popcount, and small-field packing;
-it is not a substitute for a clear scalar loop unless measured. Hot rows should
-store 32-bit indices/offsets instead of 64-bit pointers: pointers double the
-cache footprint and create relocation/ownership work. Use pointers only in
-call-scoped APIs and owner tables.
+**Vectorizer report & SWAR scope.** Read the compiler's vectorizer report before hand-writing SIMD (GCC `-fopt-info-vec-optimized -fopt-info-vec-missed`; Clang `-Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize`), then confirm in `objdump -d --no-show-raw-insn`. SWAR (bit-parallel word tricks) is for fixed-width byte/bit classification, prefix parity, popcount, and small-field packing — not a substitute for a clear scalar loop unless measured.
 
 ---
 

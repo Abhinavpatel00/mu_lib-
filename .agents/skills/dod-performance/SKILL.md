@@ -35,8 +35,8 @@ file.
 | **Profiling output** (perf annotate / c2c / stat, VTune, flamegraph) | `triggers.md` §B |
 | No PMU, and you need to know if a change is even worth attempting | `triggers.md` §C, then measure anyway |
 | An idea you are about to propose | `triggers.md` §D first — it may already be a measured dead end |
-| A **new** performance-sensitive design | Steps 1-6 below, in order |
-| Code you are about to call **done** | §6 below and `AGENTS.md` §4 |
+| A **new** performance-sensitive design | Steps 1-7 below, in order |
+| Code you are about to call **done** | `AGENTS.md` §4 and `docs/DOD_REFERENCE.md` §15 |
 
 Match the row, read the cited section, then act. Do not fix from memory: most
 of these rules have a documented losing case.
@@ -138,184 +138,24 @@ more accumulators in a second pass.
 - **Never mix thread synchronization into single-core design.** Finish Steps 1–5 on 1 core first!
 - Only when single-core execution is cache-clean and SIMD-saturated, load `.agents/skills/multithreading-dod/SKILL.md` (`docs/DOD_REFERENCE.md` Part II `§M.1–§M.12`) for MESI padding, Linux `seqlock`, RCU/epoch retire, batched+shadow SPSC, SLUB per-thread slabs, NUMA first-touch, and Naughty Dog user-space fibers.
 
-### Step 7 — Bound with Models, Triage with TMA, and Measure Under the Seven-Field Rule
+### Step 7 — Bound with Models, Triage with TMA, and Inspect Codegen
 
-- **Make the measurement actionable:** use `mu_bench.h` (`MU_BENCH_DO_NOT_OPTIMIZE`, `MU_BENCH_BARRIER`, median/CV, faults/RSS, optional PMU), or a pinned loop with `CLOCK_MONOTONIC_RAW`. `taskset -c 0 ./bench --filter=<suite> --csv=out.csv`; warm up; non-zero inputs; `>= 21` paired reps; report min or median + CV and cold vs warm separately. Never quote a sanitizer or debug-build timing.
+Follow the measurement, pinning, non-zero init, cold/warm, and `objdump -d` verification rules in `AGENTS.md` §2 (full details in `references/dod-quickref.md` §16 and `docs/DOD_REFERENCE.md` §2.6):
+
 - **Compiler diagnostics before guessing:** GCC `-fopt-info-vec-optimized -fopt-info-vec-missed`; Clang `-Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize`; `objdump -d --no-show-raw-insn` on the hot loop; `perf stat -e cycles,instructions,branches,branch-misses,L1-dcache-load-misses,LLC-load-misses`; `perf annotate --stdio -l <fn>`.
 - **Roofline & ECM first:** Check operational intensity $I = \text{FLOPs}/\text{Bytes}$ against stream-matched memory roofs (`1R` vs `1R+1W` vs `2R+1W`, CARM per cache level, ECM overlap).
 - **Top-Down TMA (`perf stat -M TopdownL1,TopdownL2` / AMD `PipelineL1`):** Flag Intel P-core slots against `Frontend_Bound > 15%`, `Bad_Speculation > 15%`, `Backend_Bound > 20%`, `Retiring > 70%` (ensure `100%` non-multiplexed counter share and never divide `cpu_core` by `cpu_atom`!). Sample hot lines skid-free with `cycles:pp` (PEBS), `ibs_op` (IBS), or `arm-spe`.
 - **Inspect the hot 5% assembly & run the 7-Pattern `perf annotate` Scan:** Ensure DWARF symbols exist (`objdump --dwarf=info bin | grep -c DW_TAG`; rebuild adding **only `-g`** and discard stale `perf.data`!). Check `perf annotate --stdio -l <fn>` for: **(1)** scalar-only FP (`vaddsd`/`vmulsd` `>50%`, ignoring zeroing `vxorpd`/`vmovapd`), **(2)** narrow `xmm`/`ymm` on wider CPU, **(3)** serial accumulator (`src == dst` reg `>40%` + IPC `< 0.5`), **(4)** in-loop horizontal `shufps`/`vhaddps` right after `vmulps`, **(5)** missing-`restrict` overlap check preamble (`5.29×` in-place `a == c` trap!), **(6)** `>30%` load wall + high LLC MPKI, and **(7)** outdated system `.so` symbols (`gcm_init_avx` / pre-3.3 `libcrypto.so.3` → check `readlink -f` or `openssl version`, upgrade to OpenSSL 3.3+).
-- **Seven-Field Evidence Rule:** State (1) CPU & µarch (+ P/E core), (2) core count & affinity, (3) measured core GHz (`cycles/task-clock` or 1-cycle `add` chain, NOT `rdtsc`!), turbo/DVFS & SMT, (4) compiler & flags, (5) workload & byte working set (non-zero init!), (6) baseline, and (7) method (`CLOCK_MONOTONIC_RAW`, `MU_BENCH_DO_NOT_OPTIMIZE(res)` + `MU_BENCH_BARRIER()`, `>= 21` paired round-robin reps, **min** for latency, **median** for throughput, **geomean** for ratios, + `CV`). Revert if no gain.
-- **Cold ≠ warm, and the work may be gone:** report first-touch and repeated runs separately; record minor/major faults and RSS when fresh memory is touched. A store to a static nothing reads is dead, `volatile` is not an optimization barrier, and `-flto` can defeat a local asm barrier — inspect the loop with `objdump -d` under the shipping flags (`docs/DOD_REFERENCE.md` §2.6).
 
 ---
 
-## 2. Hard rules (violations are mostly bugs)
+## 2. Reference material
 
-1. No long-lived raw pointers as identity — use IDs/handles.
-2. No `bool` arrays as processing filters over large domains — use tables/bitsets.
-3. No `switch (type)` dispatch in a hot loop — use table membership.
-4. No nullable fields for optional data — use membership in another table.
-5. No pointer-chased hot loops — use arrays / CSR / wide nodes (B-trees).
-6. No unchecked null chains — establish invariants at boundaries.
-7. No data-dependent branches on random data in inner loops.
-8. No `%` for power-of-two wrapping — mask.
-9. No per-frame heap churn — arena-rewind or reuse.
-10. No `int` in serialized/on-disk/network structures — fixed-width ints.
-11. No new container/allocator in engine code: **extend `mu` instead**.
-12. No unnamed tuning literal — speed, size, threshold, capacity, bit mask,
-    colour channel and probability get a name. `static const` by default;
-    macros only for preprocessor context or multi-token literals. A literal is
-    a design decision the next reader has to reverse-engineer, and it has no
-    grep/refactor surface. The rewrite is value-preserving, so it cannot cost
-    run time; re-measure only if the surrounding code changes.
-
-### Naming a value without changing behavior
-
-```c
-/* before: intent lives only in the reviewer's head */
-if (night > 0.01f) glow(head, 52.0f, 0.28f, 0.95f);
-
-/* after: intent is greppable and reviewable */
-static const float NIGHT_MIN_VISIBLE = 0.01f;
-static const float LAMP_HALO_SIZE    = 52.0f;
-static const float LAMP_HALO_ALPHA   = 0.28f;
-static const float LAMP_CORE_ALPHA   = 0.95f;
-if (night > NIGHT_MIN_VISIBLE) glow(head, LAMP_HALO_SIZE, LAMP_HALO_ALPHA, LAMP_CORE_ALPHA);
-```
-
-- Keep the constant next to the subsystem it tunes; a 40-line block may own its
-  own `static const` values.
-- Do not name `0`, `1`, `-1`, or a midpoint used as a plain interpolation
-  endpoint. Name decisions, not digits.
-- Avoid one global "constants" dump and avoid reusing one name for two
-  coincidentally-equal values.
-- Macro exceptions: array bounds / case labels / `#if` / token pasting, and
-  multi-token literals such as an RGB triple
-  (`#define UI_GOLD_RGB 0.99f, 0.78f, 0.30f`).
-- This is a readability rule with a performance guarantee: `static const`
-  folds exactly like the literal. If a hot loop changes shape while doing the
-  rename, that is a separate edit and needs its own measurement.
-
----
-
-## 3. Use `mu` (`mu_lib`) — never reinvent it
-
-- **One-Column / SoA SIMD & High-Perf Modules**: `mu_array.h`, `mu_columnar.h`, `mu_small_vec.h`, `mu_swiss_map.h` (`mu_swiss_map`, `mu_dense_map`), `mu_eytzinger.h` (`mu_eytzinger_u32`, `mu_stree16_i32`), `mu_xor_filter.h` (`mu_xor8_filter`), `mu_four_heap.h`, `mu_timer_wheel.h`, `mu_fast_codec.h`, `mu_hash_table.h`, `mu_perfect_hash.h`, `mu_chunked_bitset.h`, `mu_sparse_bitset.h`, `mu_hier_bitset.h`, `mu_bloom.h` (`mu_bloom_simd256`), `mu_csr.h`, `mu_spatial_hash.h`, `mu_sort.h`, `mu_indexed_heap.h`, `mu_vm.h`, `mu_vm_arena.h`, `mu_frame_allocator.h`, `mu_offset_allocator.h`, `mu_intern.h`, `mu_cpu.h`, `mu_bench.h`.
-
-| Need | Use |
-|------|-----|
-| Dense hot iteration | `array` (`array_push/size/capacity/reserve/pop/clear/free`) |
-| Non-owning view | `mu_span` / `mu_span_f32_make` / `mu_span_f32_from_array` |
-| Stable handles, holes | `mu_bulk_storage_*` (+ `mu_weak_handle`, generations) |
-| Dense active IDs in range | `mu_sparse_set_*` (O(1), dense iteration) |
-| key → value | `mu_ht_*` (`mu_hash_table.h`), `mu_swiss_map` / `mu_dense_map` (`mu_swiss_map.h`) |
-| key → many values | `mu_multi_index_*` |
-| Packed booleans / set algebra | `mu_bitset_*` (`next_set_bit`, `for_each`) |
-| Ranged/contiguous ID alloc | `mu_id_pool_*` |
-| Many small variable lists | `mu_chunked_u32_array_*` |
-| Packed strings | `mu_string_arena_*` |
-| Intrusive lists | `mu_pool_link` / `mu_index_list_*` / `mu_freelist_*` |
-| Cumulative offsets / rank | `mu_length_index_*` |
-| Quantization / bit packing | `mu_bitpacking.h` (`mu_quantize_unorm/snorm/half`) |
-| Linear/frame/ring arena | `mu_linear_allocator`, `mu_ring_allocator`, `mu_arena` |
-| Fixed-block pool | `mu_pool_*` |
-| Variable sizes + coalescing | `mu_buddy_*`, `mu/mu_offset_allocator.h` |
-| Leak/corruption tracking | `mu_mmgr.h` |
-| Deterministic RNG | `mu_pcg32_*` |
-| ECS + transforms + prefabs | `mu_ecs_*` |
-| Worker pool + atomics | `mu_ts_*` |
-| Priorities/groups/parallel_for | `mu_sched_*` |
-| Timing | `MU_SCOPE_TIMER("name")`, `mu_time_now()` |
-| Noise / roguelike domain math | `mu_noise_math.h`, `mu_roguelike.h` |
-
-**If a primitive is missing:** add a small, reusable, header-only primitive to
-`mu/` with an `MU_API`/`MU_STATIC` linkage model, `mu_malloc`-style macro
-overrides, and `MU_ASSERT` on contract violations. Then use it. Do not add a
-second competing container or allocator family to engine code.
-
-Macros from `mu_common.h`: `MU_ASSERT`, `MU_INLINE`, `MU_RESTRICT`,
-`MU_ALIGN(N)`, `MU_LIKELY/UNLIKELY`, `MU_PREFETCH`, `MU_MIN/MAX/CLAMP/SWAP`,
-`MU_ALIGN_UP/DOWN`, `MU_IS_POW2`, `MU_STATIC_ASSERT`,
-`mu_popcount_u64`, `mu_trailing_zeroes_u64`, `mu_leading_zeroes_u64`.
-
----
-
-## 4. Design patterns to reach for
-
-```
-existence        : state → table membership (Damaged[], Visible[], Walking[])
-optional data    : sparse component / sparse set, never a nullable field
-scheduled work   : sort by ready_time, process while ready_time <= now
-implicit entity  : Entity = id; components attached by id define it
-composition      : create_entity() inserts into relevant tables (factory)
-transform FSM    : evaluate conditions → transition buffer → single commit
-LOD              : representation = f(relevance), not f(distance)
-collective LOD   : N identical entities → 1 record + count
-memento          : keep compressed history for future refinement
-JIT memento      : regenerate from Hash(entity_id) instead of storing
-derived state    : state = f(axis); avoid independent booleans
-index on demand  : linear search until a query is hot, then build+maintain an index
-bloom filter     : cheap "definitely absent" test before expensive lookup
-prefix sum       : compaction/offsets; parallel allocation of output slots
-```
-
----
-
-## 5. Anti-pattern detector (rewrite triggers)
-
-If you see any of these, stop and restructure before adding features:
-
-- a struct with many fields used by different functions;
-- `for (e : entities) if (e.flag) ...` where `flag` is usually false;
-- `switch (e.type)` in a per-frame loop;
-- `->next` walking in a hot path;
-- an index built before it is needed;
-- alloc/free paired inside a loop;
-- a shared counter written by every thread;
-- sorting in a hot path when only a top-K or an Nth element is needed;
-- a scene graph traversal rebuilding a render list each frame;
-- emulating every entity individually when a statistic would be believable.
-
----
-
-## 6. Review checklist before reporting done
-
-```
-[ ] Data framed: passes, access patterns, lifetimes written down.
-[ ] Layout matches access pattern (SoA/AoS/pool/grid/bitset chosen, justified).
-[ ] Hot rows hold no pointers; ids/handles only.
-[ ] State is existence; optional data is membership; no nullable members.
-[ ] No enum-as-flow dispatch in hot paths (or justified).
-[ ] No data-dependent branches on random data.
-[ ] No pointer chasing; restrict/ownership explicit.
-[ ] One allocator strategy per region; no hot malloc; stack bounded.
-[ ] Concurrency: one writer, local reduce, no false sharing.
-[ ] `mu` used for every container/allocator; missing primitive added to `mu`.
-[ ] Redundant work removed before anything was optimized (passes, recomputation).
-[ ] Hot loops duplicated across layouts are intentional, not DRY-abstracted.
-[ ] Cold and warm runs reported separately; faults/RSS when memory is fresh.
-[ ] Before/after measurement recorded; revert if no gain.
-[ ] Benchmark loop inspected in asm under shipping flags (work not eliminated).
-[ ] Compiles warning-clean with -Wall -Wextra -Werror.
-[ ] No unnamed tuning values: read the block without guessing what 0.95f means.
-```
-
----
-
-## 7. Reference material
-
-- Skill `simd-hardware-c` — desktop x86-64 microarchitecture, STLF/TLB, SWAR, BMI2, `PCLMULQDQ`, AVX2 & AVX-512 intrinsics cookbook.
-- Skill `game-engine-dod` — composes these rules into a whole game/engine (frame loop, ECS, Frostbite SIMD culling & FrameGraph, AoSoA8 shading, animation, LOD, renderer batching).
-- Skill `multithreading-dod` — **strictly separated** multithreading, MESI coherency, Linux `seqlock`, RCU/epoch, shadow/batched SPSC, SLUB per-thread slab, and Naughty Dog user-space fibers.
+- Root `AGENTS.md` — binding rules (§1), build/ABI/measurement discipline (§2), canonical `mu/*.h` matrix (§3), and review checklist (§4).
+- `docs/MU_API_CHEATSHEET.md` & `references/mu-map.md` — canonical `mu` winners, exact signatures, and single-point `MU_MALLOC` / `MU_FREE` / `MU_ASSERT` macro overrides.
+- `triggers.md` — symptom → rule → `docs/DOD_REFERENCE.md` router, from-profile table, no-PMU attempts, and measured dead ends.
+- `references/dod-quickref.md` — condensed doctrine, design patterns, formulas, and TMA/Seven-Field quick card.
+- `references/casey-muratori-crosswalk.md` — Performance-Aware Programming lessons mapped onto `docs/DOD_REFERENCE.md` and `mu_*`.
 - `perf_test/PERF_PROOFS.md` — runnable C11 empirical proof benchmarks (`results_proofs.csv` & `results_mt_proofs.csv`).
-- `triggers.md` — symptom -> rule -> file index, from-source and from-profile tables, the no-PMU attempt list, and measured dead ends.
-- Skill `text-buffer-dod` — chunked text buffers: chunk sizing, line-start boundary invariant, differential-test flavours.
-- `references/dod-quickref.md` — condensed doctrine, formulas, and defaults.
-- `references/casey-muratori-crosswalk.md` — his "Clean Code, Horrible
-  Performance", "Waste", "Repetition Testing", "Page Faults", "Turns" and
-  "Pit of Success" mapped onto the sections and `mu_*` pieces here.
-- `references/mu-map.md` — fuller `mu` API map with call shapes.
-- Project root `AGENTS.md` — the short normative contract; `docs/DOD_REFERENCE.md` — the long style manual and examples.
-- Project root `dodnotes.txt` — the human-readable DOD notes.
-- `docs/` — per-module documentation.
+- Sibling skills: `simd-hardware-c`, `game-engine-dod`, `multithreading-dod`, `text-buffer-dod`.
+- `docs/DOD_REFERENCE.md` (long manual, load by `§X` only) and `dodnotes.txt` (grep by topic).

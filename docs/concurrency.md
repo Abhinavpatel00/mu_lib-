@@ -7,8 +7,8 @@ Two layers:
 2. **`mu/mu_task_scheduler.h`** — a job scheduler built on top: priorities,
    counters/groups, dependency tracking, and parallel-for.
 
-Both are `static inline` single headers with malloc/free override macros
-(`MU_TS_MALLOC`, `MU_SCHED_MALLOC`, ...).
+Both are `static inline` single headers that route allocation through
+`mu_macros.h` (`MU_MALLOC` / `MU_FREE` / `MU_REALLOC` / `MU_CACHE_ALIGNED_MALLOC`).
 
 ---
 
