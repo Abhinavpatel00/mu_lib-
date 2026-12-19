@@ -23,7 +23,7 @@ float2 mu_worley2_manhattan(float2 p, float cell, uint seed)
 {
     float2 pi = floor(p / cell) * cell;
     float2 pf = frac(p / cell);
-    float2 jitter = mu_pcg2(pi, seed) * 2.0 - 1.0;   /* 2 PCG evals */
+    float2 jitter = mu_hash02(uint3(uint2(int2(floor(pi)) + 1024), seed)) * 2.0 - 1.0; /* 1 PCG3D eval */   /* 2 PCG evals */
     float2 g = pi + jitter * cell;
 
     float2 d = abs(pf - jitter);                     /* L1 component */
@@ -39,7 +39,7 @@ float2 mu_worley2_chebyshev(float2 p, float cell, uint seed)
 {
     float2 pi = floor(p / cell) * cell;
     float2 pf = frac(p / cell);
-    float2 jitter = mu_pcg2(pi, seed) * 2.0 - 1.0;
+    float2 jitter = mu_hash02(uint3(uint2(int2(floor(pi)) + 1024), seed)) * 2.0 - 1.0; /* 1 PCG3D eval */
     float2 d = abs(pf - jitter);
     float  dist = max(d.x, d.y);                     /* Chebyshev */
     return float2(dist, 0.0);
@@ -54,7 +54,7 @@ float2 mu_worley2_minkowski(float2 p, float cell, float p_norm,
 {
     float2 pi = floor(p / cell) * cell;
     float2 pf = frac(p / cell);
-    float2 jitter = mu_pcg2(pi, seed) * 2.0 - 1.0;
+    float2 jitter = mu_hash02(uint3(uint2(int2(floor(pi)) + 1024), seed)) * 2.0 - 1.0; /* 1 PCG3D eval */
     float2 d = abs(pf - jitter);
     float  dist = pow(d.x * d.x + d.y * d.y, p_norm * 0.5);  /* 1 quarter-rate pow */
     return float2(dist, 0.0);
@@ -90,8 +90,8 @@ float mu_worley2_cellid(float2 p, float cell, uint seed)
 {
     float2 pi = floor(p / cell);
     /* Hash the integer cell coordinate for a unique per-cell color. */
-    uint2  ci = uint2(pi.x, pi.y);
-    return mu_hash01(ci) * cell;                      /* 1 PCG eval */
+    uint2  ci = uint2(int2(floor(pi)) + 1024);
+    return mu_hash01(uint3(ci, seed)) * cell;         /* 1 PCG3D eval */
 }
 
 /* =========================================================================

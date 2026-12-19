@@ -25,13 +25,15 @@
 /* Fold p into [0, cell) repeatedly. Inverse precomputed outside. */
 float2 mu_repeat_cell(float2 p, float2 cell, float2 inv_cell)
 {
-    return mod(p * inv_cell, float2(1.0)) * cell;
+    return frac(p * inv_cell) * cell;
 }
 
 /* Mirror repeat: fold into [-cell/2, cell/2) symmetrically. */
 float2 mu_repeat_mirror(float2 p, float2 cell)
 {
-    float2 c = mod(p + cell * 0.5, cell * 2.0) - cell;
+    float2 p2 = p + cell * 0.5;
+    float2 m2 = cell * 2.0;
+    float2 c = p2 - m2 * floor(p2 / m2) - cell;
     return abs(c) - cell * 0.5;
 }
 
