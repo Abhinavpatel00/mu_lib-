@@ -104,7 +104,7 @@ float mu_caustic_ribbons(float2 p, float time, float freq,
     float2x2 rot = float2x2(sc.y, -sc.x, sc.x, sc.y);
     float2 q = mul(rot, p) * freq + float2(time * speed, 0.0);
     float  bands = sin(mu_mad(4.0, q.x, 0.0));      /* 1 quarter-rate sin */
-    float  n   = mu_blue_noise2(q * 0.5 + float2(time * 0.1, 0.0), seed);
+    float  n   = mu_value_noise2(q * 0.5 + float2(time * 0.1, 0.0));
     return mu_saturate(bands * bands * 0.7 + n * 0.3);
 }
 

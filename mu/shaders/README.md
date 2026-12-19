@@ -57,7 +57,14 @@ same two skills drive the new `src/vk_v2.h` (§16–§19) and the audit in
 | **`wave.slang`** | `mu_wave_size` (never hardcode 32), any/all/sum/max/min, **ballot compaction** (`mbcnt_amd`), broadcast/shuffle, fundamental-domain sample phases, `N_eff` noise budget | `common` |
 | **`fp16.slang`** | explicit paired `half2`/`half4` math, colour/UV storage, the three fp16 ledgers and their device gates | `common`, `packing` |
 | **`format.slang`** | `FMT_*` byte sizes (mirrors `src/vk_v2.h`), target/pass byte budgets, exact sRGB encode, snorm/gamma/depth notes | `common` |
-| `tests/probe.slang` | instantiates every public function; the regression target | all 26 |
+| **`halftone.slang`** | rotated AM/elliptic halftone dots, Ben-Day screen, CMY/spot-ink overprint blend, misregistration UV, 1-bit Bayer/IGN/blue-noise & multi-level dither | `common` |
+| **`npr_ink.slang`** | curvature+luma hatching, contour hatching, stipple field, scalar/luma/depth+normal Sobel edges, woodblock pigment ring, wet-edge bleed | `common`, `toon` |
+| **`color_palette.slang`** | cosine palettes, Oklab nearest-color quantization (step + 4/8), split-tone, duotone, tritone, film-stock, thermal/spectral/viridis/cyanotype ramps | `common` |
+| **`optics.slang`** | Airy thin-film iridescence, soap-bubble tint, Fresnel variants, Schlick dispersion UV offsets, CRT barrel warp, scanline & aperture-grille mask | `common` |
+| **`retro.slang`** | PS1 clip-space vertex snap, texel-snap UV, RGB555/RGB666 bit-crush + ordered dither, VHS wobble/tracking/chroma shift/rolling bar/luma snow | `common` |
+| **`kuwahara.slang`** | sector mean/variance accumulators, anisotropic Gaussian weights, 4-sector pick/blend, structure-tensor tangent, oil-impasto brush normal & sheen | `common` |
+| **`nilo_toon.slang`** | NiloCat-inspired production cel shader: dual-edge/3-band ramp, face SDF shadows, hair angel-ring, rim + depth-rim, terminator SSS, quantized additional lights, FOV/dist outline fix, reverse-Z Z-offset | `common`, `toon` |
+| `tests/probe.slang` | instantiates every public function; the regression target | all 35 |
 | `tests/measure.py` | recompiles tiny TUs, prints the measured SPIR-V table **and an A/B delta table** | all 26 |
 | `tests/validate_math.py` | Python ports: error bounds, encode/decode pairs, SDF sign equivalence, tiling bijection, budgets | — |
 
