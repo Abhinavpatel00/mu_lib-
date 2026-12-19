@@ -46,6 +46,12 @@
 #include "format.slang"
 #include "dof.slang"
 #include "stylized.slang"
+#include "halftone.slang"
+#include "npr_ink.slang"
+#include "color_palette.slang"
+#include "optics.slang"
+#include "retro.slang"
+#include "kuwahara.slang"
 
 Texture2D<float4>         g_dof_tex;
 
@@ -541,6 +547,87 @@ void cs(uint3 tid : SV_DispatchThreadID,
     MU_A1(mu_edge_roberts_normal(N, V, N, L, 0.2));
     MU_A1(mu_edge_roberts_id(c, p3, c, p3, 0.1));
     MU_A1(mu_cel_band_aa(x, 0.5, 0.05));
+
+    /* -------------------------------------------------------- halftone.slang */
+    float2 ht_sc = mu_sincos(0.26);
+    MU_A3(mu_halftone_rotate(px, ht_sc.y, ht_sc.x).xyx);
+    MU_A1(mu_halftone_dot(px, 0.12, ht_sc.y, ht_sc.x, x, 0.06));
+    MU_A1(mu_halftone_dot_elliptic(px, 0.12, ht_sc.y, ht_sc.x, x, 0.06));
+    MU_A1(mu_benday_screen(px, 0.10, ht_sc.y, ht_sc.x, x, 0.04));
+    MU_A3(mu_ink_misregister_uv(p2, float2(1.0 / 1280.0, 1.0 / 720.0), float2(1.5, -1.0)).xyx);
+    float4 cmyk = mu_cmyk_from_rgb(mu_saturate(c));
+    MU_A3(mu_cmy_overprint(float3(0.96, 0.94, 0.88), cmyk.xyz,
+                           float3(0.1, 0.72, 0.90), float3(0.92, 0.18, 0.56), float3(0.96, 0.86, 0.12)));
+    MU_A3(mu_spot_overprint(c, float3(1.0, 0.35, 0.25), x, 0.65));
+    MU_A1(mu_dither1_bayer(x, px));
+    MU_A1(mu_dither1_ign(x, px));
+    MU_A1(mu_dither1_blue(x, 0.42));
+    MU_A1(mu_dither_errfree(x, mu_bayer4(px), 4.0));
+
+    /* --------------------------------------------------------- npr_ink.slang */
+    MU_A1(mu_hatch_weighted(p2, x, 0.3, 1.2, 0.9));
+    MU_A1(mu_hatch_contour(p2, float2(0.8, 0.6), x, 12.0, 0.35));
+    MU_A1(mu_stipple_field(px, x, 0.35, idx));
+    MU_A3(mu_sobel_scalar(0.1, 0.2, 0.5, 0.15, 0.55, 0.2, 0.3, 0.6));
+    MU_A1(mu_sobel_luma(c, p3, c, p3, c, p3, c, p3));
+    MU_A1(mu_edge_depth_normal_sobel(
+        0.5, 0.5, 0.6, 0.5, 0.5, 0.6, 0.5, 0.5, 0.6,
+        N, N, L, N, L, N, N, L, 0.08, 0.25));
+    MU_A1(mu_woodblock_edge_ring(x, 0.8, 0.22));
+    MU_A3(mu_wet_edge_bleed(c, float3(0.15, 0.12, 0.18), 0.2, x, 0.5, 0.6));
+
+    /* --------------------------------------------------- color_palette.slang */
+    MU_A3(mu_cosine_palette(x, float3(0.5), float3(0.5), float3(1.0), float3(0.0, 0.33, 0.67)));
+    float3 okl = mu_srgb_to_oklab(mu_saturate(c));
+    MU_A3(mu_palette_pick_oklab(okl, float3(0.2, 0.0, 0.0), float3(0.8, 0.0, 0.0), 1.0).xyz);
+    MU_A3(mu_palette_quantize_oklab_4(okl, float3(0.15, 0.0, 0.0), float3(0.45, 0.05, -0.05),
+                                           float3(0.75, -0.04, 0.06), float3(0.95, 0.0, 0.0)));
+    MU_A3(mu_palette_quantize_oklab_8(okl, float3(0.1, 0.0, 0.0), float3(0.25, 0.05, 0.0),
+                                           float3(0.4, -0.05, 0.05), float3(0.55, 0.04, -0.04),
+                                           float3(0.68, -0.03, -0.05), float3(0.78, 0.02, 0.08),
+                                           float3(0.88, -0.02, 0.03), float3(0.96, 0.0, 0.0)));
+    MU_A3(mu_split_tone(c, float3(0.4, 0.5, 0.7), float3(0.7, 0.58, 0.42), 0.1, 0.5));
+    MU_A3(mu_duotone(c, float3(0.08, 0.12, 0.25), float3(0.95, 0.86, 0.68), 1.15));
+    MU_A3(mu_tritone(c, float3(0.08, 0.10, 0.22), float3(0.45, 0.52, 0.48), float3(0.96, 0.88, 0.72), 0.5));
+    MU_A3(mu_film_stock(c, 0.5, 0.4, 1.0));
+    MU_A3(mu_ramp_thermal(x));
+    MU_A3(mu_ramp_spectral(x));
+    MU_A3(mu_ramp_viridis(x));
+    MU_A3(mu_ramp_cyanotype(x));
+
+    /* ---------------------------------------------------------- optics.slang */
+    MU_A3(mu_thin_film_airy(x, 420.0, 1.33));
+    MU_A3(mu_thin_film_soap(x, 420.0, 1.33, 0.8));
+    MU_A1(mu_fresnel_schlick_scalar(x, 0.04));
+    MU_A1(mu_fresnel_rim_power(x, 3.2));
+    MU_A3(mu_fresnel_roughness(x, float3(0.04), 0.35));
+    MuDispersionUV disp = mu_schlick_dispersion_uv(p2, float2(0.5), 0.02, 0.25);
+    MU_A3(disp.r.xyx + disp.g.xyx + disp.b.xyx);
+    float2 crt_uv = mu_crt_barrel_uv(p2, 0.18);
+    MU_A1(mu_crt_mask_bounds(crt_uv));
+    MU_A1(mu_crt_scanline(crt_uv, 240.0, 0.35, 1.6));
+    MU_A3(mu_crt_aperture_grille(px, 0.25));
+
+    /* ----------------------------------------------------------- retro.slang */
+    MU_A3(mu_ps1_snap_clip(float4(p3, 1.5), float2(160.0, 120.0)).xyz);
+    MU_A3(mu_ps1_texel_snap(p2, float2(64.0, 64.0)).xyx);
+    MU_A3(mu_rgb_bitcrush(c, 31.0, 63.0, 31.0));
+    MU_A3(mu_rgb555_dither(c, px, 1.0));
+    MU_A3(mu_rgb666_dither(c, px, 1.0));
+    MU_A3(mu_vhs_uv_jitter(p2, x, 0.004, 0.4, 0.02).xyx);
+    MU_A3(mu_vhs_chroma_shift(p2, x, 2.0, 1.0 / 640.0).xyx);
+    MU_A1(mu_vhs_rolling_bar(p2.y, x, 0.2, 0.08, 0.15));
+    MU_A1(mu_vhs_noise_luma(x, px, x, 0.06));
+
+    /* -------------------------------------------------------- kuwahara.slang */
+    MuKuwaharaSector ks0 = mu_kuwahara_sector_init();
+    ks0 = mu_kuwahara_sector_add(ks0, c, mu_kuwahara_aniso_weight(float2(1.0, 0.0), float2(0.8, 0.6), 1.5, 2.0));
+    float4 ke0 = mu_kuwahara_sector_eval(ks0);
+    MU_A3(mu_kuwahara_pick_4(ke0, ke0 + 0.01, ke0 + 0.02, ke0 + 0.03));
+    MU_A3(mu_kuwahara_blend_4(ke0, ke0 + 0.01, ke0 + 0.02, ke0 + 0.03, 8.0));
+    MU_A3(mu_kuwahara_tensor_dir(c, p3));
+    float3 imp_n = mu_impasto_brush_normal(x, x + 0.1, x - 0.05, 0.6, 2.0);
+    MU_A3(mu_impasto_lighting(c, imp_n, L, V, 0.25));
 
     out_buf[idx] = float4(acc, mu_saturate(s * 0.0001));
 }
