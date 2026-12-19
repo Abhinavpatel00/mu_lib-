@@ -63,7 +63,8 @@ same two skills drive the new `src/vk_v2.h` (§16–§19) and the audit in
 | **`optics.slang`** | Airy thin-film iridescence, soap-bubble tint, Fresnel variants, Schlick dispersion UV offsets, CRT barrel warp, scanline & aperture-grille mask | `common` |
 | **`retro.slang`** | PS1 clip-space vertex snap, texel-snap UV, RGB555/RGB666 bit-crush + ordered dither, VHS wobble/tracking/chroma shift/rolling bar/luma snow | `common` |
 | **`kuwahara.slang`** | sector mean/variance accumulators, anisotropic Gaussian weights, 4-sector pick/blend, structure-tensor tangent, oil-impasto brush normal & sheen | `common` |
-| `tests/probe.slang` | instantiates every public function; the regression target | all 34 |
+| **`nilo_toon.slang`** | NiloCat-inspired production cel shader: dual-edge/3-band ramp, face SDF shadows, hair angel-ring, rim + depth-rim, terminator SSS, quantized additional lights, FOV/dist outline fix, reverse-Z Z-offset | `common`, `toon` |
+| `tests/probe.slang` | instantiates every public function; the regression target | all 35 |
 | `tests/measure.py` | recompiles tiny TUs, prints the measured SPIR-V table **and an A/B delta table** | all 26 |
 | `tests/validate_math.py` | Python ports: error bounds, encode/decode pairs, SDF sign equivalence, tiling bijection, budgets | — |
 
