@@ -102,6 +102,40 @@ static void expect_solid(const char *name, mu_shape s, int genus)
     mu_shape_free(&s);
 }
 
+/* Every triangle's geometric winding (p1-p0)x(p2-p0) must agree with its vertex
+ * normals; catches CW/inverted quads even on open or multi-part meshes. */
+static void check_winding(const mu_shape *s, const char *what)
+{
+    uint32_t i;
+    int bad = 0;
+
+    for (i = 0; i < s->ntriangles; ++i)
+    {
+        uint32_t i0 = s->triangles[3u * i + 0u];
+        uint32_t i1 = s->triangles[3u * i + 1u];
+        uint32_t i2 = s->triangles[3u * i + 2u];
+        mu_vec3 e1, e2, cr, navg;
+        float len2;
+
+        mu_vec3_sub(e1, s->verts[i1].p, s->verts[i0].p);
+        mu_vec3_sub(e2, s->verts[i2].p, s->verts[i0].p);
+        mu_vec3_cross(cr, e1, e2);
+        mu_vec3_add(navg, s->verts[i0].n, s->verts[i1].n);
+        mu_vec3_add(navg, navg, s->verts[i2].n);
+        len2 = mu_vec3_length2(cr);
+        if (len2 > 1e-14f && mu_vec3_length2(navg) > 1e-8f &&
+            mu_vec3_dot(cr, navg) < 0.0f)
+            ++bad;
+    }
+    ++g_checks;
+    if (bad)
+    {
+        printf("  FAIL winding[%s]: %d/%u triangles disagree with vertex normals\n",
+               what, bad, s->ntriangles);
+        ++g_fail;
+    }
+}
+
 /* Normals must be unit length and point away from the centroid: the cheapest
  * possible "did I get the winding right everywhere" test that does not need the
  * volume. */
@@ -1054,6 +1088,50 @@ int main(void)
         check(fabsf(broken.volume - whole.volume) > 0.3f * whole.volume,
               "half-inverted cube: volume check catches the flipped face");
         mu_shape_free(&s);
+    }
+
+    /* ---- stylized prop generators: winding & validity ---- */
+
+    {
+        mu_shape s;
+        s = mu_shape_disk(2.0f, 32, 3);
+        examine("disk", mu_shape_clone(&s)); check_winding(&s, "disk"); mu_shape_free(&s);
+
+        s = mu_shape_facet_rock(2, 1.0f, 42u, 6);
+        examine("facet_rock", mu_shape_clone(&s)); check_winding(&s, "facet_rock"); mu_shape_free(&s);
+
+        s = mu_shape_rounded_box_extents(2.2f, 0.55f, 2.2f, 0.06f, 2);
+        check_winding(&s, "rounded_box_extents");
+        expect_solid("rounded_box_extents", s, 0);
+
+        s = mu_shape_rounded_cylinder(0.68f, 1.55f, 0.22f, 24, 3);
+        check_winding(&s, "rounded_cylinder");
+        expect_solid("rounded_cylinder", s, 0);
+
+        s = mu_shape_arch(6.2f, 5.6f, 0.9f, 0.72f, 16);
+        examine("arch", mu_shape_clone(&s));
+        check_winding(&s, "arch");
+        {
+            mu_shape_stats st = examine("arch_vol", mu_shape_clone(&s));
+            check(st.volume > 0.0f, "arch: positive signed volume");
+            check(st.inconsistent_edges == 0, "arch: consistent winding");
+        }
+        mu_shape_free(&s);
+
+        s = mu_shape_canopy(8, 1.0f, 404u);
+        examine("canopy", mu_shape_clone(&s)); check_winding(&s, "canopy"); mu_shape_free(&s);
+
+        s = mu_shape_mushroom(0.8f, 0.25f, 1.2f, 16);
+        check_winding(&s, "mushroom");
+        expect_solid("mushroom", s, 0);
+
+        s = mu_shape_crystal(0.45f, 1.55f, 6, 7u);
+        check_winding(&s, "crystal");
+        expect_solid("crystal", s, 0);
+
+        s = mu_shape_teardrop(0.3f, 1.2f, 16, 12);
+        check_winding(&s, "teardrop");
+        expect_solid("teardrop", s, 0);
     }
 
     printf("--------------------------------\n");

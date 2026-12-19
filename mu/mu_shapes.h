@@ -4385,7 +4385,7 @@ MU_INLINE mu_shape mu_shape_arch(float width, float height, float depth,
         mu_shape__push_vn(&out, pf1, n_f, uv01);
         mu_shape__push_vn(&out, pf2, n_f, uv11);
         mu_shape__push_vn(&out, pf3, n_f, uv10);
-        mu_shape_add_quad(&out, vf, vf + 1, vf + 2, vf + 3);
+        mu_shape_add_quad(&out, vf, vf + 3, vf + 2, vf + 1);
 
         /* Back face */
         mu_vec3 pb0 = { i1[0], i1[1], -hz }, pb1 = { o1[0], o1[1], -hz };
@@ -4394,21 +4394,21 @@ MU_INLINE mu_shape mu_shape_arch(float width, float height, float depth,
         mu_shape__push_vn(&out, pb1, n_b, uv11);
         mu_shape__push_vn(&out, pb2, n_b, uv01);
         mu_shape__push_vn(&out, pb3, n_b, uv00);
-        mu_shape_add_quad(&out, vb, vb + 1, vb + 2, vb + 3);
+        mu_shape_add_quad(&out, vb, vb + 3, vb + 2, vb + 1);
 
         /* Outer extrados */
         uint32_t vo = mu_shape__push_vn(&out, pf1, n_o0, uv00);
         mu_shape__push_vn(&out, pb2, n_o0, uv01);
         mu_shape__push_vn(&out, pb1, n_o1, uv11);
         mu_shape__push_vn(&out, pf2, n_o1, uv10);
-        mu_shape_add_quad(&out, vo, vo + 1, vo + 2, vo + 3);
+        mu_shape_add_quad(&out, vo, vo + 3, vo + 2, vo + 1);
 
         /* Inner intrados */
         uint32_t vi = mu_shape__push_vn(&out, pb3, n_i0, uv00);
         mu_shape__push_vn(&out, pf0, n_i0, uv01);
         mu_shape__push_vn(&out, pf3, n_i1, uv11);
         mu_shape__push_vn(&out, pb0, n_i1, uv10);
-        mu_shape_add_quad(&out, vi, vi + 1, vi + 2, vi + 3);
+        mu_shape_add_quad(&out, vi, vi + 3, vi + 2, vi + 1);
     }
 
     /* Two vertical legs */
@@ -4487,12 +4487,15 @@ MU_INLINE mu_shape mu_shape_crystal(float radius, float height,
     int i;
 
     mu_pcg32_init(&rng, (uint64_t)seed + 3u, 0x9e3779b97f4a7c15ULL);
+    float r_first = radius * (0.85f + 0.3f * mu_shape__randf(&rng));
+    float r_prev = r_first;
     for (i = 0; i < s; ++i)
     {
         float a0 = MU_SHAPE_TAU * ((float)i / (float)s);
         float a1 = MU_SHAPE_TAU * ((float)(i + 1) / (float)s);
-        float r0 = radius * (0.85f + 0.3f * mu_shape__randf(&rng));
-        float r1 = radius * (0.85f + 0.3f * mu_shape__randf(&rng));
+        float r0 = r_prev;
+        float r1 = (i + 1 < s) ? (radius * (0.85f + 0.3f * mu_shape__randf(&rng))) : r_first;
+        r_prev = r1;
         mu_vec3 b0 = { r0 * 0.85f * cosf(a0), 0.0f, r0 * 0.85f * sinf(a0) };
         mu_vec3 b1 = { r1 * 0.85f * cosf(a1), 0.0f, r1 * 0.85f * sinf(a1) };
         mu_vec3 m0 = { r0 * cosf(a0), shoulder_y, r0 * sinf(a0) };
