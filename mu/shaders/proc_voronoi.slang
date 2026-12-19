@@ -74,7 +74,8 @@ float mu_worley2_fbm(float2 p, float cell, int octaves,
     [ForceUnroll]
     for (int i = 0; i < 4; ++i)
     {
-        float2 ff = mu_worley2_f1f2(q * freq, seed + (uint)i);
+        float2 off = float2(float(seed + (uint)i) * 17.31, float(seed + (uint)i) * 31.73);
+        float2 ff = mu_worley2_f1f2(q * freq + off, 1.0);
         sum += ff.x * amp;
         amp  *= gain;
         freq *= lacunarity;
@@ -101,7 +102,8 @@ float mu_worley2_cellid(float2 p, float cell, uint seed)
 
 float mu_worley2_edge(float2 p, float cell, uint seed)
 {
-    float2 ff = mu_worley2_f1f2(p / cell, seed);
+    float2 off = float2(float(seed) * 17.31, float(seed) * 31.73);
+    float2 ff = mu_worley2_f1f2(p / cell + off, 1.0);
     return ff.y - ff.x;
 }
 
