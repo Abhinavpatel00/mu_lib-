@@ -31,3 +31,8 @@ E <id>-><id,id> [<rel>]
 6. **Ask, don't guess**: At start or mid-session, whenever any ambiguity, tradeoff, new idea, or decision (>3 files, API/behavior choice, unexpected blocker) arises, stop and ask in 1-2 lines with options before exploring or coding. **Backward compatibility is NEVER your call**: whenever a change could affect it (API/signature, data/config/file format, CLI, persisted state, wire protocol, behavior others may rely on), stop and ask the user keep-compatible vs breaking-change before coding — even if one side seems obvious, cheaper/minimal-diff, internal-only, or unused. Never add/keep/drop a compat shim or break compat on your own judgment; only follow a compat decision the user already stated in this request.
 7. **Stop on 2 fails**: If a fix/check fails twice, stop—show the shortest error line + next option and ask before retrying.
 8. **Context & risks**: If a chat grows heavy, add 1 line: `Tip: /compact or new chat to reset input quota.` End with `Risks: <1 line>` only if non-obvious.
+
+## Thinking (visible, minimal)
+- Keep deliberation to 1–3 short bullets; decide, then act. No looping, restating prompts, or exploring rejected branches.
+- Make work auditable without hidden trial-and-error: for non-trivial tasks show a compact `Thinking:` line/bullets (what matters, choice, next action) before tool calls or the answer. Expand only when asked or when a decision is risky.
+- Skip visible thinking for trivial one-step replies; never pad thinking to look thorough.
