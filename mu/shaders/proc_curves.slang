@@ -28,7 +28,7 @@ float mu_sd_lissajous2(float2 p, int a, int b, float d, float stroke,
     [ForceUnroll]
     for (int i = 0; i < 16; ++i)                    /* hard cap 16 samples */
     {
-        int    active = (i < samples) ? 1 : 0;
+        bool   active = i < samples;
         float  t = float(i) * MU_2PI / 16.0;
         float  x = sin(mu_mad(float(a), t, d));    /* 1 quarter-rate sin */
         float  y = sin(mu_mad(float(b), t, 0.0));  /* 1 quarter-rate sin */
@@ -52,7 +52,7 @@ float mu_sd_hypotrochoid2(float2 p, float R, float r, float d, float stroke,
     [ForceUnroll]
     for (int i = 0; i < 16; ++i)                    /* hard cap 16 samples */
     {
-        int    active = (i < samples) ? 1 : 0;
+        bool   active = i < samples;
         float  t = float(i) * MU_2PI / 16.0;
         float  kt = k * t;
         float2 sc1 = mu_sincos(t);                  /* 2 quarter-rate */
@@ -78,7 +78,7 @@ float mu_sd_rose2(float2 p, int n, int d, float stroke, int samples)
     [ForceUnroll]
     for (int i = 0; i < 16; ++i)                    /* hard cap 16 samples */
     {
-        int    active = (i < samples) ? 1 : 0;
+        bool   active = i < samples;
         float  th = float(i) * MU_2PI / 16.0;
         float  r = cos(mu_mad(k, th, 0.0));         /* 1 quarter-rate cos */
         float2 sc = mu_sincos(th);                  /* 2 quarter-rate */
@@ -102,7 +102,7 @@ float mu_sd_epitrochoid2(float2 p, float R, float r, float d, float stroke,
     [ForceUnroll]
     for (int i = 0; i < 16; ++i)                    /* hard cap 16 samples */
     {
-        int    active = (i < samples) ? 1 : 0;
+        bool   active = i < samples;
         float  t = float(i) * MU_2PI / 16.0;
         float  kt = k * t;
         float2 sc1 = mu_sincos(t);                  /* 2 quarter-rate */

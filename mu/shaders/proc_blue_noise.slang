@@ -60,11 +60,11 @@ float mu_blue_noise3(float3 p, uint seed)
 float mu_dither_blue2(float2 p, uint seed, int iters)
 {
     float2 q = p * 4.0;                             /* sub-cell jitter */
-    float  v = mu_hash01(uint2(p.x, p.y) ^ seed);
+    float  v = mu_hash01(uint3(uint2(uint(p.x), uint(p.y)), seed));
     [ForceUnroll]
     for (int i = 0; i < 4; ++i)
     {
-        int    active = (i < iters) ? 1 : 0;
+        bool   active = i < iters;
         float2 n = float2(
             mu_value_noise2(q + float2(float(i), 0.0), seed + (uint)i),
             mu_value_noise2(q + float2(0.0, float(i)), seed + (uint)i));
@@ -78,12 +78,12 @@ float mu_dither_blue2(float2 p, uint seed, int iters)
  *  POISSON DISK  — Fibonacci disk as a Poisson-disk approximation.
  *  Evenly distributed points with minimum separation; good for stochastic
  *  sampling, scattering, placement. Returns [0,1]^2 point on the disk.
- *  Reuses mu_phyllotaxis_disk (golden-angle spiral = Poisson disk approx).
+ *  Reuses mu_fibonacci_disk (golden-angle spiral = Poisson disk approx).
  * =========================================================================*/
 
 float2 mu_poisson_disk2(uint i, uint n)
 {
-    return mu_phyllotaxis_disk(i, n);
+    return mu_fibonacci_disk(i, n);
 }
 
 /* Poisson disk point on a sphere (golden-angle spiral, cylindrical equal-area). */

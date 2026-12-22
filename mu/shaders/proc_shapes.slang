@@ -28,7 +28,7 @@ float mu_sd_star2(float2 p, int points, float r1, float r2)
     [ForceUnroll]
     for (int i = 0; i < 8; ++i)                     /* hard cap 8 points */
     {
-        int    active = (i < points) ? 1 : 0;
+        bool   active = i < points;
         p   = mul(rot, p);
         float2 pd = p * float2(r1, r2);
         float2 pd_abs = abs(pd);
@@ -66,7 +66,7 @@ float mu_sd_cross2(float2 p, float w, float l)
 {
     float2 q = abs(p);
     float  hw = w * 0.5, hl = l * 0.5;
-    int    inside = ((q.x <= hw && q.y <= hl) || (q.x <= hl && q.y <= hw)) ? 1 : 0;
+    bool   inside = (q.x <= hw && q.y <= hl) || (q.x <= hl && q.y <= hw);
     /* Distance to nearest arm boundary. */
     float2 d1 = q - float2(hw, hl);   /* vertical arm corner */
     float2 d2 = q - float2(hl, hw);   /* horizontal arm corner */

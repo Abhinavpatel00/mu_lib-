@@ -178,8 +178,9 @@ float mu_voronoi_edge2(float2 p, uint seed, float jitter, float edge)
  * with exactly 3. */
 int mu_ca_life(int alive, int neighbours)
 {
-    return (alive && (neighbours == 2 || neighbours == 3)) ||
-           (!alive && neighbours == 3) ? 1 : 0;
+    bool a = alive != 0;
+    return (a && (neighbours == 2 || neighbours == 3)) ||
+           (!a && neighbours == 3) ? 1 : 0;
 }
 
 /* Totalistic: alive if neighbour count in [lo, hi]. */
@@ -257,7 +258,7 @@ float2 mu_rank1_lattice(uint i, uint n, float2 alpha)
 
 /* Fibonacci / phyllotaxis spiral on the disk: golden-angle phyllotaxis,
  * radius ~ sqrt(i/N) for even area coverage. */
-float2 mu_phyllotaxis_disk(uint i, uint n)
+float2 mu_fibonacci_disk(uint i, uint n)
 {
     float inv_n = 1.0 / max(float(n), 1.0);
     float r  = sqrt(float(i) * inv_n);

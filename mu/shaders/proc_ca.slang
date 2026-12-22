@@ -51,7 +51,7 @@ int mu_ca_cyclic(int state, int n_states,
                  int n0, int n1, int n2, int n3)
 {
     int next = (state + 1) % n_states;
-    int   fire = (n0 == next || n1 == next || n2 == next || n3 == next) ? 1 : 0;
+    bool  fire = n0 == next || n1 == next || n2 == next || n3 == next;
     return select(fire, next, state);
 }
 
@@ -68,16 +68,16 @@ int mu_ca_cyclic(int state, int n_states,
 int mu_ca_wireworld(int state, int n_heads)
 {
     int nxt = state;
-    int is_head = (state == 1) ? 1 : 0;
-    int is_tail = (state == 2) ? 1 : 0;
-    int is_cond = (state == 3) ? 1 : 0;
+    bool is_head = state == 1;
+    bool is_tail = state == 2;
+    bool is_cond = state == 3;
 
     /* head -> tail */
     nxt = select(is_head, 2, nxt);
     /* tail -> conductor */
     nxt = select(is_tail, 3, nxt);
     /* conductor -> head if 1 or 2 neighbors */
-    int spark = (n_heads == 1 || n_heads == 2) ? 1 : 0;
+    bool spark = n_heads == 1 || n_heads == 2;
     nxt = select(is_cond && spark, 1, nxt);
     return nxt;
 }

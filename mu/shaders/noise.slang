@@ -76,6 +76,43 @@ float mu_value_noise3(float3 p)
     return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z) * 2.0 - 1.0;
 }
 
+/* Seeded 2D value noise: the seed rides in the hash's spare lane, so the
+ * lattice is untouched and re-seeding never slides the pattern. */
+float mu_value_noise2(float2 p, uint seed)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    int2 c = int2(i);
+    float a = mu_hash01(uint3(uint2(c + int2(0, 0)), seed));
+    float b = mu_hash01(uint3(uint2(c + int2(1, 0)), seed));
+    float d = mu_hash01(uint3(uint2(c + int2(0, 1)), seed));
+    float e = mu_hash01(uint3(uint2(c + int2(1, 1)), seed));
+    return lerp(lerp(a, b, u.x), lerp(d, e, u.x), u.y) * 2.0 - 1.0;
+}
+
+/* Seeded 3D value noise: no spare hash lane, so the seed is XOR-mixed per
+ * axis. XOR by a constant is a bijection on cell coords (neighbours stay
+ * distinct); adding would carry and slide the pattern. */
+float mu_value_noise3(float3 p, uint seed)
+{
+    float3 i = floor(p);
+    float3 f = frac(p);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    uint3 c = uint3(int3(i)) ^ uint3(seed, seed * 0x9E3779B9u, seed * 0x85EBCA6Bu);
+    float n000 = mu_hash01(c + uint3(0,0,0));
+    float n100 = mu_hash01(c + uint3(1,0,0));
+    float n010 = mu_hash01(c + uint3(0,1,0));
+    float n110 = mu_hash01(c + uint3(1,1,0));
+    float n001 = mu_hash01(c + uint3(0,0,1));
+    float n101 = mu_hash01(c + uint3(1,0,1));
+    float n011 = mu_hash01(c + uint3(0,1,1));
+    float n111 = mu_hash01(c + uint3(1,1,1));
+    float x00 = lerp(n000, n100, u.x), x10 = lerp(n010, n110, u.x);
+    float x01 = lerp(n001, n101, u.x), x11 = lerp(n011, n111, u.x);
+    return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z) * 2.0 - 1.0;
+}
+
 /* ------------------------------------------------------- gradient noise */
 /* Perlin-style gradient noise, 2D. 4 rsqrt (one per corner). */
 float mu_gradient_noise2(float2 p)

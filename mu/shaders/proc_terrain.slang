@@ -81,9 +81,9 @@ float mu_terrain_erode(float2 p, float height, float water, float talus)
     /* Slope approximation via central difference of heightfield. */
     float e = 0.01;
     float   hx = (height + e * mu_blue_noise2(p + float2(e, 0.0), 0u) -
-                  height - e * mu_blue_noise2(p - float2(e, 0.0), 0.0)) * (0.5 / e);
+                  height - e * mu_blue_noise2(p - float2(e, 0.0), 0u)) * (0.5 / e);
     float   hy = (height + e * mu_blue_noise2(p + float2(0.0, e), 0u) -
-                  height - e * mu_blue_noise2(p - float2(0.0, e), 0.0)) * (0.5 / e);
+                  height - e * mu_blue_noise2(p - float2(0.0, e), 0u)) * (0.5 / e);
     float   slope = sqrt(max(hx * hx + hy * hy, MU_EPS_SQ));  /* 1 quarter-rate sqrt */
     /* Deposition where slope < talus, erosion where slope > talus. */
     float   deposit = mu_saturate((talus - slope) * water * 4.0);

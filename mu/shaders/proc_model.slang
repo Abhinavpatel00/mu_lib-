@@ -50,9 +50,9 @@ int mu_lsystem_interpret_tex(Texture2D<uint> tex, SamplerState samp,
 {
     float2 p = float2(0.0);
     float  a = 0.0;
-    float2 sx[32], sy[32]; float sa[32]; int sp = 0;
+    float sx[32] = (float[32])0; float sy[32] = (float[32])0;
+    float sa[32] = (float[32])0; int sp = 0;
     int n = 0;
-    [ForceUnroll]
     for (int i = 0; i < len && n < max_segments; ++i)
     {
         uint b = tex.Load(int3(i, 0, 0)).x;
@@ -61,7 +61,8 @@ int mu_lsystem_interpret_tex(Texture2D<uint> tex, SamplerState samp,
         {
             float2 np = p + step * float2(cos(a), sin(a));
             int    idx = min(n, max_segments - 1);            /* clamp into range */
-            g_ls_segments[idx] = LSSeg{p, np};                /* harmless overwrite when full */
+            LSSeg seg; seg.p0 = p; seg.p1 = np;
+            g_ls_segments[idx] = seg;                         /* harmless overwrite when full */
             n += (n < max_segments) ? 1 : 0;                  /* only count valid writes */
             p = np;
         }
@@ -93,9 +94,9 @@ float mu_lsystem_sdf2(Texture2D<uint> tex, SamplerState samp,
     /* Replay the turtle, tracking minimum distance to any drawn segment. */
     float2 pos = float2(0.0);
     float  a   = 0.0;
-    float2 sx[32], sy[32]; float sa[32]; int sp = 0;
+    float sx[32] = (float[32])0; float sy[32] = (float[32])0;
+    float sa[32] = (float[32])0; int sp = 0;
     float  best = 1e3;
-    [ForceUnroll]
     for (int i = 0; i < len; ++i)
     {
         uint b = tex.Load(int3(i, 0, 0)).x;
@@ -153,9 +154,8 @@ float2 mu_rd_fetch(Texture2D<float2> tex, int2 dims, int2 uv)
 }
 
 void mu_rd_step(Texture2D<float2> src, RWTexture2D<float2> dst,
-                int2 dims, RDParams prm)
+                int2 dims, RDParams prm, int2 g)
 {
-    int2 g = int2(DispatchThreadID.xy);
     if (g.x >= dims.x || g.y >= dims.y) return;
 
     float  Du = prm.Du * prm.dt;
@@ -192,9 +192,8 @@ void mu_rd_step(Texture2D<float2> src, RWTexture2D<float2> dst,
 
 /* Seed: U=1, V=0 with a V-rich square spot at center. Call once before
  * stepping. `spot` = spot radius in cells. */
-void mu_rd_seed(RWTexture2D<float2> tex, int2 dims, float spot)
+void mu_rd_seed(RWTexture2D<float2> tex, int2 dims, float spot, int2 g)
 {
-    int2 g = int2(DispatchThreadID.xy);
     if (g.x >= dims.x || g.y >= dims.y) return;
     int2 c = dims / 2;
     float2 d = float2(g - c) / max(float(min(dims.x, dims.y)), 1.0);
@@ -231,10 +230,10 @@ float mu_metaball_field(StructuredBuffer<MetaBall> balls, int count,
     [ForceUnroll]
     for (int i = 0; i < 16; ++i)                  /* hard cap 16 balls */
     {
-        int   active = (i < count) ? 1 : 0;
+        bool  active = i < count;
         MetaBall b   = balls[i];                  /* OOB load -> 0, masked by active */
         float  k     = mu_meta_kernel(p - b.p, b.r) * b.s;
-        sum += k * float(active);
+        sum += select(active, k, 0.0);
     }
     return sum;
 }
@@ -352,11 +351,11 @@ int mu_colonize_claim(float2 leaf, StructuredBuffer<ColonTip> tips,
     [ForceUnroll]
     for (int i = 0; i < 16; ++i)
     {
-        int    active = (i < tip_count && tips[i].alive) ? 1 : 0;
+        bool   active = i < tip_count && tips[i].alive != 0;
         float2 d      = leaf - tips[i].p;
         float  d2     = dot(d, d);
         float  kd2    = kill_dist * kill_dist;
-        int    closer = (active && d2 < best && d2 < kd2) ? 1 : 0;
+        bool   closer = active && d2 < best && d2 < kd2;
         best  = select(closer, d2, best);
         claimed = select(closer, 1, claimed);
         /* my_id kept for future multi-tip arbitration; unused here. */

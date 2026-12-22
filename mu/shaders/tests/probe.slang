@@ -54,14 +54,17 @@
 #include "kuwahara.slang"
 
 Texture2D<float4>         g_dof_tex;
+Texture2D<uint>           g_ls_tex;
+SamplerState              g_ls_samp;
+Texture2D<float2>         g_flow_tex;
+SamplerState              g_flow_samp;
 
 Texture2D<float>          g_shadow_depth;
 SamplerComparisonState    g_shadow_cmp;
 SamplerState              g_shadow_samp;
 ByteAddressBuffer         g_packed_bytes;
 
-struct ColonTip { float2 p; float2 dir; int alive; };
-RWStructuredBuffer<ColonTip> g_tips;
+StructuredBuffer<ColonTip> g_tips;
 
 struct MuProbeField : IMuSdf3
 {
@@ -298,9 +301,7 @@ void cs(uint3 tid : SV_DispatchThreadID,
 
     /* ----------------------------------------------------- proc_model.slang */
     {
-        Texture2D<uint> dummy_tex;
-        SamplerState dummy_samp;
-        MU_A1(mu_lsystem_sdf2(dummy_tex, dummy_samp, 0, p2, 1.0, 1.0, 0.1));
+        MU_A1(mu_lsystem_sdf2(g_ls_tex, g_ls_samp, 0, p2, 1.0, 1.0, 0.1));
     }
     MU_A1(mu_meta_kernel(p2, 0.5));
     MU_A1(mu_superformula_r(0.7, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0));
@@ -390,9 +391,7 @@ void cs(uint3 tid : SV_DispatchThreadID,
     MU_A3(mu_flow_noise2(p2, 4.0, x, 1u).xyx);
     MU_A3(mu_flow_advect(p2, float2(0.5, 0.3), 0.1).xyx);
     {
-        Texture2D<float2> dummy_flow;
-        SamplerState dummy_flow_samp;
-        MU_A3(mu_flow_distort(p2, dummy_flow, dummy_flow_samp, 0.1).xyx);
+        MU_A3(mu_flow_distort(p2, g_flow_tex, g_flow_samp, 0.1).xyx);
     }
     MU_A3(mu_water_surface(p2, x, 1.0, 0.3, 0.5, 4).xyz);
     MU_A1(mu_water_foam(p2, x, 4.0, 1.0, 1u));

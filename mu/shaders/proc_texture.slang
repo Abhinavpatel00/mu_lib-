@@ -79,7 +79,8 @@ float2 mu_brick(float2 p, float brick_w, float brick_h,
     float2 mortar = float2(
         mu_smooth01(f.x) * mu_smooth01(1.0 - f.x),
         mu_smooth01(f.y) * mu_smooth01(1.0 - f.y));
-    float m = mu_saturate(1.0 - max(mortar.x, mortar.y) / max(mortar, MU_EPS));
+    float mortar_max = max(mortar.x, mortar.y);
+    float m = mu_saturate(1.0 - mortar_max / max(mortar_max, MU_EPS));
     return float2(dot(cell, float2(1.0, 1000.0)), m);
 }
 
