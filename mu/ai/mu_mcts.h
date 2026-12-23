@@ -21,7 +21,7 @@ and returns the best root action), plus the user callback struct.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 #include <stdlib.h>

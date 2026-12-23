@@ -33,14 +33,22 @@ MU_INLINE double mu_time_freq()
 #else
 #include <time.h>
 
-MU_INLINE uint64_t mu_time_now()
+MU_INLINE uint64_t mu_time_now(void)
 {
+#if defined(CLOCK_MONOTONIC)
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
+        return 0u;
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+#else
+    clock_t c = clock();
+    if (c == (clock_t)-1)
+        return 0u;
+    return (uint64_t)(((double)c * 1000000000.0) / (double)CLOCKS_PER_SEC);
+#endif
 }
 
-MU_INLINE double mu_time_freq()
+MU_INLINE double mu_time_freq(void)
 {
     return 1e9;  // nanoseconds
 }

@@ -21,7 +21,7 @@ All flat arrays; no recursion heap beyond the explicit stack.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 MU_BEGIN_EXTERN_C
 

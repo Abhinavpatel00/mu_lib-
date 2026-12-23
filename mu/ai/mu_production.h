@@ -20,7 +20,7 @@ All flat arrays; no per-rule allocation after init.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 MU_BEGIN_EXTERN_C
 

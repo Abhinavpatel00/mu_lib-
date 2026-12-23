@@ -24,7 +24,7 @@ mu_goap_check_plan in tests.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 MU_BEGIN_EXTERN_C
 

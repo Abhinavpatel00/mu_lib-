@@ -24,7 +24,7 @@ All flat arrays; no per-derivation allocation beyond a scratch buffer.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <stdlib.h>
 #include <string.h>

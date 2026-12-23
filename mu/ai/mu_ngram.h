@@ -20,7 +20,7 @@ Flat arrays; allocation only at train/predict time via the count maps.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

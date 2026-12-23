@@ -19,7 +19,7 @@ No allocation, no globals.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

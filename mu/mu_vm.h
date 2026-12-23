@@ -88,6 +88,28 @@
 
 #endif
 
+/*
+ * Optional libc entry points whose declarations depend on feature-test
+ * macros seen by <features.h>. If a caller included system headers before
+ * mu_macros.h, glibc exposes only its strict-C subset; keep the rest of the
+ * VM API portable and let the feature-test-dependent helpers fall back.
+ */
+#if defined(__GLIBC__)
+#  if defined(__USE_XOPEN2K8)
+#    define MU_VM_HAS_ALIAS 1
+#  else
+#    define MU_VM_HAS_ALIAS 0
+#  endif
+#  if defined(__USE_XOPEN2K)
+#    define MU_VM_HAS_POSIX_MADVISE 1
+#  else
+#    define MU_VM_HAS_POSIX_MADVISE 0
+#  endif
+#else
+#  define MU_VM_HAS_ALIAS 1
+#  define MU_VM_HAS_POSIX_MADVISE 1
+#endif
+
 MU_BEGIN_EXTERN_C
 
 typedef struct mu_vm_region
@@ -269,7 +291,7 @@ MU_INLINE void mu_vm_unmap(mu_vm_region* r)
  * --------------------------------------------------------------------------- */
 MU_INLINE bool mu_vm_alias(mu_vm_region* r, size_t bytes)
 {
-#if MU_VM_AVAILABLE && !MU_VM_WINDOWS
+#if MU_VM_AVAILABLE && !MU_VM_WINDOWS && MU_VM_HAS_ALIAS
     size_t size;
     size_t two;
     int    fd = -1;
@@ -295,7 +317,8 @@ MU_INLINE bool mu_vm_alias(mu_vm_region* r, size_t bytes)
         (!defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 30))
     fd = memfd_create("mu_vm_alias", MFD_CLOEXEC);
 #  elif defined(__linux__) && defined(__NR_memfd_create) && \
-        (defined(_DEFAULT_SOURCE) || defined(_BSD_SOURCE) || defined(__USE_MISC))
+        (defined(_GNU_SOURCE) || (defined(__GLIBC__) && defined(__USE_MISC)) || \
+         (!defined(__GLIBC__) && defined(_DEFAULT_SOURCE) && !defined(__STRICT_ANSI__)))
     fd = (int)syscall(__NR_memfd_create, "mu_vm_alias", 1u /* MFD_CLOEXEC */);
 #  endif
     if (fd < 0)
@@ -358,7 +381,7 @@ MU_INLINE bool mu_vm_alias(mu_vm_region* r, size_t bytes)
 
 MU_INLINE bool mu_vm__posix_advise(const mu_vm_region* r, size_t offset, size_t bytes, int advice)
 {
-#if MU_VM_AVAILABLE && !MU_VM_WINDOWS
+#if MU_VM_AVAILABLE && !MU_VM_WINDOWS && MU_VM_HAS_POSIX_MADVISE
     size_t ps;
     size_t start;
     size_t len;

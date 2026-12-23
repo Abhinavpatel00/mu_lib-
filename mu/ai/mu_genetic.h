@@ -17,7 +17,7 @@ perturb. All flat arrays; allocation only at init/resize.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 MU_BEGIN_EXTERN_C
 

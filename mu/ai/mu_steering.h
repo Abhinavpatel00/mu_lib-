@@ -24,7 +24,7 @@ formations through slot offsets in the leader frame (Squad API, minimal).
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

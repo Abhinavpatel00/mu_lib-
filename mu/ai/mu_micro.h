@@ -25,7 +25,7 @@ them to mu_steering.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 MU_BEGIN_EXTERN_C
 

@@ -438,12 +438,21 @@ MU_INLINE bool mu_files_write_atomic(const char* path, const void* data,
     }
     return true;
 #else
-    /* mkstemp needs a writable template ending in "XXXXXX". */
+    /* Same-directory exclusive temp file; avoid feature-test-gated mkstemp. */
     char tmpl[4096];
-    uint32_t tlen = (uint32_t)snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", path);
-    if(tlen >= (uint32_t)sizeof(tmpl))
-        return false;
-    int fd = mkstemp(tmpl);
+    int fd = -1;
+    for (uint32_t attempt = 0u; attempt < 1000u; ++attempt)
+    {
+        int tlen = snprintf(tmpl, sizeof(tmpl), "%s.tmp.%ld.%u", path,
+                            (long)getpid(), (unsigned)attempt);
+        if(tlen <= 0 || (uint32_t)tlen >= (uint32_t)sizeof(tmpl))
+            return false;
+        fd = open(tmpl, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if(fd >= 0)
+            break;
+        if(errno != EEXIST)
+            return false;
+    }
     if(fd < 0)
         return false;
     bool ok = true;

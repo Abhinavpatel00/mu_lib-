@@ -64,6 +64,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#  ifndef IFF_UP
+#    define IFF_UP 0x1
+#  endif
+#  ifndef IFF_LOOPBACK
+#    define IFF_LOOPBACK 0x8
+#  endif
+#endif
+
 MU_BEGIN_EXTERN_C
 
 #define MU_NET_MAX_PEERS        8u
@@ -187,10 +196,17 @@ MU_STATIC_ASSERT(sizeof(mu_net_packet) == 8u + MU_NET_MAX_PAYLOAD, "packet layou
 
 MU_INLINE uint64_t mu_net_now_ms(void)
 {
+#if defined(CLOCK_MONOTONIC)
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0u;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#else
+    clock_t c = clock();
+    if (c == (clock_t)-1)
+        return 0u;
+    return (uint64_t)(((double)c * 1000.0) / (double)CLOCKS_PER_SEC);
+#endif
 }
 
 MU_INLINE void mu_net__put_u16_le(uint8_t * MU_RESTRICT p, uint16_t v)

@@ -28,9 +28,9 @@ Subsystems:
 ===============================================================================
 */
 
-#include "mu_common.h"
-#include "mu/mu_toposort.h"
-#include "mu/mu_easing.h"
+#include "../mu_common.h"
+#include "../mu_toposort.h"
+#include "../mu_easing.h"
 
 #include <float.h>
 

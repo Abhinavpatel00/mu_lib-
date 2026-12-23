@@ -23,7 +23,7 @@ No cheating: everything is computed from caller-supplied signals.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

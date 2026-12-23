@@ -88,8 +88,8 @@
  * and should expect the general path.
  */
 
-#include "mu_common.h"
-#include "mu_pcg.h"
+#include "../mu_common.h"
+#include "../mu_pcg.h"
 
 #include <stdlib.h>
 #include <string.h>

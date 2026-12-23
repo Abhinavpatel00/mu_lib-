@@ -21,7 +21,7 @@ Rewards are in [0,1]. All randomness goes through the caller's rng state
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

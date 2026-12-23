@@ -21,7 +21,7 @@ No allocation, no globals, float math only, bit-deterministic.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

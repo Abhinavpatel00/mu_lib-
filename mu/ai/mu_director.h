@@ -26,7 +26,7 @@ Deterministic: rng state is caller-owned xorshift32.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

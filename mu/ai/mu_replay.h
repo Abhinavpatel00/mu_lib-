@@ -22,7 +22,7 @@ No allocation, no globals. The digest is content-addressing for simulation.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <string.h>
 

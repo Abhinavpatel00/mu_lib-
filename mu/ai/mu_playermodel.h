@@ -22,7 +22,7 @@ Consumers: mu_director (DDA), mu_bandit (per-regime tuning). No allocation.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <math.h>
 

@@ -26,7 +26,7 @@ All flat arrays; no per-symbol allocation after init.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <stdlib.h>
 #include <string.h>

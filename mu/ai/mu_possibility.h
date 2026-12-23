@@ -22,7 +22,7 @@ All flat arrays; no per-cell allocation after init.
 ===============================================================================
 */
 
-#include "mu_common.h"
+#include "../mu_common.h"
 
 #include <stdlib.h>
 #include <string.h>
