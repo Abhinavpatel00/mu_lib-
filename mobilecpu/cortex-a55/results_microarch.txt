@@ -1,0 +1,136 @@
+# CPU: ARM Cortex-A55 (part 0xd05, cores 0-5, max 1.8 GHz)
+# Device: TECNO KG7 (TECNO_KG7), arm64-v8a, Android SDK 30, kernel 4.14.186
+# Compiler: Android NDK r27 (27.0.12077973) clang 18.0.1
+# Flags: -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -mcpu=cortex-a55
+# Pin: taskset 1 (core 0); 300 ms warmup; CLOCK_MONOTONIC + cntvct_el0 (13 MHz)
+# Date: 2026-12-23
+# Command: adb push bench_a55 /data/local/tmp/bench_a55 && adb shell 'taskset 1 /data/local/tmp/bench_a55'
+# Source: mobilecpu/bench_microarch_arm.c
+# Note: THP unavailable; 2 MB hugepage test replaced by 4K page-walk footprint sweep.
+AArch64 microarchitecture bench — pin to one core (A75: taskset 40, A55: taskset 1)
+ns from CLOCK_MONOTONIC; cnt from cntvct_el0 (13 MHz on this device)
+
+STLF: u64 store -> u64 load at same address, cache-line offsets
+  variant                                             ns/op     cnt/op
+  u64/u64 same addr off +0                           2.7908     0.0363     1.00x  0xf4241
+  u64/u64 same addr off +8                           2.7779     0.0361     1.00x  0xf4241
+  u64/u64 same addr off +16                          2.7778     0.0361     1.00x  0xf4241
+  u64/u64 same addr off +24                          2.7884     0.0362     1.00x  0xf4241
+  u64/u64 same addr off +32                          2.7778     0.0361     1.00x  0xf4241
+  u64/u64 same addr off +40                          2.7778     0.0361     1.00x  0xf4241
+  u64/u64 same addr off +48                          2.7778     0.0361     1.00x  0xf4241
+  u64/u64 same addr off +56                          2.7779     0.0361     1.00x  0xf4241
+
+STLF: u64 store @+0 -> u64 load @+d (partial overlap, bytes)
+  u64 store +0 -> u64 load +1                        3.3335     0.0433     0.84x  0x4040404040404041
+  u64 store +0 -> u64 load +2                        3.3333     0.0433     0.84x  0x4240424042404241
+  u64 store +0 -> u64 load +3                        3.3536     0.0436     0.83x  0xf42400f42400f43
+  u64 store +0 -> u64 load +4                        3.3333     0.0433     0.84x  0xf4240000f4241
+  u64 store +0 -> u64 load +5                        3.3333     0.0433     0.84x  0xf4240000010
+  u64 store +0 -> u64 load +6                        3.3335     0.0433     0.84x  0xf42400001
+  u64 store +0 -> u64 load +7                        3.3338     0.0433     0.84x  0xf424001
+  u64 store +0 -> u64 load +8                        2.2222     0.0289     1.26x  0xf4241
+
+STLF: u32 store -> u32/u64 wide load (same address)
+  u32/u32 same addr off +0                           2.7779     0.0361     1.00x  0xf4241
+  u32 store -> u64 load off +0                       2.7778     0.0361     1.00x  0xf4241
+  u32 store -> u64 load off +4                       3.3449     0.0435     0.83x  0xf4240000f4241
+
+Bypass: dependent-chain latency (ns/instr; cnt/op at 13 MHz)
+  variant                                             ns/op     cnt/op
+  fadd chain                                         2.2320     0.0290     1.00x  0x1d1a9610361
+  fmul chain                                         2.2349     0.0291     1.00x  0x1bf4a9
+  fsqrt chain                                       12.3279     0.1603     1.00x  0xf4241
+  fadd+fmul pair (per instr)                         2.2326     0.0290     1.00x  0xf4deda9a09
+  fadd+fsqrt pair (per instr)                        7.2653     0.0944     1.00x  0x18b072
+  fadd+fmul: pair 4.4652 ns, sum of parts 4.4670 ns (ratio 1.000)
+  fadd+fsqrt: pair 14.5305 ns, sum of parts 14.5599 ns (ratio 0.998)
+
+Load ports: 8 independent 8B loads per iteration
+  variant                                           ns/load   cnt/load
+  aligned, same cache line (0..56)                   0.5584     0.0073     1.00x  0xc0c0c00000000000
+  aligned, 8 separate lines                          0.5591     0.0073     1.00x  0x0
+  unaligned, every load crosses a line               1.4003     0.0182     0.40x  0x0
+
+Mid-end/OoO cliff: cold load - N independent adds - cold load (batched, ns/probe)
+  variant                                            min ns     med ns      ratio
+  sandwich N=0 adds                                     222        229     1.000
+  sandwich N=16 adds                                    331        342     0.670
+  sandwich N=32 adds                                    341        350     0.654
+  sandwich N=48 adds                                    346        350     0.654
+  sandwich N=64 adds                                    350        359     0.638
+  sandwich N=80 adds                                    361        373     0.614
+  sandwich N=96 adds                                    368        376     0.609
+  sandwich N=112 adds                                   378        384     0.596
+  sandwich N=128 adds                                   394        403     0.568
+  sandwich N=144 adds                                   395        403     0.568
+  sandwich N=160 adds                                   408        419     0.547
+  sandwich N=192 adds                                   426        432     0.530
+  sandwich N=224 adds                                   443        451     0.508
+  sandwich N=256 adds                                   461        471     0.486
+  sandwich N=320 adds                                   496        509     0.450
+  sandwich N=384 adds                                   543        548     0.418
+  sandwich N=512 adds                                   615        623     0.368
+  sandwich N=768 adds                                   754        763     0.300
+
+Branch/BTB: N predictable taken branches per outer iteration
+  variant                                         ns/branch cnt/branch
+  N=1 predictable taken branches                     1.1207     0.0146     1.00x  0x0
+  N=8 predictable taken branches                     0.6290     0.0082     1.78x  0x0
+  N=16 predictable taken branches                    0.5941     0.0077     1.89x  0x0
+  N=17 predictable taken branches                    0.5921     0.0077     1.89x  0x0
+  N=32 predictable taken branches                    0.5750     0.0075     1.95x  0x0
+  N=64 predictable taken branches                    2.2681     0.0295     0.49x  0x0
+  N=128 predictable taken branches                   2.2510     0.0293     0.50x  0x0
+  N=256 predictable taken branches                   2.2493     0.0292     0.50x  0x0
+  N=512 predictable taken branches                   2.2459     0.0292     0.50x  0x0
+  N=1024 predictable taken branches                  2.2472     0.0292     0.50x  0x0
+  N=2048 predictable taken branches                  2.2571     0.0293     0.50x  0x0
+
+RAS: recursive call/return depth vs cost per level
+  variant                                          ns/level  cnt/level
+  recursion depth 4                                  4.9098     0.0638     1.00x  0x12a43466c0
+  recursion depth 8                                  5.6494     0.0734     0.87x  0x5c3a9290b
+  recursion depth 16                                 5.6293     0.0732     0.87x  0x19ee06a02
+  recursion depth 32                                 5.3244     0.0692     0.92x  0x70de4793
+  recursion depth 64                                 5.1854     0.0674     0.95x  0x1dd1abf1
+  recursion depth 128                                5.1016     0.0663     0.96x  0x7db4f82
+  recursion depth 256                                5.0621     0.0658     0.97x  0x5d128ef
+
+2D row pitch: vertical column sums, 256x256, ~1MB working set
+  variant                                           ns/load   cnt/load
+  power-of-2 pitch 1024 floats (4096B)              50.0318     0.6504     1.00x  0x9f60000
+  padded pitch 1024+16 floats (+64B)                 4.8028     0.0624    10.42x  0x9f60000
+
+Large write-only buffer (64 MB > L3): normal STP vs STNP streaming
+  variant                                           ns/byte   cnt/byte
+  normal stp q,q                                     0.0820     0.0011     1.00x  0x0
+  non-temporal hint stnp q,q                         0.1048     0.0014     0.78x  0x0
+
+Linear copy (32 MB), software prefetch 16 lines ahead vs none
+  variant                                           ns/byte   cnt/byte
+  no software prefetch                               0.2190     0.0028     1.00x  0xe80707
+  prfm pldl1keep src + 16 lines                      0.2985     0.0039     0.73x  0xe80707
+
+Dependent pointer chase vs independent array loads (256 elems, L1-resident)
+  variant                                           ns/elem   cnt/elem
+  linked list ptr chase                              2.2732     0.0296     1.00x  0x2492cb000
+  independent array (4 accum, NEON u64x2)            1.0012     0.0130     2.27x  0x2492cb000
+  independent array (4 accum, scalar)                1.1333     0.0147     2.01x  0x2492cb000
+
+Irregular indirect gather (16 MB data, 1M random indices)
+  variant                                             ns/op     cnt/op
+  no software prefetch                              91.2554     1.1863     1.00x  0x800b72dec6aba
+  prefetch idx + 8                                  23.1600     0.3011     3.94x  0x800b72dec6aba
+  prefetch idx + 16                                 27.2206     0.3539     3.35x  0x800b72dec6aba
+  prefetch idx + 32                                 27.4040     0.3563     3.33x  0x800b72dec6aba
+  prefetch idx + 64                                 28.1361     0.3658     3.24x  0x800b72dec6aba
+
+Random 4K page walk footprint (one line per page, dependent chain)
+  variant                                            ns/hop    cnt/hop  speedup
+  64 pages (256 KB)                                 20.9910     0.2729     1.00x  0x903ba9c00
+  256 pages (1024 KB)                               19.8400     0.2579     1.06x  0x247e59c300
+  1024 pages (4096 KB)                              19.3877     0.2520     1.08x  0x92691ee200
+  4096 pages (16384 KB)                             37.5374     0.4880     0.56x  0x249f0d09200
+  8192 pages (32768 KB)                             46.4685     0.6041     0.45x  0x49412a9ac80
+    0m07.96s real     0m07.66s user     0m00.29s system
