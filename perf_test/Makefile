@@ -35,6 +35,12 @@ bench_highperf_ds: bench_highperf_ds.c bench_common.h
 bench_advanced_c_isa: bench_advanced_c_isa.c bench_common.h
 	$(CC) $(CFLAGS) -o $@ bench_advanced_c_isa.c
 
+bench_microarch: bench_microarch.c bench_common.h
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_microarch.c
+
+run-microarch: bench_microarch
+	taskset -c 0 ./bench_microarch
+
 bench_mylib_upgrade: bench_mylib_upgrade.c bench_common.h ../mu.c ../mu.h
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ bench_mylib_upgrade.c ../mu.c
 
