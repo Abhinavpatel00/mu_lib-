@@ -9,14 +9,15 @@ In accordance with the repository design rule (**optimize single-core hardware u
   3. `bench_simd_avx.c` — Frostbite SoA+AVX2 frustum culling, Lemire `vpshufb` 2-nibble LUT classification, `simdjson` `PCLMULQDQ` quote-masking, `simdprune` AVX2 `vpermd` & AVX-512 `vpcompressd` stream compaction, Lemire SWAR & AVX2 `vpmaddubsw` 8-digit integer parsing, Muła-Kurz-Lemire AVX2 & AVX-512 `vpopcntq` popcount, and Fabian Giesen / ISPC 8×8 in-register AVX2 float transpose.
   4. `bench_highperf_ds.c` — Abseil AVX2 SwissTable & `ankerl::unordered_dense` vs chained hash maps, Eytzinger BFS + prefetch & 16-ary AVX2 static S+Tree vs `lower_bound`/CMOV, AVX2 Split-Block Bloom filters, 4-level `HierBitset`, single-histogram 4-pass LSD Radix Sort vs `qsort`, and LLVM `SmallVector<T,8>`.
   5. `bench_advanced_c_isa.c` — Loop interchange (`i-k-j`) & GotoBLAS/BLIS `4×16` AVX2 register micro-kernel tiling, hardware `CRC32C` & `AES-NI` hashing vs `wyhash` & `FNV-1a`, Daniel Lemire SIMD `StreamVByte` integer compression vs Protobuf `LEB128`, direct-threaded computed `goto *` VM dispatch vs `switch`, static `Xor8` filter vs 8-probe Bloom, hardware `GFNI` (`vgf2p8affineqb`) 1-instruction bit-matrix vs AVX2/scalar, associative SIMD `pshufb` DFA composition vs table DFA, and Roaring Bitmap hybrid container intersection vs sorted `uint32[]` merge.
+  6. `bench_microarch.c` — Pinned microarchitecture cliffs and A/Bs: STLF offset/width, FP bypass latency, split-line loads, effective OoO-window capacity, predictable-branch throughput, RAS recursion depth, 2D set-conflict pitch, non-temporal stores, linear-copy prefetch, pointer chase vs array, indirect-gather prefetch distance, and hugepage page-walk latency. See `BLOG_MICROARCH.md` + `results_microarch.csv` (`make run-microarch`; not part of `run-proofs`).
 - **Part II — Separated Multithreading, Lock-Free, Kernel & Fiber Proofs** (`make run-mt-proofs` -> `results_mt_proofs.csv`):
-  6. `bench_multithreading_separate.c` — MESI false sharing vs 64B cache-line padding vs thread-local register reduction, Linux kernel `seqlock` vs `pthread_rwlock_t`, `io_uring`/DPDK/`kfifo` batched+shadow SPSC ring vs naive SPSC vs mutex ring, Linux SLUB / Mesa per-thread slab freelist vs shared mutex pool, and Naughty Dog 64 KiB user-space x86-64 fiber context switches vs OS kernel block/wake.
+  7. `bench_multithreading_separate.c` — MESI false sharing vs 64B cache-line padding vs thread-local register reduction, Linux kernel `seqlock` vs `pthread_rwlock_t`, `io_uring`/DPDK/`kfifo` batched+shadow SPSC ring vs naive SPSC vs mutex ring, Linux SLUB / Mesa per-thread slab freelist vs shared mutex pool, and Naughty Dog 64 KiB user-space x86-64 fiber context switches vs OS kernel block/wake.
 
 ---
 
 ## Testbed & Reproduction
 
-- **CPU**: Intel Xeon (Ice Lake, Family 6 Model 106), x86-64
+- **CPU**: Intel Xeon (Ice Lake, Family 6 Model 106), x86-64 for Suites 1–5/7 older runs; `bench_microarch` testbed is Intel i3-1125G4 (Tiger Lake / Willow Cove), 4C/8T, L1d 48 KiB, L2 1280 KiB, L3 8 MiB
 - **Cache Hierarchy**: L1d `48 KiB`, L1i `32 KiB`, L2 `1.25 MiB` (`1280 KiB`), L3 `54 MiB`, 64-byte cache lines
 - **ISA Extensions**: SSE4.2, AVX, AVX2, FMA, BMI1, BMI2, LZCNT, POPCNT, PCLMULQDQ, AVX-512 (F, BW, DQ, VL, VBMI, VBMI2, BITALG, VPOPCNTDQ, GFNI, VAES, VPCLMULQDQ)
 - **Compiler & Flags**: `gcc 14.2.0` with `-O3 -march=native -std=c11 -Wall -Wextra -Werror`
@@ -206,3 +207,21 @@ Multithreading benchmarks are intentionally isolated in `bench_multithreading_se
 | *(Linux SLUB, Mesa `slab_child_pool`, `mu_slab`)* | Per-Thread Lockless Child Slab Freelist | `0.199` | `0.42` | `5031.1 Ma/s` | **932.84x** | `1099510579200` |
 | **MT-5. Cooperative Suspension** *(Context Switch)* | OS Kernel Thread Block/Wake (`pipe` ping-pong) | `11167.2` | `23451` | `0.09 Ms/s` | `1.00x` | `16384` |
 | *(Naughty Dog GDC 2015 Fiber Job System)* | 64 KiB User-Space x86-64 Fiber Switch (14 movs) | `8.577` | `18.01` | `116.6 Ms/s` | **1301.95x** | `4194304` |
+
+---
+
+## Microarchitecture Effects (`bench_microarch.c`)
+
+Pinned Tiger Lake / Willow Cove results are documented in [`BLOG_MICROARCH.md`](BLOG_MICROARCH.md) with the raw table in [`results_microarch.csv`](results_microarch.csv). Headline mechanisms:
+
+| Case | Baseline vs Alternate | Evidence | Mechanism / caveat |
+|---|---|---:|---|
+| STLF | matched 64→64 `0.300` vs partial/wide `5.425 ns/op` | **18.1× slower** | Width/offset mismatch |
+| Split-line load | `0.136` vs `0.273 ns/load` | **2.01× slower** | Each load touches two lines |
+| OoO window | 240→256 filler adds `264→350 TSC` | **+32.6%** | Effective capacity; exact ROB/scheduler split needs PMU |
+| RAS depth | depth 16 `1.403` vs depth 64 `5.906 ns/level` | **4.2× slower** | Return-stack overflow |
+| 2D pitch | `+64 B` `0.302` vs 4096 B `0.872 ns/load` | **2.89× faster** | L1d/L2 set conflicts |
+| NT stores | normal `0.106` vs streaming `0.042 ns/byte` | **2.53× faster** | 64 MB write-only buffer |
+| Linear prefetch | copy `0.145` vs `0.145 ns/byte`; `mu_sort.h` A/B `0.996–1.007×` | **1.00×** | Hardware stream prefetcher already wins |
+| Indirect gather prefetch | `+8` `4.880`, `+64` `3.912` vs none `4.446 ns/op` | **1.14×** at +64 | Tune distance; short distances regress |
+| Hugepages | 4 KiB `11.316` vs 2 MiB `3.921 ns/hop` | **2.89× faster** | Page-walk latency removed |

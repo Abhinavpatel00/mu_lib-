@@ -1129,10 +1129,15 @@ can spot the streaming opportunity; reach for intrinsics only when it cannot.
   (`nodes[idx[i + dist]]` or Eytzinger `a[k * 16]`) where hardware stream
   prefetchers are blind. **Never** sprinkle `__builtin_prefetch` on linear
   unit-stride arrays: it wastes load/AGU issue slots, evicts hot L1 lines when
-  early, and can **mistrain hardware prefetchers** (Lee et al. TACO'12)!
+  early, and can **mistrain hardware prefetchers** (Lee et al. TACO'12).
+  Pinned evidence: linear copy **1.00×**; `mu_sort.h` linear radix prefetch
+  **0.996–1.007×** across 7 cases (removed). On indirect gathers tune distance:
+  `+64` gave **1.14×**, `+8` regressed to **0.91×** (`perf_test/BLOG_MICROARCH.md` §9, §11).
 - Random access over data larger than RAM thrashes both DTLB and Page-Walk
   Caches (`PWC`). Keep hot working sets page-friendly; block/tile algorithms
   (and copy conflict-prone tiles into scratch buffers — Lam et al. ASPLOS'91).
+  On a dependent page-walk benchmark, 2 MiB pages were **2.89×** faster than
+  4 KiB pages (`perf_test/BLOG_MICROARCH.md` §12).
 
 ### 6.9 Keep hot code and data small
 
@@ -1148,7 +1153,7 @@ prevents the wasted load.
 
 ### 6.11 Store-to-Load Forwarding (STLF) Stalls & 4K Aliasing
 
-*(Sources: Intel 64 & IA-32 Architectures Optimization Reference Manual, Agner Fog, Fabian Giesen; **4.29× faster (`1.28 ns` vs `5.48 ns`, saves ~9 cycles/op)** in `perf_test/bench_memory_cache.c` Case 6)*
+*(Sources: Intel 64 & IA-32 Architectures Optimization Reference Manual, Agner Fog, Fabian Giesen; **4.29× faster (`1.28 ns` vs `5.48 ns`, saves ~9 cycles/op)** in `perf_test/bench_memory_cache.c` Case 6; matched 64→64 store→load **0.300 ns/op** vs partial/wide overlap **5.425 ns/op = 18.1×** in `perf_test/BLOG_MICROARCH.md` §1)*
 
 Recent stores wait in the CPU **Store Buffer** (~56–72 entries) before committing to L1d. If a subsequent load reads from the same address, the CPU forwards bytes directly from the Store Buffer in ~4–5 cycles — **ONLY if the load's address and width are wholly contained within a single prior store**!
 - **STLF Stall (~11–15 cycle penalty):** Writing two `uint32_t`s (or four `uint16_t`s / `memcpy` byte pieces) to `[p]` and `[p+4]`, then immediately reading `*(uint64_t *)p` (or writing scalar floats into a stack array and immediately loading `__m256`) **cannot forward** — the load stalls until both stores drain to L1d!
@@ -1157,10 +1162,10 @@ Recent stores wait in the CPU **Store Buffer** (~56–72 entries) before committ
 
 ### 6.12 Cache Set-Associativity & Power-of-2 Row-Stride Thrashing
 
-*(Sources: Algorithmica, Agner Fog, Intel Opt Manual)*
+*(Sources: Algorithmica, Agner Fog, Intel Opt Manual; **2.10–2.89× faster** with `+64 B` pad vs 4096 B power-of-two pitch in `perf_test/BLOG_MICROARCH.md` §7)*
 
 A `48 KB` 12-way L1d cache with `64 B` lines has `48 KB / (12 × 64 B) = 64 sets` — meaning **bits `[11:6]` (`stride % 4096`) alone choose the L1d cache set**! Iterating vertically down a `1024 × 1024` `float` matrix (`row_stride = 4096 B`) maps *every single row* to the **exact same L1d set**, turning a `48 KB` cache into a `768-byte` (`12-line`) cache!
-- **Fix:** Pad 2D row pitches by `+16 floats` (`+64 bytes`, one odd cache line: `pitch = width + 16`) or store 2D grids in **Morton Z-order / 8×8 tiles** (§3.12).
+- **Fix:** Pad 2D row pitches by `+16 floats` (`+64 bytes`, one odd cache line: `pitch = width + 16`) or store 2D grids in **Morton Z-order / 8×8 tiles** (§3.12). Also keep hot loads within a cache line: line-crossing loads halved throughput (**2.01×** slower, same blog §3).
 
 ### 6.13 Hardware Prefetchers, 4 KB Page Boundaries, DTLB & 2 MB Hugepages
 
@@ -1171,11 +1176,11 @@ A `48 KB` 12-way L1d cache with `64 B` lines has `48 KB / (12 × 64 B) = 64 sets
 
 ### 6.14 MSHRs & Exact Software Prefetch Distance (`MU_PREFETCH`)
 
-*(Sources: Sergiy Migdalskiy Valve GDC 2015, Khuong & Morin, Ulrich Drepper)*
+*(Sources: Sergiy Migdalskiy Valve GDC 2015, Khuong & Morin, Ulrich Drepper; pinned gather sweep: `+64 = 1.14×`, `+8 = 0.91×`, `+16 = 0.96×` in `perf_test/BLOG_MICROARCH.md` §11)*
 
 Each desktop core has **10–16 L1 Fill Buffers / MSHRs** (max concurrent L1 misses in flight). When indirection `data[indices[i]]` hides future addresses from the hardware prefetcher, software prefetch overlaps DRAM latency (`~80 ns = ~240 cycles`) with loop work (`W` cycles/iter) at lookahead distance:
 ```
-LOOKAHEAD = ceil(DRAM_CYCLES / LOOP_BODY_CYCLES)   /* typically 8..24 iterations ahead */
+LOOKAHEAD = ceil(DRAM_CYCLES / LOOP_BODY_CYCLES)   /* starting range 8..32; A/B tune */
 ```
 ```c
 for (size_t i = 0; i < count; ++i) {
@@ -1183,11 +1188,11 @@ for (size_t i = 0; i < count; ++i) {
     process(&nodes[indices[i]]);
 }
 ```
-Never prefetch `indices[i + 1]` (arrives too late) or `indices[i + 256]` (evicts L1 before `i` reaches it).
+Never prefetch `indices[i + 1]` (arrives too late) or `indices[i + 256]` (evicts L1 before `i` reaches it). The right distance depends on loop body, cache state, and memory latency: on the pinned harness `+64` won while `+8..+16` regressed, so treat 8–32 as a starting range and measure.
 
 ### 6.15 Write-Allocate (RFO) Elimination & Non-Temporal Stores (`_mm256_stream_ps`)
 
-*(Sources: Intel Opt Manual, Frostbite GPU Staging, `perf_test/bench_memory_cache.c` Case 8 — **1.63× faster subsequent hot-L2 query** by preventing L2 eviction!)*
+*(Sources: Intel Opt Manual, Frostbite GPU Staging, `perf_test/bench_memory_cache.c` Case 8 — **1.63× faster subsequent hot-L2 query** by preventing L2 eviction; standalone 64 MB write **2.53× faster** in `perf_test/BLOG_MICROARCH.md` §8)*
 
 A normal store to a cold destination line triggers **Read-For-Ownership (RFO)**: the CPU must first **read 64 bytes from DRAM** just so you can overwrite all 64 bytes — wasting **50% of memory bus bandwidth** AND **evicting your hot L2 working set**!
 - When writing whole 64B cache lines to a large write-only buffer (GPU vertex/instance staging ring, baked audio/mesh output, frame snapshot) that will NOT be read back by the CPU soon:
@@ -1209,6 +1214,14 @@ A normal store to a cold destination line triggers **Read-For-Ownership (RFO)**:
 
 1. **Loop Order (`i-k-j` over `i-j-k`):** Never step the innermost loop variable along a non-unit row stride (`B[k * N + j]` with inner `k`). Swapping the two inner `for` headers (`for k` outside `for j`) broadcasts `A[i*N + k]` into a register and streams both `B[k*N + j]` and `C[i*N + j]` contiguously at unit stride (**20.07× speedup from swapping 2 lines**!).
 2. **Register Micro-Kernel (`MR × NR`):** To eliminate repeated L1 load/store traffic on `C`, hold an **`MR × NR` (`4 × 16` = 8 `__m256` registers) block of outputs in YMM registers** across a `KC = 64` L1-resident strip of `B` (`64 × 16 × 4B = 4 KB`). That performs `4 × 16 × 2 = 128 FLOPs` for only `2` vector loads + `4` broadcasts (**16 FLOPs per vector load** -> **44.13× faster**)!
+
+### 6.18 Finite OoO Windows, Return Address Stack & Split Loads
+
+*(Sources: pinned microarchitecture harness `perf_test/BLOG_MICROARCH.md` §3, §4, §6; `results_microarch.csv`)*
+
+1. **Out-of-order window cliff:** Two independent cold loads overlap until enough independent work sits between them; on the testbed, 240→256 filler adds caused a **+32.6%** jump (effective frontend/scheduler/ROB capacity — exact structure requires PMU). Keep hot dependency windows compact and avoid unnecessary filler between cold operations.
+2. **Return Address Stack overflow:** Call/return cost was ~1.3–1.6 ns/level through depth 16, jumped at depth 32, and reached **4.2×** the depth-16 cost at depth 64. Keep hot call depth shallow and prefer iterative/flattened state machines over deep recursion.
+3. **Split-line loads:** Every 8-byte load crossing a 64 B line boundary consumed two line accesses and cost **2.01×** throughput. Keep hot structures aligned and avoid wide fields straddling cache lines.
 
 ---
 

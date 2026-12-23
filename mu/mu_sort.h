@@ -191,11 +191,6 @@ MU_INLINE void mu_radix_sort_u32_scratch(
             {
                 for (uint32_t j = 0u; j < n; ++j)
                 {
-                    if ((j & 15u) == 0u && j + 16u < n)
-                    {
-                        MU_PREFETCH_READ(&src_k[j + 16u], 1);
-                        MU_PREFETCH_READ(&src_p[j + 16u], 1);
-                    }
                     uint32_t k  = src_k[j];
                     uint32_t at = count[(k >> shift) & mask]++;
                     dst_k[at]   = k;
@@ -207,8 +202,6 @@ MU_INLINE void mu_radix_sort_u32_scratch(
             {
                 for (uint32_t j = 0u; j < n; ++j)
                 {
-                    if ((j & 15u) == 0u && j + 16u < n)
-                        MU_PREFETCH_READ(&src_k[j + 16u], 1);
                     uint32_t k  = src_k[j];
                     uint32_t at = count[(k >> shift) & mask]++;
                     dst_k[at]   = k;
@@ -343,11 +336,6 @@ MU_INLINE void mu_radix_sort_u64_scratch(
         {
             for (uint32_t i = 0; i < n; ++i)
             {
-                if ((i & 7u) == 0u && i + 8u < n)
-                {
-                    MU_PREFETCH_READ(&src_k[i + 8u], 1);
-                    MU_PREFETCH_READ(&src_p[i + 8u], 1);
-                }
                 uint64_t k  = src_k[i];
                 uint32_t at = count[(uint32_t)((k >> shift) & 0xffull)]++;
                 dst_k[at]   = k;
@@ -359,8 +347,6 @@ MU_INLINE void mu_radix_sort_u64_scratch(
         {
             for (uint32_t i = 0; i < n; ++i)
             {
-                if ((i & 7u) == 0u && i + 8u < n)
-                    MU_PREFETCH_READ(&src_k[i + 8u], 1);
                 uint64_t k  = src_k[i];
                 uint32_t at = count[(uint32_t)((k >> shift) & 0xffull)]++;
                 dst_k[at]   = k;

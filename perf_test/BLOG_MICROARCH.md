@@ -607,11 +607,13 @@ Being explicit about the limits is part of the experiment:
    the write-only/alignment/fence caveats.
 8. **Software prefetch is not free** — 0% gain on linear streams, 14% gain on
    irregular gather at the right distance, and regressions at short
-   distances. In particular, the linear `MU_PREFETCH_READ` calls in
-   `mu/mu_sort.h`'s radix-sort loops are a concrete candidate for an A/B
-   benchmark before deciding whether to keep them; this linear-copy result
-   suggests they will not help and may add uop pressure, but the sort's
-   store/load mix should be measured directly.
+   distances. The linear `MU_PREFETCH_READ` calls in `mu/mu_sort.h`'s radix
+   sort loops were A/B-tested directly: across 5 alternating pinned rounds on
+   7 u32/u64 key paths (with/without payload, 64K–262K keys), prefetch/no-
+   prefetch median ratios were **0.996–1.007×** (e.g. 262K u64+payload 24-bit:
+   17.728 vs 17.799 ns/key; full-range 64-bit: 38.191 vs 38.177 ns/key). No
+   gain, so the linear prefetch calls were removed from `mu/mu_sort.h` to keep
+   the scatter loops branchless and align with the hardware-prefetcher rule.
 9. **Pointer chasing vs arrays** — 8–13x gap; supports the SoA/contiguous
    layout guidance and explains why prefetchers cannot fix linked lists.
 10. **Hugepages** — 2.9x on a dependent page walk; supports the hugepage

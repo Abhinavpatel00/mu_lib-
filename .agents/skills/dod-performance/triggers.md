@@ -26,17 +26,21 @@ no root). Source signals are the primary trigger, not a fallback.
 |---|---|---|
 | `for (rows) if (row.flag) ...`, `switch (row.type)` in a per-row loop | Flag / enum-as-flow — split tables, specialize the kernel | `docs/DOD_REFERENCE.md` §1 #3, §4.1, §4.4, §4.5 |
 | `switch (type)` cases differ only by a coefficient | Fuse into a table; duplicate the missing field so one expression covers all cases | §4.9 |
-| `->next`, `->child`, `node->parent` walked in a hot loop | Pointer chasing — arrays, CSR, wide nodes | §6.2, §10.15, §10.17 |
+| `->next`, `->child`, `node->parent` walked in a hot loop | Pointer chasing — arrays, CSR, wide nodes (8–13× slower than independent array in `bench_microarch.c`) | §6.2, §10.15, §10.17, `perf_test/BLOG_MICROARCH.md` §10 |
 | One FP accumulator: `sum += a[i]*b[i]`, running max/min | Serial dependency chain — 4–8 accumulators, Estrin | §5.9 |
 | Several independent input streams in one loop, IPC still low | In-order or block interleaving | §5.9 |
 | `_mm_*` / scalar float loop on an AVX2/AVX-512 host | Narrow SIMD — zipper upconversion | §7.16, §7.14 (lane trap) |
 | Inline asm or intrinsics using `ymm`/`zmm0–15`, no `vzeroupper` before return or SSE call | Missing `vzeroupper` | §6.16 |
 | Two+ pointer params, one written, no `restrict` | Missing `restrict` — overlap-check preamble kills vectorization | §6.4, §12.11 |
 | `%` or `/` by a runtime value inside a loop | Division — mask, `fastrange32`, `fastmod`, Montgomery | §5.10 |
-| Narrow store then wide load of the same bytes (`2×u32` → `u64`/`__m256`) | STLF stall / 4K aliasing | §6.11 |
-| 2D array with power-of-2 row pitch, accessed vertically | Cache-set thrashing — pad the pitch | §6.12, §3.9 |
-| `data[idx[i]]` gather with no prefetch | MLP / MSHR distance | §6.3, §6.14 |
-| Write-only multi-MB output buffer | RFO / write-allocate — streaming stores | §6.7, §6.15 |
+| Narrow store then wide load of the same bytes (`2×u32` → `u64`/`__m256`) | STLF stall / 4K aliasing (18.1× slower than matched 64→64 when partial/wide) | §6.11, `perf_test/BLOG_MICROARCH.md` §1 |
+| Loads/fields straddling a 64 B cache line in a hot loop | Split-line load consumes two line accesses (2.01× slower) — align/pad | §6.12, `perf_test/BLOG_MICROARCH.md` §3 |
+| 2D array with power-of-2 row pitch, accessed vertically | Cache-set thrashing — pad the pitch (2.10–2.89× faster) | §6.12, §3.9, `perf_test/BLOG_MICROARCH.md` §7 |
+| `data[idx[i]]` gather with no prefetch | MLP / MSHR distance — tune lead distance (`+64` = 1.14×; `+8` = 0.91×) | §6.3, §6.14, `perf_test/BLOG_MICROARCH.md` §11 |
+| `MU_PREFETCH` / `__builtin_prefetch` on a linear unit-stride stream | Measured dead end — hardware prefetcher already wins; remove | §6.8, §6.14, `perf_test/BLOG_MICROARCH.md` §9 |
+| Deep recursion / call chain >16–32 frames in a hot path | Return Address Stack overflow — iterate/flatten (4.2× slower/level at depth 64) | §6.18, `perf_test/BLOG_MICROARCH.md` §6 |
+| Long filler chain between two independent cold loads | Finite OoO window cliff — keep hot dependency window compact (+32.6% at 240→256 adds) | §6.18, `perf_test/BLOG_MICROARCH.md` §4 |
+| Write-only multi-MB output buffer | RFO / write-allocate — streaming stores **2.53×** faster standalone, **1.63×** hot-L2 survival | §6.7, §6.15, `perf_test/BLOG_MICROARCH.md` §8 |
 | `cmov` selecting between two *out-of-cache* addresses | CMOV trap — control dependence beats data dependence | §5.8 |
 | Hot function calls an error reporter with no `cold` | Cold-path outlining (attribute on the **definition**) | §5.4, §5.12, §12.11 |
 | `malloc`/`free` paired inside a loop | Per-frame churn — arena rewind, pool | §9.1, §9.7, §9.10 |
@@ -131,7 +135,7 @@ before treating them as a target.
 | `mu_loom` fanout 32 | Lost | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
 | Whole-region balanced chunking in `mu_loom` | 8955 vs 4272 ns greedy. Balancing *only* the 2-leaf split case is a win. | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
 | Branchless `__find64` | No effect | `text-buffer-dod/references/chunked-text-buffers.md` §7 |
-| Software prefetch on a unit-stride stream | Never helps; the hardware prefetcher already covers it | §6.14 |
+| Software prefetch on a unit-stride stream | Never helps; hardware prefetcher already covers it. Copy A/B **1.00×**; `mu_sort.h` linear `MU_PREFETCH_READ` A/B **0.996–1.007×** (7 cases, 5 alternating pinned rounds) and was removed | §6.14, `perf_test/BLOG_MICROARCH.md` §9, `results_microarch.csv` |
 | Deferring `trim_tail_start` to segment exit to fix the lost line start | Fixed **zero** failures. Real cause was the boundary start in `seg_insert`. | `text-buffer-dod/references/chunked-text-buffers.md` §5 |
 | AVX-512 `unpacklo/hi_epi32` + `shuffle_i32x4` to interleave two arrays | Cannot produce `o0,l0,o1,l1,…`. Use two `permutex2var_epi32`. | local measurement (no artifact in tree) |
 
