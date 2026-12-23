@@ -4,99 +4,109 @@
 
 #include "mu_common.h"
 
+MU_BEGIN_EXTERN_C
+
 /* ---------------------------------------------------------------------------
- * mu_deferred_free -- retire objects N frames after they become unreachable.
+ * mu_deferred_free -- keyed retirement queue with an explicit completion clock.
  *
  * WHY
  * ---
  * Renderers, job systems and streaming code often cannot free an object the
- * moment the simulation drops it: a GPU submit, a worker or another frame may
- * still hold a raw pointer. A frame-delayed free queue turns "wait for safe
- * point" into a constant-time push and a once-per-frame drain.
+ * moment the owner drops it: a GPU submission, a worker or another frame may
+ * still hold a raw reference. This queue turns "wait until the clock passes the
+ * object's retire value" into a constant-time push and a once-per-tick reap.
+ *
+ * The key is caller-defined and monotonic: a GPU timeline value, a frame
+ * counter, a job completion counter, or any other increasing sequence. CPU
+ * frame delay is just `push_after(q, current_frame, 3, ptr)`.
  *
  * LAYOUT
  * ------
- * `frames` buckets, each holding up to `capacity` pointers:
+ * One circular FIFO of `{ retire_value, ptr }` entries:
  *
- *     cursor
- *       |
- *       v
- *     [ frame k ][ frame k+1 ][ ... ][ frame k+N-1 ]
- *       pushed      older...          freed next
+ *     entries: [ k=40 ][ k=40 ][ k=42 ][ k=45 ][ free ][ free ]
+ *                  ^head                    ^tail
  *
- * Pushes go to `cursor`. `mu_deferred_free_advance()` moves `cursor` forward
- * and frees the bucket it lands on, so a pointer pushed now survives exactly
- * `frames` advances. With `frames = 3`, an object freed on frame 0 is released
- * on frame 3.
+ * `push` appends at `tail`; keys must be non-decreasing so the queue stays
+ * sorted by retire value. `reap(q, completed)` frees entries from `head` while
+ * `retire_value <= completed` and stops at the first live entry. FIFO order is
+ * preserved across wraparound and `reserve` growth.
  *
- * If a bucket overflows, `push` returns false and the caller decides whether
- * to drop the object immediately (or grow `capacity`).
+ * Push never allocates: if the ring is full it returns false. Callers grow at
+ * a safe point with `reserve` (or size correctly at `init`).
  *
  * THREADING
  * ---------
- * This queue is not internally synchronised. Typical use is one producer
- * (simulation) and one consumer/drain point (frame boundary), or one lock
- * around it. Multi-producer handoff belongs in a queue such as `mu_spsc`.
+ * Not internally synchronised. Typical use is one producer and one consumer /
+ * reap point, or a caller-owned lock. For a lock-free handoff from another
+ * thread use `mu_spsc_queue.h` (or another queue) and drain into this queue at
+ * the safe point.
  *
  * CONTRACT
  * --------
  *   - `free_fn == NULL` means `MU_FREE(ptr)`.
- *   - `free_fn` must accept pointers pushed by the caller.
- *   - `destroy()` drains every bucket, including the current one.
+ *   - `free_fn` runs during `reap`, `drain` and `destroy`.
+ *   - Keys are non-decreasing: `push` rejects `retire_value` smaller than the
+ *     live tail key (debug assert; release returns false). After the queue is
+ *     emptied by `reap` or `drain`, any key may start a new run.
+ *   - `push` rejects NULL pointers and a full ring; the queue is unchanged.
+ *   - `push_after` rejects `current + delay` overflow instead of wrapping.
+ *   - An entry is removed from the ring before its callback runs, so a
+ *     callback may push new entries. It must not `reserve`, `drain`, `destroy`
+ *     or re-`init` the same queue from inside a callback.
+ *   - `reap` returns the number of entries released.
+ *   - `drain` releases everything in FIFO order, keeps the allocation, and
+ *     resets the queue to empty.
+ *   - `destroy` drains, releases the entry storage, and leaves a zeroed queue
+ *     safe to pass to `destroy` again.
  * --------------------------------------------------------------------------- */
 
 typedef void (*mu_deferred_free_fn)(void* ptr, void* user);
 
+typedef struct mu_deferred_free_entry
+{
+    uint64_t retire_value;
+    void*    ptr;
+} mu_deferred_free_entry;
+
 typedef struct mu_deferred_free
 {
-    void**             buckets;  /* frames * capacity pointers */
-    uint32_t*          counts;   /* one count per frame        */
-    uint32_t           frames;
-    uint32_t           capacity;
-    uint32_t           cursor;
-    mu_deferred_free_fn free_fn;
-    void*              user;
+    mu_deferred_free_entry* entries;
+    mu_deferred_free_fn     free_fn;
+    void*                   user;
+    uint32_t                capacity;
+    uint32_t                head;
+    uint32_t                tail;
+    uint32_t                count;
 } mu_deferred_free;
 
-MU_INLINE bool mu_deferred_free_init(mu_deferred_free* q, uint32_t frames,
-                                     uint32_t capacity,
+MU_INLINE bool mu_deferred_free_init(mu_deferred_free* q, uint32_t capacity,
                                      mu_deferred_free_fn free_fn, void* user)
 {
-    size_t total;
-    uint32_t i;
-
-    if (!q || frames == 0 || capacity == 0)
+    if (!q)
         return false;
 
-    if ((size_t)frames > (size_t)-1 / (size_t)capacity)
-        return false;
-
-    total = (size_t)frames * (size_t)capacity;
-    if (total > (size_t)-1 / sizeof(void*))
-        return false;
-
-    q->buckets  = (void**)MU_CALLOC(total, sizeof(void*));
-    q->counts   = (uint32_t*)MU_CALLOC(frames, sizeof(uint32_t));
-    q->frames   = frames;
-    q->capacity = capacity;
-    q->cursor   = 0;
+    q->entries  = NULL;
     q->free_fn  = free_fn;
     q->user     = user;
+    q->capacity = 0;
+    q->head     = 0;
+    q->tail     = 0;
+    q->count    = 0;
 
-    if (!q->buckets || !q->counts)
-    {
-        MU_FREE(q->buckets);
-        MU_FREE(q->counts);
-        q->buckets  = NULL;
-        q->counts   = NULL;
-        q->frames   = 0;
-        q->capacity = 0;
+    if (capacity == 0u)
         return false;
-    }
+#if SIZE_MAX < UINT64_MAX
+    if ((size_t)capacity > SIZE_MAX / sizeof(mu_deferred_free_entry))
+        return false;
+#endif
 
-    for (i = 0; i < frames; ++i)
-        q->counts[i] = 0;
+    q->entries = (mu_deferred_free_entry*)MU_MALLOC(
+        (size_t)capacity * sizeof(mu_deferred_free_entry));
+    if (!q->entries)
+        return false;
 
+    q->capacity = capacity;
     return true;
 }
 
@@ -110,74 +120,126 @@ MU_INLINE void mu_deferred_free__release(mu_deferred_free* q, void* ptr)
 
 MU_INLINE uint32_t mu_deferred_free_pending(const mu_deferred_free* q)
 {
-    uint32_t total = 0;
-    uint32_t i;
-
-    if (!q)
-        return 0;
-
-    for (i = 0; i < q->frames; ++i)
-        total += q->counts[i];
-    return total;
+    return q ? q->count : 0u;
 }
 
-MU_INLINE bool mu_deferred_free_push(mu_deferred_free* q, void* ptr)
+/* Reserve at least `capacity` entry slots, preserving FIFO order.
+ * Cold path: call at a safe point, never while the ring is being read. */
+MU_INLINE bool mu_deferred_free_reserve(mu_deferred_free* q, uint32_t capacity)
 {
-    uint32_t n;
+    mu_deferred_free_entry* grown;
+    uint32_t i;
+    uint32_t src;
 
-    if (!q || !ptr || q->frames == 0)
+    if (!q || !q->entries)
+        return false;
+    if (capacity <= q->capacity)
+        return true;
+#if SIZE_MAX < UINT64_MAX
+    if ((size_t)capacity > SIZE_MAX / sizeof(mu_deferred_free_entry))
+        return false;
+#endif
+
+    grown = (mu_deferred_free_entry*)MU_MALLOC(
+        (size_t)capacity * sizeof(mu_deferred_free_entry));
+    if (!grown)
         return false;
 
-    n = q->counts[q->cursor];
-    if (n >= q->capacity)
-        return false;
+    src = q->head;
+    for (i = 0; i < q->count; ++i)
+    {
+        grown[i] = q->entries[src];
+        ++src;
+        if (src == q->capacity)
+            src = 0u;
+    }
 
-    q->buckets[(size_t)q->cursor * q->capacity + n] = ptr;
-    q->counts[q->cursor] = n + 1u;
+    MU_FREE(q->entries);
+    q->entries  = grown;
+    q->capacity = capacity;
+    q->head     = 0;
+    q->tail     = (q->count == capacity) ? 0u : q->count;
     return true;
 }
 
-/* Advance one frame. Frees the bucket that just became current. */
-MU_INLINE void mu_deferred_free_advance(mu_deferred_free* q)
+MU_INLINE bool mu_deferred_free_push(mu_deferred_free* q, uint64_t retire_value, void* ptr)
 {
-    uint32_t n;
-    uint32_t i;
-    size_t base;
+    if (!q || !q->entries || !ptr || q->count >= q->capacity)
+        return false;
 
-    if (!q || q->frames == 0)
-        return;
+    if (q->count != 0u)
+    {
+        uint32_t last = (q->tail == 0u) ? (q->capacity - 1u) : (q->tail - 1u);
+        if (q->entries[last].retire_value > retire_value)
+        {
+            MU_ASSERT(q->entries[last].retire_value <= retire_value);
+            return false;
+        }
+    }
 
-    q->cursor = (q->cursor + 1u == q->frames) ? 0u : (q->cursor + 1u);
-
-    n    = q->counts[q->cursor];
-    base = (size_t)q->cursor * q->capacity;
-
-    for (i = 0; i < n; ++i)
-        mu_deferred_free__release(q, q->buckets[base + i]);
-
-    q->counts[q->cursor] = 0;
+    q->entries[q->tail].retire_value = retire_value;
+    q->entries[q->tail].ptr          = ptr;
+    ++q->tail;
+    if (q->tail == q->capacity)
+        q->tail = 0u;
+    ++q->count;
+    return true;
 }
 
-/* Free everything now. Use at shutdown or when a hard safe point is known. */
+/* Push a pointer to be released once the clock reaches `current + delay`. */
+MU_INLINE bool mu_deferred_free_push_after(mu_deferred_free* q, uint64_t current,
+                                           uint32_t delay, void* ptr)
+{
+    if (delay > UINT64_MAX - current)
+        return false;
+    return mu_deferred_free_push(q, current + (uint64_t)delay, ptr);
+}
+
+/* Release every entry whose retire value is <= completed_value.
+ * Returns the number of entries released. */
+MU_INLINE uint32_t mu_deferred_free_reap(mu_deferred_free* q, uint64_t completed_value)
+{
+    uint32_t reaped = 0;
+
+    if (!q)
+        return 0u;
+
+    while (q->count != 0u)
+    {
+        mu_deferred_free_entry entry = q->entries[q->head];
+        if (entry.retire_value > completed_value)
+            break;
+
+        ++q->head;
+        if (q->head == q->capacity)
+            q->head = 0u;
+        --q->count;
+        ++reaped;
+        mu_deferred_free__release(q, entry.ptr);
+    }
+
+    return reaped;
+}
+
+/* Free everything now, in FIFO order, keeping `capacity` for reuse. */
 MU_INLINE void mu_deferred_free_drain(mu_deferred_free* q)
 {
-    uint32_t frame;
-
     if (!q)
         return;
 
-    for (frame = 0; frame < q->frames; ++frame)
+    while (q->count != 0u)
     {
-        uint32_t i;
-        size_t base = (size_t)frame * q->capacity;
+        mu_deferred_free_entry entry = q->entries[q->head];
 
-        for (i = 0; i < q->counts[frame]; ++i)
-            mu_deferred_free__release(q, q->buckets[base + i]);
-
-        q->counts[frame] = 0;
+        ++q->head;
+        if (q->head == q->capacity)
+            q->head = 0u;
+        --q->count;
+        mu_deferred_free__release(q, entry.ptr);
     }
 
-    q->cursor = 0;
+    q->head = 0u;
+    q->tail = 0u;
 }
 
 MU_INLINE void mu_deferred_free_destroy(mu_deferred_free* q)
@@ -186,16 +248,17 @@ MU_INLINE void mu_deferred_free_destroy(mu_deferred_free* q)
         return;
 
     mu_deferred_free_drain(q);
-    MU_FREE(q->buckets);
-    MU_FREE(q->counts);
+    MU_FREE(q->entries);
 
-    q->buckets  = NULL;
-    q->counts   = NULL;
-    q->frames   = 0;
-    q->capacity = 0;
-    q->cursor   = 0;
+    q->entries  = NULL;
     q->free_fn  = NULL;
     q->user     = NULL;
+    q->capacity = 0u;
+    q->head     = 0u;
+    q->tail     = 0u;
+    q->count    = 0u;
 }
+
+MU_END_EXTERN_C
 
 #endif /* MU_DEFERRED_FREE_H */

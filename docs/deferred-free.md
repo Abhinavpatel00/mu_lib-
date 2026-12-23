@@ -1,109 +1,140 @@
-# `mu_deferred_free.h` — frame-delayed retirement queue
+# `mu_deferred_free.h` — keyed retirement queue
 
-A small ring of pointer buckets that frees objects a fixed number of
-`advance()` calls after they are pushed. Useful when a renderer, worker or
-async submit may still hold a raw pointer for another frame.
+A single circular FIFO of `{ retire_value, ptr }` entries. The caller chooses a
+monotonic key (GPU timeline value, frame counter, job completion counter, ...);
+`reap(completed)` releases entries whose key is `<= completed`. Pushes never
+allocate; growth happens only at a safe point through `reserve`.
 
 ```c
 #include "mu.h"
 
-static void release_command(void* ptr, void* user)
+static void release_buffer(void* ptr, void* user)
 {
-    mu_slab_parent* slab = (mu_slab_parent*)user;
-    mu_slab_free_shared(slab, ptr);
+    mu_vk_ctx* ctx = (mu_vk_ctx*)user;
+    retire_record* rec = (retire_record*)ptr;
+    vmaDestroyBuffer(ctx->vma, rec->buffer, rec->alloc);
+    retire_record_free(ctx, rec);
 }
 
 mu_deferred_free retired;
-mu_deferred_free_init(&retired, 3, 256, release_command, &command_slab);
+mu_deferred_free_init(&retired, 1024, release_buffer, ctx);
 
-/* simulation drops an object */
-mu_deferred_free_push(&retired, cmd);
+/* GPU path: retire after the current frame's timeline value (42). */
+mu_deferred_free_push(&retired, frame.timeline_value, rec);
 
-/* once per frame */
-mu_deferred_free_advance(&retired);
+/* CPU path: free after three frame ticks. */
+mu_deferred_free_push_after(&retired, frame_counter, 3, ptr);
+
+/* once per tick, after reading the completion clock */
+mu_deferred_free_reap(&retired, completed_value);
 
 /* shutdown */
 mu_deferred_free_destroy(&retired);
 ```
 
-With `frames = 3`, a pointer pushed during frame 0 is freed on frame 3.
-
----
-
 ## Layout
 
 ```
-cursor
-  |
-  v
-[ bucket k ][ bucket k+1 ][ ... ][ bucket k+N-1 ]
-  pushed       older                freed next
+entries: [ k=40 ][ k=40 ][ k=42 ][ k=45 ][ free ][ free ]
+              ^head                     ^tail
 ```
 
-Each bucket holds up to `capacity` pointers. `push` writes to the current
-bucket. `advance` moves the cursor forward and frees the bucket it lands on, so
-a pointer survives exactly `frames` advances.
-
-For `frames = 3`:
-
-```
-push on frame 0        -> bucket 0
-advance to frame 1     -> frees bucket 1 (empty)
-advance to frame 2     -> frees bucket 2 (empty)
-advance to frame 3     -> frees bucket 0 (the object)
-```
+- `push(q, key, ptr)` appends at `tail`; keys must be non-decreasing so the
+  ring stays sorted by retire value. Equal keys are allowed. A key smaller than
+  the live tail key asserts in debug and is rejected (`false`) in release.
+- `reap(q, completed)` pops from `head` while `head.key <= completed` and stops
+  at the first entry still in flight. FIFO order is preserved across
+  wraparound and `reserve` growth.
+- After the queue is empty (`reap` reaps everything or `drain`), any key may
+  start a new run.
+- Each entry is `{ uint64_t retire_value; void* ptr; }` (16 bytes on 64-bit).
 
 ## API
 
 ```c
 typedef void (*mu_deferred_free_fn)(void* ptr, void* user);
+typedef struct mu_deferred_free_entry {
+    uint64_t retire_value;
+    void*    ptr;
+} mu_deferred_free_entry;
 
-bool mu_deferred_free_init(mu_deferred_free* q,
-                           uint32_t frames,
-                           uint32_t capacity,
-                           mu_deferred_free_fn free_fn,
-                           void* user);
+typedef struct mu_deferred_free {
+    mu_deferred_free_entry* entries;
+    mu_deferred_free_fn     free_fn;
+    void*                   user;
+    uint32_t                capacity, head, tail, count;
+} mu_deferred_free;
 
-bool mu_deferred_free_push(mu_deferred_free* q, void* ptr);
-void mu_deferred_free_advance(mu_deferred_free* q);
-void mu_deferred_free_drain(mu_deferred_free* q);
-void mu_deferred_free_destroy(mu_deferred_free* q);
-
+bool     mu_deferred_free_init(mu_deferred_free* q, uint32_t capacity,
+                               mu_deferred_free_fn free_fn, void* user);
+bool     mu_deferred_free_reserve(mu_deferred_free* q, uint32_t capacity);
+bool     mu_deferred_free_push(mu_deferred_free* q, uint64_t retire_value, void* ptr);
+bool     mu_deferred_free_push_after(mu_deferred_free* q, uint64_t current,
+                                     uint32_t delay, void* ptr);
+uint32_t mu_deferred_free_reap(mu_deferred_free* q, uint64_t completed_value);
 uint32_t mu_deferred_free_pending(const mu_deferred_free* q);
+void     mu_deferred_free_drain(mu_deferred_free* q);
+void     mu_deferred_free_destroy(mu_deferred_free* q);
 ```
 
 - `free_fn == NULL` means `MU_FREE(ptr)`.
-- `push` returns `false` when the current bucket is full. The caller decides
-  whether to free immediately, drop, or grow `capacity`.
-- `advance` frees the bucket that just became current.
-- `drain` frees everything immediately; use at a known hard safe point or
-  shutdown.
-- `destroy` drains all buckets, then frees the queue's own arrays.
-- `pending` reports the total number of queued pointers.
+- `push` rejects `NULL` pointers and a full ring (`false`), leaving the queue
+  unchanged. It never allocates.
+- `push_after(q, current, delay, ptr)` is `push(q, current + delay, ptr)` with
+  an explicit overflow check: if `current + delay` would wrap `uint64_t` it
+  returns `false` without pushing.
+- `reap` returns the number of released entries. An entry is removed from the
+  ring before its callback runs, so a callback may push new entries; it must
+  not `reserve`, `drain`, `destroy`, or re-`init` the same queue reentrantly.
+- `reserve` grows to at least `capacity`. It allocates a new array, copies the
+  live entries in FIFO order into a linearized ring (`head = 0`), and frees the
+  old array. It returns `true` as a no-op when the existing capacity is enough.
+  Call it at a safe point (frame boundary/load), never from the hot push path.
+- `drain` releases everything in FIFO order, keeps the allocation and capacity,
+  and resets the queue to empty.
+- `destroy` drains, frees the entry array, and leaves a zeroed queue safe to
+  destroy again. `init` with `capacity == 0` returns `false` and leaves a safe
+  zeroed queue.
+- `pending` reports the number of live entries.
+
+## Complexity and failure behaviour
+
+| Operation | Cost |
+|---|---|
+| `push` / `push_after` | O(1), no allocation, one monotonic-key check |
+| `reap` | O(entries released); O(1) when head is still in flight |
+| `pending` | O(1) |
+| `reserve` | O(count) copy + one allocation; no-op when capacity is enough |
+| `drain` / `destroy` | O(pending entries) + optional free |
+
+`init` and `reserve` return `false` on allocation failure or size overflow,
+leaving the queue unchanged. A failed `push` leaves the object untouched;
+nothing is silently dropped.
 
 ## Threading
 
 The queue is **not internally synchronised**. Typical patterns:
 
-- one simulation thread pushes, the frame boundary advances;
+- one producer thread pushes, the frame boundary/consumer reaps;
 - or guard it with an external lock if producers are multiple threads.
 
 For a lock-free single-producer/single-consumer handoff, use `mu_spsc_queue.h`
-and drain into a deferred-free queue at the safe point.
+and drain completed messages into this queue at the safe point.
 
-## Choosing `frames`
+## Design notes (rejected alternatives)
 
-- `frames = 1` releases on the next `advance`.
-- `frames = 2` covers "one frame in flight plus the current frame".
-- `frames = 3` is a common default for CPU→GPU style pipelines with one frame
-  of buffering.
-
-The queue does not know about GPU fences or async completion. If a resource
-can be used for longer than `frames` advances, either increase `frames` or
-retire it only after the fence is known to have completed.
-
-## Failure behaviour
-
-`init` allocates `frames * capacity` pointers plus one count per frame. It
-returns `false` on allocation failure or integer overflow. A failed `push`
-leaves the object untouched; nothing is silently dropped.
+- **Frame-bucket ring (previous API).** Frame count is not tied to actual GPU
+  or job completion, cannot express arbitrary completion keys, and over-retains
+  or frees unsafely when GPU lag/multiple submits differ from frame count.
+- **Separate `mu_retire_queue` container.** Two deferred-free concepts with the
+  same callback/drain/growth semantics; prefer one canonical `mu` container.
+- **Dual-mode additive struct.** Leaves dead frame-mode fields and branches in
+  every keyed operation; a breaking keyed redesign is smaller and clearer.
+- **Heap allocation per push (closure).** Violates the no-allocation hot path
+  and adds an OOM path inside a void destroy operation; payload ownership stays
+  with the caller's preallocated record/token pool.
+- **Sorted insertion / heap for arbitrary order.** The monotonic key contract
+  makes FIFO O(1) and matches timelines/frame/job counters; out-of-order keys
+  are rejected (debug assert, release `false`).
+- **Layer-local private ring.** Duplicates a generic container and breaks the
+  "prefer `mu`" rule; keeping it in `mu_lib` makes it reusable outside `mu_vk`.

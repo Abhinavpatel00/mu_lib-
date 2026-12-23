@@ -47,6 +47,41 @@ static void deferred_count_free(void* ptr, void* user)
     ++*(int*)user;
 }
 
+typedef struct TestDeferredLog
+{
+    uintptr_t seen[32];
+    int       count;
+} TestDeferredLog;
+
+static void deferred_record_free(void* ptr, void* user)
+{
+    TestDeferredLog* log = (TestDeferredLog*)user;
+    if (log->count < 32)
+        log->seen[log->count] = (uintptr_t)ptr;
+    ++log->count;
+}
+
+typedef struct TestDeferredReentrant
+{
+    mu_deferred_free* q;
+    void*             next_ptr;
+    int               pushed;
+    int               push_ok;
+    int               freed;
+} TestDeferredReentrant;
+
+static void deferred_reentrant_free(void* ptr, void* user)
+{
+    TestDeferredReentrant* r = (TestDeferredReentrant*)user;
+    (void)ptr;
+    if (!r->pushed)
+    {
+        r->pushed  = 1;
+        r->push_ok = mu_deferred_free_push(r->q, 20u, r->next_ptr) ? 1 : 0;
+    }
+    ++r->freed;
+}
+
 typedef struct TestHtAllocState
 {
     size_t allocs;
@@ -2806,41 +2841,146 @@ int main(void)
     /* ------------------------------------------------------------------ */
     {
         mu_deferred_free q;
-        int marker = 0;
+        mu_deferred_free q_bad;
+        mu_deferred_free q_log;
+        mu_deferred_free q_reent;
+        TestDeferredLog log;
+        TestDeferredReentrant reent;
         int freed = 0;
-        uint32_t i;
+        int freed2 = 0;
+        int tokens[8] = {0};
+        int i;
 
-        CHECK(mu_deferred_free_init(&q, 3, 4, deferred_count_free, &freed));
-        CHECK(mu_deferred_free_push(&q, &marker));
-        CHECK(mu_deferred_free_pending(&q) == 1);
+        CHECK(!mu_deferred_free_init(NULL, 4, deferred_count_free, &freed));
+        CHECK(!mu_deferred_free_init(&q, 0, deferred_count_free, &freed));
+        CHECK(q.entries == NULL && q.capacity == 0 && mu_deferred_free_pending(&q) == 0);
+        mu_deferred_free_destroy(&q);
+        CHECK(!mu_deferred_free_reserve(&q, 4));
 
-        mu_deferred_free_advance(&q);
-        CHECK(freed == 0);
-        mu_deferred_free_advance(&q);
-        CHECK(freed == 0);
-        mu_deferred_free_advance(&q);
-        CHECK(freed == 1);
-        CHECK(mu_deferred_free_pending(&q) == 0);
+        CHECK(mu_deferred_free_push(NULL, 1, &tokens[0]) == false);
+        CHECK(mu_deferred_free_push_after(NULL, 1, 1, &tokens[0]) == false);
+        CHECK(mu_deferred_free_reap(NULL, 1) == 0);
+        CHECK(mu_deferred_free_pending(NULL) == 0);
+        mu_deferred_free_drain(NULL);
+        mu_deferred_free_destroy(NULL);
 
-        for (i = 0; i < 4; ++i)
-            CHECK(mu_deferred_free_push(&q, &marker));
-        CHECK(!mu_deferred_free_push(&q, &marker));
+        CHECK(mu_deferred_free_init(&q, 4, deferred_count_free, &freed));
+        CHECK(q.capacity == 4 && mu_deferred_free_pending(&q) == 0);
+        CHECK(!mu_deferred_free_push(&q, 5, NULL));
+        CHECK(mu_deferred_free_push(&q, 5, &tokens[0]));
+#ifdef NDEBUG
+        CHECK(!mu_deferred_free_push(&q, 4, &tokens[1])); /* decreasing key */
+#endif
+        CHECK(mu_deferred_free_push(&q, 5, &tokens[1]));  /* equal key allowed */
+        CHECK(mu_deferred_free_push(&q, 8, &tokens[2]));
+        CHECK(mu_deferred_free_push(&q, 9, &tokens[3]));
+        CHECK(!mu_deferred_free_push(&q, 9, &tokens[4])); /* full ring */
         CHECK(mu_deferred_free_pending(&q) == 4);
 
-        mu_deferred_free_drain(&q);
-        CHECK(freed == 5);
-        CHECK(mu_deferred_free_pending(&q) == 0);
+        CHECK(mu_deferred_free_reap(&q, 4) == 0);
+        CHECK(freed == 0 && mu_deferred_free_pending(&q) == 4);
+        CHECK(mu_deferred_free_reap(&q, 5) == 2);
+        CHECK(freed == 2 && mu_deferred_free_pending(&q) == 2);
+
+        CHECK(mu_deferred_free_reserve(&q, 2)); /* already large enough */
+        CHECK(q.capacity == 4);
+        CHECK(mu_deferred_free_reserve(&q, 7));
+        CHECK(q.capacity == 7 && mu_deferred_free_pending(&q) == 2);
+
+        CHECK(mu_deferred_free_push(&q, 10, &tokens[4]));
+        CHECK(mu_deferred_free_push(&q, 11, &tokens[5]));
+        CHECK(mu_deferred_free_push(&q, 12, &tokens[6]));
+        CHECK(mu_deferred_free_push(&q, 13, &tokens[7]));
+        CHECK(mu_deferred_free_push(&q, 14, &tokens[0]));
+        CHECK(!mu_deferred_free_push(&q, 15, &tokens[1])); /* 7/7 full */
+        CHECK(mu_deferred_free_reap(&q, 12) == 5);
+        CHECK(freed == 7 && mu_deferred_free_pending(&q) == 2);
+        CHECK(mu_deferred_free_push(&q, 15, &tokens[1]));
+        CHECK(mu_deferred_free_push(&q, 16, &tokens[2]));
+        CHECK(mu_deferred_free_reap(&q, 16) == 4);
+        CHECK(freed == 11 && mu_deferred_free_pending(&q) == 0);
+        CHECK(mu_deferred_free_reap(&q, UINT64_MAX) == 0);
+
+        /* Empty queue accepts a fresh key run. */
+        CHECK(mu_deferred_free_push(&q, 1, &tokens[3]));
+        CHECK(mu_deferred_free_reap(&q, 1) == 1);
+        CHECK(freed == 12 && mu_deferred_free_pending(&q) == 0);
         mu_deferred_free_destroy(&q);
 
+        /* FIFO order across wraparound and reserve growth. */
+        log.count = 0;
+        CHECK(mu_deferred_free_init(&q_log, 3, deferred_record_free, &log));
+        CHECK(mu_deferred_free_push(&q_log, 2, &tokens[0]));
+        CHECK(mu_deferred_free_push(&q_log, 2, &tokens[1]));
+        CHECK(mu_deferred_free_push(&q_log, 5, &tokens[2]));
+        CHECK(mu_deferred_free_reap(&q_log, 2) == 2);
+        CHECK(mu_deferred_free_push(&q_log, 7, &tokens[3]));
+        CHECK(mu_deferred_free_push(&q_log, 9, &tokens[4]));
+        CHECK(mu_deferred_free_reserve(&q_log, 5));
+        CHECK(mu_deferred_free_push(&q_log, 11, &tokens[5]));
+        CHECK(mu_deferred_free_push(&q_log, 13, &tokens[6]));
+        CHECK(mu_deferred_free_reap(&q_log, 9) == 3);
+        CHECK(mu_deferred_free_reap(&q_log, 20) == 2);
+        CHECK(log.count == 7);
+        for (i = 0; i < 7; ++i)
+            CHECK(log.seen[i] == (uintptr_t)&tokens[i]);
+        CHECK(mu_deferred_free_pending(&q_log) == 0);
+        mu_deferred_free_destroy(&q_log);
+
+        /* push_after computes the key and rejects wraparound. */
+        CHECK(mu_deferred_free_init(&q, 4, deferred_count_free, &freed2));
+        CHECK(mu_deferred_free_push_after(&q, 7, 3, &tokens[0]));
+        CHECK(!mu_deferred_free_push_after(&q, UINT64_MAX - 1u, 5u, &tokens[1]));
+        CHECK(mu_deferred_free_reap(&q, 9) == 0);
+        CHECK(mu_deferred_free_reap(&q, 10) == 1);
+        CHECK(freed2 == 1 && mu_deferred_free_pending(&q) == 0);
+        CHECK(mu_deferred_free_push_after(&q, 0, 0, &tokens[2]));
+        CHECK(mu_deferred_free_reap(&q, 0) == 1);
+        CHECK(freed2 == 2);
+
+        /* drain releases in FIFO order and keeps capacity for reuse. */
+        CHECK(mu_deferred_free_push(&q, 1, &tokens[3]));
+        CHECK(mu_deferred_free_push(&q, 2, &tokens[4]));
+        mu_deferred_free_drain(&q);
+        CHECK(freed2 == 4 && mu_deferred_free_pending(&q) == 0);
+        CHECK(q.capacity == 4 && q.entries != NULL);
+        CHECK(mu_deferred_free_push(&q, 0, &tokens[5]));
+        CHECK(mu_deferred_free_reap(&q, 0) == 1);
+        CHECK(freed2 == 5);
+        CHECK(mu_deferred_free_push(&q, 3, &tokens[6]));
+        mu_deferred_free_destroy(&q);
+        CHECK(freed2 == 6 && q.entries == NULL && q.capacity == 0);
+        mu_deferred_free_destroy(&q); /* idempotent */
+
+        /* Reentrant push from a reap callback is safe. */
+        reent.q        = &q_reent;
+        reent.next_ptr = &tokens[1];
+        reent.pushed   = 0;
+        reent.push_ok  = 0;
+        reent.freed    = 0;
+        CHECK(mu_deferred_free_init(&q_reent, 1, deferred_reentrant_free, &reent));
+        CHECK(mu_deferred_free_push(&q_reent, 10, &tokens[0]));
+        CHECK(mu_deferred_free_reap(&q_reent, 10) == 1);
+        CHECK(reent.pushed == 1 && reent.push_ok == 1 && reent.freed == 1);
+        CHECK(mu_deferred_free_pending(&q_reent) == 1);
+        CHECK(mu_deferred_free_reap(&q_reent, 19) == 0);
+        CHECK(mu_deferred_free_reap(&q_reent, 20) == 1);
+        CHECK(reent.freed == 2 && mu_deferred_free_pending(&q_reent) == 0);
+        mu_deferred_free_destroy(&q_reent);
+
+        /* NULL callback uses MU_FREE, including on destroy. */
         {
-            int* raw = (int*)MU_MALLOC(sizeof(int));
-            CHECK(raw != NULL);
-            if (raw)
+            int* raw1 = (int*)MU_MALLOC(sizeof(int));
+            int* raw2 = (int*)MU_MALLOC(sizeof(int));
+            CHECK(raw1 != NULL && raw2 != NULL);
+            if (raw1 && raw2)
             {
-                CHECK(mu_deferred_free_init(&q, 1, 1, NULL, NULL));
-                CHECK(mu_deferred_free_push(&q, raw));
-                mu_deferred_free_advance(&q);
-                mu_deferred_free_destroy(&q);
+                CHECK(mu_deferred_free_init(&q_bad, 2, NULL, NULL));
+                CHECK(mu_deferred_free_push(&q_bad, 1, raw1));
+                CHECK(mu_deferred_free_push(&q_bad, 2, raw2));
+                CHECK(mu_deferred_free_reap(&q_bad, 1) == 1);
+                mu_deferred_free_destroy(&q_bad);
+                CHECK(mu_deferred_free_pending(&q_bad) == 0);
             }
         }
     }

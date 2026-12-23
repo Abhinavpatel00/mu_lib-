@@ -84,7 +84,7 @@ be included in either order without type, function, or macro collisions.
 | [worklist.md](worklist.md) | `mu_worklist`: unique double-ended work queue |
 | [sparse-array.md](sparse-array.md) | `mu_sparse_array`: paged 64-bit sparse array with stable addresses |
 | [slab.md](slab.md) | `mu_slab`: fixed-size block allocator with per-thread caches |
-| [deferred-free.md](deferred-free.md) | `mu_deferred_free`: frame-delayed retirement queue |
+| [deferred-free.md](deferred-free.md) | `mu_deferred_free`: keyed retirement queue (timeline/frame/job keys) |
 | [rb-tree.md](rb-tree.md) | `mu_rb_tree`: intrusive red-black tree, augmented updates, interval tree |
 | [slab-manager.md](slab-manager.md) | `mu_slab_manager`: multi-heap, size-classed, reclaimable slab allocator |
 | [id-alloc.md](id-alloc.md) | `mu_id_alloc`, `mu_id_alloc_mt`, `mu_id_alloc_sparse`: bitmap ID allocators |

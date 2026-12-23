@@ -59,7 +59,7 @@ Full documentation lives in [docs/README.md](docs/README.md).
 | `mu_sparse_array` | Sparse 64‑bit indexed data, stable addresses without relocation | Multi-level radix tree of `node_size` internal/leaf pages; lock-free reads, spinlock-serialized growth |
 | `mu_worklist` | Unique work items, double-ended push/pop without duplicates | Contiguous circular ring (`entries[]`) + `uint64_t` membership bitset (`present[]`); O(1) unique push/pop |
 | `mu_slab` | Fixed‑size block allocation, per-thread cache | Linked pages with per-thread `local_free` stack + mutex/spinlock parent pool; O(1) alloc/free |
-| `mu_deferred_free` | Frame‑delayed retirement of pointers | Fixed N-frame ring of pointer arrays; single-threaded batched `free()` after latency expires |
+| `mu_deferred_free` | Keyed retirement of pointers | Circular FIFO of `{key, ptr}`; monotonic keys (GPU timeline/frame/job counters); O(1) push/reap, `push_after` delay helper, reserve growth, no allocation on push |
 | `mu_rb_tree` | Ordered red‑black tree, interval queries, intrusive updates | Packed `(uintptr_t parent \| 1)` color bit + `left`/`right` intrusive node + optional augmented update callback |
 | `mu_slab_manager` | Size‑classed slab allocator with idle reclaim | Power-of-two order groups built on `mu_slab`, plus generation-tracked reclaim scan |
 | `mu_id_alloc` | Bitmap‑based ID allocation & sparse segment option | Bitfield of occupied IDs with `lowest_free_idx` hint + optional spinlock MT wrapper (`no generations`) |
